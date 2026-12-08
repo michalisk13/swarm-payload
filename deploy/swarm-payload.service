@@ -42,6 +42,9 @@ UMask=0027
 # No CPUAffinity: the VIO units (swarm-vio-*.service) pin themselves to cores 2-3, so pinning the payload
 # there too would put it on exactly the VIO's cores; unpinned, the scheduler places it on any idle core.
 # CPUQuota keeps the hard cap: at most 1.8 cores even when everything else is idle (heat, bench T8).
+# A node branch without swarm-apps.slice (merge/flight-build-vio: the node in system.slice) gets the
+# node's slice file from install.sh (deploy/apps-slice.sh); without it systemd would create an empty
+# slice at CPUWeight 100, level with the node and the VIO.
 Slice=swarm-apps.slice
 CPUQuota=180%
 CPUWeight=50

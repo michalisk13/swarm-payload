@@ -60,3 +60,37 @@ def test_the_installer_never_enables_a_service_whose_check_failed() -> None:
     text = (DEPLOY / "install.sh").read_text()
     assert 'if [ "$ENABLE" -eq 1 ] && [ "$CHECK_OK" -ne 1 ]; then' in text
     assert text.index("\"$CHECK_OK\" -ne 1") < text.index("systemctl enable swarm-payload.service")
+
+
+def apps_slice(systemd: Path, lib: Path) -> None:
+    subprocess.run(["bash", str(DEPLOY / "apps-slice.sh"), str(systemd), str(lib)], check=True, capture_output=True)
+
+
+def test_the_apps_slice_is_installed_when_the_node_has_none(tmp_path: Path) -> None:
+    """On a node branch without swarm-apps.slice (merge/flight-build-vio) systemd would create an empty slice
+    at the default CPUWeight 100, level with the node and the VIO; the payload ships the node's own file."""
+    systemd, lib = tmp_path / "etc", tmp_path / "lib"
+    apps_slice(systemd, lib)
+    text = (systemd / "swarm-apps.slice").read_text()
+    slice_lines = text[text.index("[Slice]"):].split()
+    # The node's values (swarm-orchestrator integ/apiv2-on-db14b24f deployment/swarm-apps.slice).
+    assert slice_lines == ["[Slice]", "CPUWeight=10", "IOWeight=10", "TasksMax=2048"]
+    assert text == (DEPLOY / "swarm-apps.slice").read_text()
+
+
+def test_the_nodes_own_apps_slice_is_never_replaced(tmp_path: Path) -> None:
+    systemd, lib = tmp_path / "etc", tmp_path / "lib"
+    systemd.mkdir()
+    (systemd / "swarm-apps.slice").write_text("[Slice]\nCPUWeight=10\n# the node's newer file\n")
+    apps_slice(systemd, lib)
+    assert "newer" in (systemd / "swarm-apps.slice").read_text()
+    lib.mkdir()
+    (lib / "swarm-apps.slice").write_text("[Slice]\nCPUWeight=10\n")
+    (systemd / "swarm-apps.slice").unlink()
+    apps_slice(systemd, lib)
+    assert not (systemd / "swarm-apps.slice").exists()
+
+
+def test_the_installer_installs_the_apps_slice_before_reloading_systemd() -> None:
+    text = (DEPLOY / "install.sh").read_text()
+    assert text.index('deploy/apps-slice.sh"') < text.index("systemctl daemon-reload")

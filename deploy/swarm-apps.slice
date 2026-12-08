@@ -1,0 +1,14 @@
+# Every onboard app (partner software) on this Pi, each as swarm-app-<id>.service (deployment/install.sh
+# app-add). The node always has top priority: design and reasons in docs/deployment/app-isolation.md.
+#
+# CPUWeight 10 against the node's slice at 1000 (and system.slice, user.slice at 100): an app may use
+# every idle cycle, and under contention it yields. The memory ceiling for all apps together
+# (RAM less the node and OS reserve) is the rendered drop-in swarm-apps.slice.d/50-memory.conf.
+[Unit]
+Description=Onboard apps (never flight-critical; the swarm node always has priority)
+Before=slices.target
+
+[Slice]
+CPUWeight=10
+IOWeight=10
+TasksMax=2048
