@@ -1,0 +1,57 @@
+"""`python -m swarm_payload --config /etc/swarm-payload/config.yaml` (or `--check` to validate only).
+
+Exit status: 0 after a clean stop (SIGTERM, Ctrl-C), 1 when a worker would not stop, 2 for a bad
+configuration or token (systemd does not restart on 2: RestartPreventExitStatus).
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import signal
+import sys
+from pathlib import Path
+
+from . import logs
+from .app import App
+from .cameras import CameraSelectionError, camera_infos, select_camera
+from .config import ConfigError, load
+from .node import load_token
+
+DEFAULT_CONFIG = Path("/etc/swarm-payload/config.yaml")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="swarm-payload", description="Onboard target detector (API v2 app)")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--check", action="store_true", help="validate the configuration and token, then exit")
+    args = parser.parse_args(argv)
+    try:
+        cfg = load(args.config)
+        token = load_token(cfg.node.token_file)
+    except (ConfigError, ValueError) as error:
+        print(f"swarm-payload: {error}", file=sys.stderr)
+        return 2
+    logs.setup(cfg.log_level)
+    if cfg.camera.backend == "picamera2":
+        # Fail at start, clearly, rather than retrying for ever in the camera worker: an absent front
+        # camera or a configuration that names the downward VIO camera needs a person, not a retry.
+        try:
+            num = select_camera(camera_infos(), cfg.camera)
+        except (CameraSelectionError, ImportError) as error:
+            logs.log(logging.getLogger("swarm_payload"), logging.ERROR, "camera-selection-failed", error=str(error))
+            return 2
+        logs.log(logging.getLogger("swarm_payload"), logging.INFO, "camera-selected", num=num,
+                 sensor_id=cfg.camera.sensor_id, sensor_model=cfg.camera.sensor_model)
+    if args.check:
+        logs.log(logging.getLogger("swarm_payload"), logging.INFO, "config-ok", path=str(args.config))
+        return 0
+    app = App(cfg, token=token)
+    signal.signal(signal.SIGTERM, lambda *_: app.stop.set())
+    signal.signal(signal.SIGINT, lambda *_: app.stop.set())
+    app.run()
+    return 0 if all(not t.is_alive() for n, t in app.threads.items() if n != "watcher") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

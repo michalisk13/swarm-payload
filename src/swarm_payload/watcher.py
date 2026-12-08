@@ -1,0 +1,115 @@
+"""Follows the node: the picture (mission subjects), the declared camera, and the event stream.
+
+Runs on its own thread with its own client (the generated client is one-per-thread). The event stream
+is resumed from the last id after every end (each 10 minutes, a node restart); `stream.reset`,
+`stream.gap`, `clock.changed` and `subjects.changed` re-read the picture and the cameras (API v2 §7.2,
+the procedure's §3). `report.done` states are counted, so the status file shows what became of reports.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from typing import Any
+
+from ._vendor import swarm_apps_v2 as v2
+from .config import CameraConfig
+from .health import Health
+from .logs import log
+from .node import NodeApi, NodeError, backoff, mission_subjects, to_problem
+from .publisher import NodeContext
+from .reports import CameraModel, MappingError
+
+LOG = logging.getLogger("swarm_payload.watcher")
+REFRESH_EVENTS = ("stream.reset", "stream.gap", "clock.changed", "subjects.changed", "mission.phase")
+STREAM_READ_TIMEOUT_S = 15.0  # the node sends a heartbeat every 10 s
+MAX_EVENT_BYTES = 64 * 1024
+
+
+class Watcher:
+    def __init__(self, api: NodeApi, camera: CameraConfig, context: NodeContext, health: Health,
+                 stop: threading.Event) -> None:
+        self.api, self.cfg, self.context, self.health, self.stop = api, camera, context, health, stop
+        self.camera_id = camera.camera_id
+        self._wait = 0.0
+
+    def refresh(self) -> bool:
+        try:
+            picture = self.api.picture()
+            cameras = self.api.cameras()
+        except NodeError as error:
+            p = error.problem
+            self.health.degrade("node-unreachable" if p.status == 0 else f"node:{p.code}", p.detail)
+            return False
+        self.health.recover("node-unreachable")
+        self.health.recover("starting:node")
+        camera = None
+        declared = next((c for c in cameras if c.get("id") == self.camera_id), None)
+        if declared is None:
+            self.health.degrade("camera-not-declared", f"{self.camera_id} not in GET /api/v2/self/cameras")
+        else:
+            self.health.recover("camera-not-declared")
+            try:
+                camera = self._camera_model(declared)
+            except (KeyError, TypeError, ValueError, MappingError) as error:
+                self.health.degrade("camera-declaration-invalid", str(error))
+            else:
+                self.health.recover("camera-declaration-invalid")
+        self.context.set(camera, mission_subjects(picture))
+        self.context.refresh.clear()
+        return True
+
+    def _camera_model(self, declared: dict[str, Any]) -> CameraModel | None:
+        """The pixel -> angle model, or None while the node's declared mount disagrees with the fitted
+        one: the node turns our image angles into a ray with *its* mount (an app cannot assert one), so
+        a front camera declared as looking down would put every bearing in the wrong direction."""
+        mount = declared["mount"]
+        m = self.cfg.mount
+        off = max(abs((float(mount[k]) - getattr(m, k) + 180.0) % 360.0 - 180.0)
+                  for k in ("roll_deg", "pitch_deg", "yaw_deg"))
+        if off > m.tolerance_deg:
+            self.health.degrade("camera-mount-mismatch", f"node declares {self.camera_id} as roll/pitch/yaw "
+                                f"{mount['roll_deg']}/{mount['pitch_deg']}/{mount['yaw_deg']} deg, config says "
+                                f"{m.roll_deg}/{m.pitch_deg}/{m.yaw_deg}")
+            return None
+        self.health.recover("camera-mount-mismatch")
+        if self.cfg.intrinsics.source == "config":
+            return CameraModel.from_config(self.camera_id, self.cfg.intrinsics)
+        return CameraModel.from_api(declared)
+
+    def run_once(self) -> None:
+        """Refresh if needed, then follow the stream until it ends; the worker loop calls this again."""
+        if self.context.refresh.is_set() and not self.refresh():
+            self._sleep(backoff(self._wait, 1.0))
+            return
+        try:
+            for event in self.api.client.stream_events(last_event_id=self.api.client.last_event_id,
+                                                       read_timeout_s=STREAM_READ_TIMEOUT_S):
+                self._wait = 0.0
+                self._handle(event)
+                if self.stop.is_set():
+                    return
+                if self.context.refresh.is_set():
+                    self.refresh()
+        except v2.ApiError as error:
+            p = to_problem(error, self.api.client.last_headers)
+            log(LOG, logging.WARNING, "stream-refused", status=p.status, code=p.code)
+            self._sleep(backoff(self._wait, p.retry_after_s or 2.0))
+            return
+        except (OSError, ValueError) as error:  # a dropped connection or a malformed event line
+            log(LOG, logging.INFO, "stream-ended", error=str(error))
+        self._sleep(backoff(self._wait, 1.0))
+
+    def _handle(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind in REFRESH_EVENTS:
+            self.context.refresh.set()
+        if kind == "report.done":
+            data = event.get("data") or {}
+            self.health.count(f"done:{data.get('state', 'unknown')}")
+        elif kind == "report.delivered":
+            self.health.count("delivered")
+
+    def _sleep(self, seconds: float) -> None:
+        self._wait = seconds
+        self.stop.wait(seconds)
