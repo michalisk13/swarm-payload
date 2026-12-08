@@ -65,3 +65,10 @@ def test_too_large_or_invalid_yaml_is_refused(tmp_path: Path) -> None:
     bad.write_text("reports: [unclosed")
     with pytest.raises(ConfigError, match="YAML"):
         load(bad)
+
+
+def test_a_repeated_key_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "dup.yaml"
+    path.write_text("reports: {subjects: {target: red}}\ncamera: {fps: 10}\ncamera: {fps: 20}\n")
+    with pytest.raises(ConfigError, match="duplicate key 'camera'"):
+        load(path)
