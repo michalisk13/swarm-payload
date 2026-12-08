@@ -17,16 +17,19 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
+from . import thermal
 from .cameras import make_source
 from .config import Config
 from .detectors import make_detector
 from .framequeue import FrameQueue
 from .health import Health, sd_notify, write_status
 from .logs import log
+from .metrics import Metrics
 from .model import Detector, FrameSource
-from .node import NodeApi, load_token
+from .node import NodeApi, TokenSource, load_token
 from .pipeline import CameraStage, DetectorStage
 from .publisher import NodeContext, Publisher
 from .watcher import Watcher
@@ -39,14 +42,20 @@ HANG_WATCHED = ("camera", "detector", "publisher")
 
 class App:
     def __init__(self, cfg: Config, *, token: str | None = None, source: FrameSource | None = None,
-                 detector: Detector | None = None, now_ns: Callable[[], int] = time.monotonic_ns) -> None:
+                 detector: Detector | None = None, now_ns: Callable[[], int] = time.monotonic_ns,
+                 sys_root: Path = thermal.SYS) -> None:
         self.cfg = cfg
+        self.sys_root = sys_root
+        self.thermal = thermal.Thermal(None, None)
         self.now_ns = now_ns
         self.stop = threading.Event()
         self.health = Health(lambda: now_ns() / 1e9)
         for reason in ("starting:camera", "starting:detector", "starting:node"):
             self.health.degrade(reason)
         token = token if token is not None else load_token(cfg.node.token_file)
+        # Both clients share the token and re-read its file after a 401 (a rotated token needs no restart).
+        self.tokens = TokenSource(token, cfg.node.token_file)
+        self.metrics = Metrics()
         node = cfg.node
         # The run id keeps Idempotency-Keys unique across restarts of the app (the node keeps keys as
         # long as their records): a restarted app never collides with its previous life's keys.
@@ -55,13 +64,14 @@ class App:
         self.queue = FrameQueue(cfg.pipeline.queue_size)
         self.publisher = Publisher(
             cfg.reports, cfg.camera.capture_sigma_us,
-            NodeApi.connect(node.url, token, node.timeout_s, node.requests_per_s, lambda: now_ns() / 1e9),
-            self.context, self.health, now_ns, run_id)
-        self.watcher = Watcher(NodeApi.connect(node.url, token, node.timeout_s, node.requests_per_s),
+            NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s, lambda: now_ns() / 1e9),
+            self.context, self.health, now_ns, run_id, self.metrics, cfg.camera.fps)
+        self.watcher = Watcher(NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s),
                                cfg.camera, self.context, self.health, self.stop)
-        self.camera = CameraStage(source or make_source(cfg.camera), self.queue, self.health, self.stop, now_ns)
+        self.camera = CameraStage(source or make_source(cfg.camera), self.queue, self.health, self.stop, now_ns,
+                                  cfg.camera.fps, self.metrics)
         self.detector = DetectorStage(detector or make_detector(cfg.detector), cfg, self.queue, self.publisher,
-                                      self.health, self.stop, now_ns)
+                                      self.health, self.stop, now_ns, self.metrics)
         self.threads: dict[str, threading.Thread] = {}
 
     def _loop(self, name: str, step: Callable[[], Any], close: Callable[[], None] | None) -> None:
@@ -109,6 +119,11 @@ class App:
             "frames_dropped_oldest": self.queue.dropped_oldest,
             "pending_subjects": sorted(self.publisher.pending),
             "workers_alive": {n: t.is_alive() for n, t in self.threads.items()},
+            # What is actually running: the model's identity (HEF sha256, HailoRT version, labels, threshold)
+            # as the detector found it at its last open.
+            "detector": getattr(self.detector.detector, "info", None),
+            "metrics": self.metrics.snapshot(),
+            "thermal": self.thermal.as_dict(),
         })
 
     def supervise_once(self) -> dict[str, Any]:
@@ -118,6 +133,7 @@ class App:
             self.health.degrade(f"hung:{name}", f"no progress for {self.cfg.status.hang_timeout_s:g} s")
         for name in dead:
             self.health.degrade(f"dead:{name}", "worker thread ended")
+        self._watch_thermal()
         snap = self.status()
         if self.cfg.status.path is not None:
             write_status(self.cfg.status.path, snap, self.cfg.status.min_free_mb)
@@ -126,6 +142,24 @@ class App:
         reasons = ",".join(snap["reasons"]) or "ok"
         sd_notify(f"STATUS={'ready' if snap['ready'] else 'degraded'}: {reasons}"[:200])
         return snap
+
+    def _watch_thermal(self) -> None:
+        """Readiness says when the Pi is hot or under-powered: the firmware then slows the CPU (frames drop,
+        latency grows) and an under-voltage can corrupt the SD card or reset the Pi mid-flight."""
+        now = thermal.read(self.sys_root)
+        before, self.thermal = self.thermal, now
+        hot = now.soc_temp_c is not None and now.soc_temp_c >= thermal.HOT_C
+        if hot:
+            self.health.degrade("thermal:hot", f"SoC {now.soc_temp_c:.1f} °C (throttling from {thermal.HOT_C:g} °C)")
+        else:
+            self.health.recover("thermal:hot")
+        if now.undervoltage:
+            self.health.degrade("power:undervoltage", "the firmware reports under-voltage")
+        else:
+            self.health.recover("power:undervoltage")
+        was_hot = before.soc_temp_c is not None and before.soc_temp_c >= thermal.HOT_C
+        if hot != was_hot or bool(now.undervoltage) != bool(before.undervoltage):
+            log(LOG, logging.WARNING if hot or now.undervoltage else logging.INFO, "thermal", **now.as_dict())
 
     def run(self) -> None:
         self.start()

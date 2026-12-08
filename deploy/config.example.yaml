@@ -7,6 +7,23 @@ node:
   timeout_s: 5
   requests_per_s: 4                    # our budget, under API v2's 20 reads/s and 10 publishes/s
 
+# The node must declare this camera. In the node's config (the drone profile; swarm-orchestrator
+# swarm/config.py CameraConfig, top-level `cameras` list), with the mount as fitted (it must match
+# camera.mount below within tolerance_deg, or no bearing is published: camera-mount-mismatch):
+#
+#   cameras:
+#     - id: front              # = camera.camera_id
+#       roll_deg: 0.0          # body frame FRD, Z-Y-X; from a camera looking along the nose, image top up
+#       pitch_deg: 0.0         # the node's default is -90 (looking down): set 0 for the front camera
+#       yaw_deg: 0.0
+#       offset_m: [0.0, 0.0, 0.0]   # the lens from the FC, metres, FRD
+#       hfov_deg: 62.2         # or fx_px, fy_px, cx_px, cy_px (+ distortion) from a calibration
+#       vfov_deg: 48.8
+#       width_px: 1280         # the resolution the intrinsics are given in
+#       height_px: 720
+#       attitude_sigma_deg: 1.0
+#
+# Without it bearing reports answer 409 and the status shows camera-not-declared.
 camera:
   backend: picamera2                   # picamera2 | video | synthetic
   camera_id: front                     # the camera's id in the node's drone profile (GET /api/v2/self/cameras)
@@ -34,14 +51,24 @@ camera:
   width: 1280
   height: 720
   fps: 10
+  # readout_us: 16000                  # the rolling-shutter readout of the frame, measured in bench test T2:
+  #                                      each sighting is then stamped at its own row (sigma 1 ms, not 20 ms)
 
 detector:
   backend: hailo                       # hailo | mock
   failure_streak: 5
   hailo:
-    hef: /usr/share/hailo-models/yolov8s_h8.hef   # the team model: /opt/swarm-payload/models/targets_rgb_640/<file>.hef (not ~/models: ProtectHome)
-    score_threshold: 0.4
-    labels: []                         # class names in model order; empty = COCO (the stock HEF)
+    # The team's model (the folder with the .hef, metadata.yaml and nms_config.json; not under ~: ProtectHome).
+    # The stock COCO model (/usr/share/hailo-models/yolov8s_h8.hef) is refused: it finds people, not pads.
+    # deploy/config.targets_rgb_640.yaml is the filled-in demo for the red/blue/yellow targets model.
+    hef: /opt/swarm-payload/models/targets_rgb_640/best.hef
+    # score_threshold: 0.4             # default: the model's nms_config.json nms_scores_th, else 0.4
+    labels: []                         # class names in model order; empty = the model's metadata.yaml, else
+                                       # COCO for an 80-class HEF; if given, must equal metadata.yaml's names
+    # pad_value: 114                   # letterbox fill; default: metadata.yaml letterbox_pad, else 114
+    # hef_sha256: <sha256sum of the .hef>   # refuse any other model file (pin it for flight)
+    max_detections: 100
+    # allow_stock_model: false        # true only for a bench test with the stock COCO model, never in flight
 
 pipeline:
   queue_size: 4
@@ -49,12 +76,14 @@ pipeline:
 
 reports:
   kind: bearing_sighting.v1
-  subjects:                            # detector label -> the signed mission's subject (landing_pad.v1)
-    person: red
+  subjects:                            # detector label -> the signed mission's subject id (landing_pad.v1);
+    red: red                           # use the ids your signed mission names. A COCO class (person, car ...)
+    blue: blue                         # is refused: it is never a mission target
+    yellow: yellow
   min_confidence: 0.5
   ttl_s: 20
   min_interval_s: 2.0
-  pose_wait_ms: 150
+  pose_wait_ms: 300                    # >= one node attitude period (200 ms at 5 Hz) + link latency - 60 ms
   max_age_s: 5
   max_retry_s: 15
 

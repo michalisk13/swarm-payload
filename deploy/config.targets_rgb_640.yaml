@@ -1,0 +1,103 @@
+# Demo configuration for the partner's three-colour target model, targets_rgb_640 (classes red, blue,
+# yellow; names and threshold from its metadata.yaml and nms_config.json). It refuses to load until the
+# placeholders are filled in:
+#   1. copy the model folder to /opt/swarm-payload/models/targets_rgb_640/ and set `hef` to its .hef;
+#   2. `sha256sum` that .hef and put the 64 hex digits in `hef_sha256` (any other file is then refused);
+#   3. map each class to the subject id the signed mission names (here assumed red/blue/yellow).
+# Then: sudo cp deploy/config.targets_rgb_640.yaml /etc/swarm-payload/config.yaml && \
+#       sudo -u swarm-payload /opt/swarm-payload/venv/bin/python -m swarm_payload --config /etc/swarm-payload/config.yaml --check
+# swarm-payload configuration (/etc/swarm-payload/config.yaml). Every key is checked at start; an
+# unknown key or an out-of-range value stops the service with exit status 2 (see journalctl).
+
+node:
+  url: http://127.0.0.1:5000          # the swarm node's loopback API (api.port); loopback only
+  token_file: /etc/swarm-payload/token # the `app`-scope token: root:swarm-payload, mode 640
+  timeout_s: 5
+  requests_per_s: 4                    # our budget, under API v2's 20 reads/s and 10 publishes/s
+
+# The node must declare this camera. In the node's config (the drone profile; swarm-orchestrator
+# swarm/config.py CameraConfig, top-level `cameras` list), with the mount as fitted (it must match
+# camera.mount below within tolerance_deg, or no bearing is published: camera-mount-mismatch):
+#
+#   cameras:
+#     - id: front              # = camera.camera_id
+#       roll_deg: 0.0          # body frame FRD, Z-Y-X; from a camera looking along the nose, image top up
+#       pitch_deg: 0.0         # the node's default is -90 (looking down): set 0 for the front camera
+#       yaw_deg: 0.0
+#       offset_m: [0.0, 0.0, 0.0]   # the lens from the FC, metres, FRD
+#       hfov_deg: 62.2         # or fx_px, fy_px, cx_px, cy_px (+ distortion) from a calibration
+#       vfov_deg: 48.8
+#       width_px: 1280         # the resolution the intrinsics are given in
+#       height_px: 720
+#       attitude_sigma_deg: 1.0
+#
+# Without it bearing reports answer 409 and the status shows camera-not-declared.
+camera:
+  backend: picamera2                   # picamera2 | video | synthetic
+  camera_id: front                     # the camera's id in the node's drone profile (GET /api/v2/self/cameras)
+  # The detector's camera, by a stable identifier (never by enumeration order). Prefer the libcamera
+  # camera Id (`rpicam-hello --list-cameras`), e.g. /base/axi/pcie@120000/rp1/i2c@80000/imx477@1a;
+  # sensor_model works while it is unique on the drone.
+  sensor_model: imx477
+  # sensor_id: /base/axi/pcie@120000/rp1/i2c@80000/imx477@1a
+  forbidden_models: [ov9281]           # the downward global-shutter camera is the VIO's: never opened
+  mount:                               # as fitted, body frame FRD, degrees; must match the node's declaration
+    roll_deg: 0
+    pitch_deg: 0                       # 0 looks along the nose; negative tilts down
+    yaw_deg: 0
+    tolerance_deg: 1.0
+  intrinsics:
+    source: node                       # node (the drone profile's declaration) | config (values below)
+    # source: config
+    # width_px: 1280
+    # height_px: 720
+    # fx_px: 1015.2
+    # fy_px: 1015.9
+    # cx_px: 641.3
+    # cy_px: 359.0
+    # distortion: [-0.31, 0.11, 0.0002, -0.0004, -0.02]
+  width: 1280
+  height: 720
+  fps: 10
+  # readout_us: 16000                  # the rolling-shutter readout of the frame, measured in bench test T2:
+  #                                      each sighting is then stamped at its own row (sigma 1 ms, not 20 ms)
+
+detector:
+  backend: hailo                       # hailo | mock
+  failure_streak: 5
+  hailo:
+    # The team's model (the folder with the .hef, metadata.yaml and nms_config.json; not under ~: ProtectHome).
+    # The stock COCO model (/usr/share/hailo-models/yolov8s_h8.hef) is refused: it finds people, not pads.
+    # deploy/config.targets_rgb_640.yaml is the filled-in demo for the red/blue/yellow targets model.
+    hef: /opt/swarm-payload/models/targets_rgb_640/best.hef
+    # score_threshold: 0.4             # default: the model's nms_config.json nms_scores_th, else 0.4
+    labels: []                         # from the model's metadata.yaml (red, blue, yellow in its order)
+    # pad_value: 114                   # letterbox fill; default: metadata.yaml letterbox_pad, else 114
+    hef_sha256: "<sha256sum of the .hef: 64 hex digits>"   # placeholder: refused until filled in
+    max_detections: 100
+    # allow_stock_model: false        # true only for a bench test with the stock COCO model, never in flight
+
+pipeline:
+  queue_size: 4
+  max_frame_age_s: 0.5
+
+reports:
+  kind: bearing_sighting.v1
+  subjects:                            # detector label -> the signed mission's subject id (landing_pad.v1);
+    red: red                           # use the ids your signed mission names. A COCO class (person, car ...)
+    blue: blue                         # is refused: it is never a mission target
+    yellow: yellow
+  min_confidence: 0.5
+  ttl_s: 20
+  min_interval_s: 2.0
+  pose_wait_ms: 300                    # >= one node attitude period (200 ms at 5 Hz) + link latency - 60 ms
+  max_age_s: 5
+  max_retry_s: 15
+
+status:
+  path: /run/swarm-payload/status.json
+  interval_s: 2
+  min_free_mb: 8
+  hang_timeout_s: 30
+
+log_level: INFO

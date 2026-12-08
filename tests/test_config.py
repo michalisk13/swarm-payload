@@ -72,3 +72,36 @@ def test_a_repeated_key_is_refused(tmp_path: Path) -> None:
     path.write_text("reports: {subjects: {target: red}}\ncamera: {fps: 10}\ncamera: {fps: 20}\n")
     with pytest.raises(ConfigError, match="duplicate key 'camera'"):
         load(path)
+
+
+def test_the_pose_wait_covers_the_nodes_default_5_hz_attitude() -> None:
+    """The node interpolates only between pose samples and waits at most 60 ms for the one after the
+    capture (swarm/observations/pose.py MAX_WAIT_S, DEFAULT_HZ 5): the wait must cover one 200 ms period
+    plus the link's delivery latency, less those 60 ms. 150 ms did not."""
+    node_period_ms, node_wait_ms, link_latency_ms = 200, 60, 90
+    assert make_config().reports.pose_wait_ms >= node_period_ms + link_latency_ms - node_wait_ms
+    assert load(EXAMPLE).reports.pose_wait_ms == make_config().reports.pose_wait_ms
+
+
+@pytest.mark.parametrize(("section", "values", "message"), [
+    ("camera", {"width": 1281}, "even"),
+    ("camera", {"readout_us": 0}, "within"),
+    ("detector", {"hailo": {"labels": ["a", "a"]}}, "repeated"),
+    ("detector", {"hailo": {"hef_sha256": "ABC"}}, "hex"),
+    ("detector", {"hailo": {"pad_value": 256}}, "within"),
+])
+def test_review_fix_keys_are_validated(section: str, values: dict[str, object], message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        make_config(**{section: values})
+
+
+def test_model_derived_hailo_settings_default_to_none() -> None:
+    h = make_config().detector.hailo
+    assert h.score_threshold is None and h.pad_value is None and h.hef_sha256 is None and h.max_detections == 100
+    h = make_config(detector={"hailo": {"score_threshold": 0.3, "pad_value": 0, "hef_sha256": "a" * 64}}).detector.hailo
+    assert (h.score_threshold, h.pad_value, h.hef_sha256) == (0.3, 0, "a" * 64)
+
+
+def test_the_example_declares_the_front_camera_the_node_profile_must_match() -> None:
+    text = EXAMPLE.read_text()
+    assert "camera_id: front" in text and "cameras:" in text and "pitch_deg" in text

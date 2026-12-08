@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from .coco import COCO, STOCK_HEF
+
 SUBJECT_RE = re.compile(r"^[a-z0-9_-]{1,16}$")  # API v2 subject and camera_id pattern
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_SUBJECTS = 64  # API v2: mission subjects per node
@@ -79,13 +81,24 @@ class CameraConfig:
     video_path: Path | None = None
     loop: bool = True  # video: start again at the end
     capture_sigma_us: int | None = None  # None: the API's default for the frame's basis
+    # The rolling shutter's top-to-bottom readout of the output frame, measured on the bench (T2). Given,
+    # each sighting is stamped at the mid-exposure of its own row (API basis mid_exposure_row, the node
+    # assumes 1 ms); not given, at the mid-exposure of the first row with the frame-start sigma (20 ms),
+    # because the row term is then unknown (docs/design: "Capture time").
+    readout_us: int | None = None
 
 
 @dataclass(frozen=True)
 class HailoConfig:
     hef: Path = Path("/usr/share/hailo-models/yolov8s_h8.hef")
-    labels: tuple[str, ...] = ()  # class names in model order; empty: COCO for the stock HEF
-    score_threshold: float = 0.4
+    labels: tuple[str, ...] = ()  # class names in model order; empty: metadata.yaml beside the HEF, or COCO
+    score_threshold: float | None = None  # None: the model's nms_config.json nms_scores_th, else 0.4
+    pad_value: int | None = None  # letterbox fill; None: the model's metadata.yaml letterbox_pad, else 114
+    hef_sha256: str | None = None  # when set, a HEF whose SHA-256 differs is refused at open
+    max_detections: int = 100  # per frame, the most confident kept; the rest are counted
+    # The stock COCO model detects people, cars and dogs, not the mission's targets: refused unless this
+    # is set, for a bench test only (never in flight).
+    allow_stock_model: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,7 +131,12 @@ class ReportsConfig:
     # API v2 §5.4: a subject reaches the radio about every 4 s; publishing faster only replaces the
     # queued version. 2 s is the procedure's recommended cadence.
     min_interval_s: float = 2.0
-    pose_wait_ms: int = 150  # the node's pose history needs the next sample after the capture time
+    # How long after the capture time the pose is asked for. The node interpolates only between samples
+    # and waits at most 60 ms for the one after the capture (swarm/observations/pose.py MAX_WAIT_S), so
+    # this must cover one attitude period plus the FC link's delivery latency, less those 60 ms. At the
+    # node's default 5 Hz ATTITUDE: 200 ms + up to ~90 ms serial burst - 60 ms = 230 ms; 300 ms leaves
+    # margin. With attitude_hz 25 on the node, 100 ms is enough.
+    pose_wait_ms: int = 300
     max_age_s: float = 5.0  # a sighting older than this (capture time) is never published
     max_retry_s: float = 15.0
 
@@ -172,6 +190,7 @@ class _Section:
         return value
 
     def opt_int(self, key: str, lo: int, hi: int) -> int | None:
+        self.used.add(key)
         return None if self.data.get(key) is None else cast(int, self.num(key, 0, lo, hi, integer=True))
 
     def text(self, key: str, default: str, choices: tuple[str, ...] = (),
@@ -238,6 +257,7 @@ def _camera(s: _Section) -> CameraConfig:
         video_path=s.path("video_path", None),
         loop=s.flag("loop", True),
         capture_sigma_us=s.opt_int("capture_sigma_us", 0, 1_000_000),
+        readout_us=s.opt_int("readout_us", 1, 200_000),
     )
     if out.sensor_id is None and out.sensor_model is None:
         out = replace(out, sensor_model=CameraConfig.sensor_model)
@@ -248,6 +268,9 @@ def _camera(s: _Section) -> CameraConfig:
     if (out.sensor_model or "").lower() in {m.lower() for m in out.forbidden_models} or (
             out.sensor_id is not None and out.sensor_id in out.forbidden_ids):
         raise ConfigError(f"{s.where}: the configured camera is one the detector must never open")
+    if out.width % 2 or out.height % 2:
+        # picamera2 aligns sizes to even numbers (align_stream); an odd size would silently become another.
+        raise ConfigError(f"{s.where}: width and height must be even")
     if out.backend == "video" and out.video_path is None:
         raise ConfigError(f"{s.where}.video_path: required for the video backend")
     s.done()
@@ -295,8 +318,16 @@ def _detector(s: _Section) -> DetectorConfig:
     labels = h._get("labels") or []
     if not isinstance(labels, list) or not all(isinstance(x, str) and x for x in labels) or len(labels) > 1000:
         raise ConfigError(f"{h.where}.labels: must be a list of class names")
+    if len(set(labels)) != len(labels):
+        raise ConfigError(f"{h.where}.labels: a class name is repeated")
     hef = cast(Path, h.path("hef", HailoConfig.hef))
-    hailo = HailoConfig(hef, tuple(labels), h.num("score_threshold", 0.4, 0.01, 1.0))
+    score = None if h.data.get("score_threshold") is None else h.num("score_threshold", 0.4, 0.01, 1.0)
+    h.used.add("score_threshold")
+    pin = h.text("hef_sha256", "") or None
+    if pin is not None and not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise ConfigError(f"{h.where}.hef_sha256: 64 lower-case hex digits (sha256sum of the .hef)")
+    hailo = HailoConfig(hef, tuple(labels), score, h.opt_int("pad_value", 0, 255), pin,
+                        h.num("max_detections", 100, 1, 1000, integer=True), h.flag("allow_stock_model", False))
     h.done()
     m = s.section("mock")
     mock = MockConfig(m.text("label", "target"), m.num("confidence", 0.9, 0.0, 1.0),
@@ -322,7 +353,7 @@ def _reports(s: _Section) -> ReportsConfig:
         min_confidence=s.num("min_confidence", 0.5, 0.0, 1.0),
         ttl_s=s.num("ttl_s", 20, 1, 255, integer=True),
         min_interval_s=s.num("min_interval_s", 2.0, 0.5, 60.0),
-        pose_wait_ms=s.num("pose_wait_ms", 150, 0, 2000, integer=True),
+        pose_wait_ms=s.num("pose_wait_ms", ReportsConfig.pose_wait_ms, 0, 2000, integer=True),
         max_age_s=s.num("max_age_s", 5.0, 0.5, 60.0),
         max_retry_s=s.num("max_retry_s", 15.0, 1.0, 255.0),
     )
@@ -355,7 +386,26 @@ def parse(data: object) -> Config:
         log_level=cast(Any, root.text("log_level", "INFO", ("DEBUG", "INFO", "WARNING", "ERROR"))),
     )
     root.done()
+    _refuse_stock_model(config)
     return config
+
+
+def _refuse_stock_model(config: Config) -> None:
+    """The stock model, or a COCO class mapped to a mission subject, on a drone: a person or a car would be
+    published as a landing pad. Refused at `--check` and at start (exit 2), unless the config says it is a
+    bench test (detector.hailo.allow_stock_model)."""
+    d = config.detector
+    if d.backend != "hailo" or d.hailo.allow_stock_model:
+        return
+    hint = ("set detector.hailo.hef to the team's model (deploy/config.targets_rgb_640.yaml); "
+            "detector.hailo.allow_stock_model: true is for a bench test only")
+    if d.hailo.hef == STOCK_HEF:
+        raise ConfigError(f"config.detector.hailo.hef: {STOCK_HEF} is the stock COCO model, "
+                          f"not a target detector: {hint}")
+    coco = sorted(set(config.reports.subjects) & set(COCO))
+    if coco:
+        raise ConfigError(f"config.reports.subjects: {coco} are COCO classes (people, vehicles, animals), never the "
+                          f"mission's targets: {hint}")
 
 
 class _StrictLoader(yaml.SafeLoader):
