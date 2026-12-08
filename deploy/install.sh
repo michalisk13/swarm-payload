@@ -15,6 +15,9 @@ UNIT=/etc/systemd/system/swarm-payload.service
 MARKER="$PREFIX/.swarm-payload-layout"
 LAYOUT_VERSION=1
 MIN_FREE_MB=300
+# The HailoRT the Hailo backend was verified against (its Python source; bench tests T3/T4 on the Pi).
+# Another version is refused: the NMS output shape and activate() semantics change between releases.
+HAILORT_PIN=4.23.0-1
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ENABLE=0
 START=0
@@ -57,6 +60,9 @@ for pkg in python3-venv python3-setuptools python3-numpy python3-picamera2 pytho
     dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
 done
 [ ${#missing[@]} -eq 0 ] || die "missing packages: ${missing[*]} (sudo apt install ${missing[*]})"
+hailort=$(dpkg-query -W -f='${Version}' python3-hailort)
+[ "$hailort" = "$HAILORT_PIN" ] || die "python3-hailort is $hailort, this release needs $HAILORT_PIN" \
+    "(sudo apt install python3-hailort=$HAILORT_PIN && sudo apt-mark hold python3-hailort)"
 
 # --- the service user: unprivileged, no login, cameras and the Hailo only ---------------------------
 if ! id "$USER_NAME" >/dev/null 2>&1; then
@@ -98,14 +104,31 @@ if [ -e "$ETC/token" ]; then
     chown root:"$USER_NAME" "$ETC/token"
     chmod 0640 "$ETC/token"
 else
-    say "no token yet: on the node run 'python -m swarm.api.clients add --id payload --scope app' and put it in $ETC/token"
+    say "no token yet: on the node run 'python -m swarm.api.clients --file <security.api_clients_file> add --id payload --scope app' (as the node's user; then restart the node) and put the token in $ETC/token"
 fi
 
 install -m 0644 "$SRC/deploy/swarm-payload.service" "$UNIT"
+# Order after this Pi's node instance (swarm-orchestrator@<sysid>.service), never requiring it.
+bash "$SRC/deploy/node-order.sh" /etc/systemd/system
 systemctl daemon-reload
+# The payload runs in the node's apps slice (CPUWeight 10 against the node's 1000), which the swarm
+# node's installer creates. Without it systemd makes an empty slice of that name: the service still runs,
+# but without the node's priority over it.
+if [ ! -e /etc/systemd/system/swarm-apps.slice ] && [ ! -e /usr/lib/systemd/system/swarm-apps.slice ]; then
+    say "warning: swarm-apps.slice is not installed (the swarm node's deployment/install.sh installs it):" \
+        "the node has no CPU priority over this service until it is"
+fi
+CHECK_OK=0
 if [ -e "$ETC/token" ]; then
-    runuser -u "$USER_NAME" -- "$PREFIX/venv/bin/python" -m swarm_payload --config "$ETC/config.yaml" --check \
-        || say "the configuration check failed: fix $ETC/config.yaml before starting"
+    if runuser -u "$USER_NAME" -- "$PREFIX/venv/bin/python" -m swarm_payload --config "$ETC/config.yaml" --check; then
+        CHECK_OK=1
+    else
+        say "the configuration check failed: fix $ETC/config.yaml (the stock model and COCO mappings are refused)"
+    fi
+fi
+if [ "$ENABLE" -eq 1 ] && [ "$CHECK_OK" -ne 1 ]; then
+    # Never enable or start a service that would exit 2 at once (and never be restarted).
+    die "not enabling or starting: the configuration check did not pass (token in $ETC/token, then re-run)"
 fi
 [ "$ENABLE" -eq 1 ] && systemctl enable swarm-payload.service
 [ "$START" -eq 1 ] && systemctl restart swarm-payload.service

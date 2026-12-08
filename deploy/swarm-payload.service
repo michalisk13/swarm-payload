@@ -5,9 +5,11 @@
 Description=Swarm payload target detector (API v2 app)
 Documentation=file:///opt/swarm-payload/README.md
 After=network.target
-# Start after the swarm node when it is installed, but never require it: without the node the app runs
-# degraded (node-unreachable) and recovers when the node comes up.
-After=swarm-orchestrator.service
+# The node is a template unit, swarm-orchestrator@<sysid>.service: a plain "swarm-orchestrator.service"
+# names a unit that never exists, so ordering on it did nothing. Ordering needs the instance name, which
+# only the drone knows: deploy/install.sh writes it into a drop-in (swarm-payload.service.d/
+# 10-after-node.conf) from the node instances enabled on this Pi. It is ordering only, never Requires=
+# or Wants=: without the node the app runs degraded (node-unreachable) and recovers when the node comes up.
 StartLimitIntervalSec=300
 StartLimitBurst=10
 
@@ -20,7 +22,8 @@ SupplementaryGroups=video
 ExecStart=/opt/swarm-payload/venv/bin/python -m swarm_payload --config /etc/swarm-payload/config.yaml
 Restart=on-failure
 RestartSec=5
-# 2 = a bad configuration, token or camera selection: restarting would not fix it.
+# 2 = a bad configuration or token, or picamera2 not installed: restarting would not fix it. An absent
+# camera is not an exit: the service runs degraded and the camera worker retries (with backoff).
 RestartPreventExitStatus=2
 # The supervisor pings every status interval while camera, detector and publisher make progress;
 # a call wedged in a driver stops the pings and systemd restarts the service.
@@ -32,9 +35,14 @@ RuntimeDirectory=swarm-payload
 RuntimeDirectoryMode=0750
 UMask=0027
 
-# The node keeps CPU and memory priority: cores 0-1 stay free for it (the node's own unit pins there),
-# the payload gets at most two cores' worth of time on 2-3 and a hard memory ceiling.
-CPUAffinity=2 3
+# CPU budget (README "CPU budget"). The node pins no cores: it runs in swarm-node.slice (CPUWeight 1000,
+# CPUQuota 150%; swarm-orchestrator deployment/swarm-orchestrator@.service, docs/deployment/app-isolation.md
+# "CPU pinning: not used"). Onboard apps run in swarm-apps.slice (CPUWeight 10): under contention the node
+# gets 1000 shares to all apps' 10, and system.slice (100), where the VIO units run, also outweighs them.
+# No CPUAffinity: the VIO units (swarm-vio-*.service) pin themselves to cores 2-3, so pinning the payload
+# there too would put it on exactly the VIO's cores; unpinned, the scheduler places it on any idle core.
+# CPUQuota keeps the hard cap: at most 1.8 cores even when everything else is idle (heat, bench T8).
+Slice=swarm-apps.slice
 CPUQuota=180%
 CPUWeight=50
 Nice=5
