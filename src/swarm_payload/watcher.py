@@ -32,6 +32,7 @@ class Watcher:
         self.api, self.cfg, self.context, self.health, self.stop = api, camera, context, health, stop
         self.camera_id = camera.camera_id
         self._wait = 0.0
+        self._failure = ""  # the readiness reason of the last failed refresh
 
     def refresh(self) -> bool:
         try:
@@ -39,9 +40,12 @@ class Watcher:
             cameras = self.api.cameras()
         except NodeError as error:
             p = error.problem
-            self.health.degrade("node-unreachable" if p.status == 0 else f"node:{p.code}", p.detail)
+            self._failure = "node-unreachable" if p.code == "no-answer" else f"node:{p.code}"
+            self.health.degrade(self._failure, p.detail)
             return False
-        self.health.recover("node-unreachable")
+        if self._failure:
+            self.health.recover(self._failure)
+            self._failure = ""
         self.health.recover("starting:node")
         camera = None
         declared = next((c for c in cameras if c.get("id") == self.camera_id), None)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import itertools
 import logging
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -34,6 +35,7 @@ POSE_UNAVAILABLE = ("pose-unavailable", "no-pose-yet", "no-pose-source")
 AUTH_PAUSE_S = 30.0
 NOT_PERMITTED_PAUSE_S = 60.0
 NO_ANSWER_FLOOR_S = 0.5
+RECENT_PER_SUBJECT = 16  # > fps x pose_wait at 30 fps and 150 ms
 # Codes whose refusal means "not on this node as configured", not "this report was wrong".
 NOT_PERMITTED = ("publish-not-granted", "tasking-off", "not-carried", "kind-not-publishable", "no-camera",
                  "no-pose-source", "unknown-camera", "scope-missing", "unauthenticated", "api-version")
@@ -74,7 +76,7 @@ class Publisher:
         self.cfg, self.sigma_us, self.api, self.context, self.health = cfg, capture_sigma_us, api, context, health
         self.now_ns, self.run_id = now_ns, run_id
         self._lock = threading.Lock()
-        self.pending: dict[str, Sighting] = {}
+        self.pending: dict[str, deque[Sighting]] = {}
         self.last_sent_ns: dict[str, int] = {}
         self.inflight: InFlight | None = None
         self.paused_until_ns = 0
@@ -89,14 +91,15 @@ class Publisher:
             self.health.count("dropped:not-a-mission-subject")
             return
         with self._lock:
-            old = self.pending.get(s.subject)
-            if old is not None:
+            recent = self.pending.setdefault(s.subject, deque(maxlen=RECENT_PER_SUBJECT))
+            if recent and s.capture_mono_ns <= recent[-1].capture_mono_ns:
+                last = recent[-1]  # the same frame again (or out of order): keep the more confident one
+                if s.capture_mono_ns == last.capture_mono_ns and s.detection.confidence > last.detection.confidence:
+                    recent[-1] = s
+                return
+            if len(recent) == recent.maxlen:
                 self.health.count("superseded-locally")
-                newer = s.capture_mono_ns > old.capture_mono_ns
-                better = s.capture_mono_ns == old.capture_mono_ns and s.detection.confidence > old.detection.confidence
-                if not (newer or better):
-                    return
-            self.pending[s.subject] = s
+            recent.append(s)
 
     # --- the publisher thread ----------------------------------------------------------------------
 
@@ -137,22 +140,35 @@ class Publisher:
         return True
 
     def _next_due(self, now: int) -> Sighting | None:
-        wait_ns = self.cfg.pose_wait_ms * 1_000_000
+        """The newest sighting old enough for the node to hold a pose bracketing it, of the least
+        recently published subject that is due. A newer sighting does not starve an older one: under
+        a continuous stream the newest is always too fresh, so a few recent ones are kept per subject."""
+        ripe_before = now - self.cfg.pose_wait_ms * 1_000_000
         interval = int(self.cfg.min_interval_s * NS)
         with self._lock:
-            due = [s for s in self.pending.values()
-                   if now >= self.last_sent_ns.get(s.subject, -interval) + interval
-                   and now >= s.capture_mono_ns + wait_ns]
+            due: list[tuple[int, str, Sighting]] = []
+            for subject, recent in self.pending.items():
+                last = self.last_sent_ns.get(subject, -interval)
+                ripe = [x for x in recent if x.capture_mono_ns <= ripe_before]
+                if ripe and now >= last + interval:
+                    due.append((last, subject, ripe[-1]))
             if not due:
                 return None
-            pick = min(due, key=lambda s: (self.last_sent_ns.get(s.subject, -interval), s.subject))
-            return self.pending.pop(pick.subject)
+            _, subject, pick = min(due, key=lambda d: (d[0], d[1]))
+            recent = self.pending[subject]
+            while recent and recent[0].capture_mono_ns <= pick.capture_mono_ns:
+                skipped = recent.popleft()
+                if skipped is not pick:
+                    self.health.count("superseded-locally")
+            if not recent:
+                del self.pending[subject]
+            return pick
 
     def _put_back(self, s: Sighting) -> None:
         with self._lock:
-            current = self.pending.get(s.subject)
-            if current is None or current.capture_mono_ns < s.capture_mono_ns:
-                self.pending[s.subject] = s
+            recent = self.pending.setdefault(s.subject, deque(maxlen=RECENT_PER_SUBJECT))
+            if not recent or recent[0].capture_mono_ns > s.capture_mono_ns:
+                recent.appendleft(s)
 
     def _pose_ok(self, s: Sighting, now: int) -> bool:
         """The node must hold a pose at the capture time: the bearing is useless without one, and the
@@ -213,7 +229,7 @@ class Publisher:
             state=answer.get("state"), attempts=f.attempts)
 
     def _degrade_transient(self, p: Problem) -> None:
-        reason = "node-unreachable" if p.status == 0 else f"node:{p.code}"
+        reason = "node-unreachable" if p.code == "no-answer" else f"node:{p.code}"
         self._blocking.add(reason)
         self.health.degrade(reason, p.detail)
 

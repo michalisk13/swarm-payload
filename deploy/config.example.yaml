@@ -1,0 +1,67 @@
+# swarm-payload configuration (/etc/swarm-payload/config.yaml). Every key is checked at start; an
+# unknown key or an out-of-range value stops the service with exit status 2 (see journalctl).
+
+node:
+  url: http://127.0.0.1:5000          # the swarm node's loopback API (api.port); loopback only
+  token_file: /etc/swarm-payload/token # the `app`-scope token: root:swarm-payload, mode 640
+  timeout_s: 5
+  requests_per_s: 4                    # our budget, under API v2's 20 reads/s and 10 publishes/s
+
+camera:
+  backend: picamera2                   # picamera2 | video | synthetic
+  camera_id: front                     # the camera's id in the node's drone profile (GET /api/v2/self/cameras)
+  # The detector's camera, by a stable identifier (never by enumeration order). Prefer the libcamera
+  # camera Id (`rpicam-hello --list-cameras`), e.g. /base/axi/pcie@120000/rp1/i2c@80000/imx477@1a;
+  # sensor_model works while it is unique on the drone.
+  sensor_model: imx477
+  # sensor_id: /base/axi/pcie@120000/rp1/i2c@80000/imx477@1a
+  forbidden_models: [ov9281]           # the downward global-shutter camera is the VIO's: never opened
+  mount:                               # as fitted, body frame FRD, degrees; must match the node's declaration
+    roll_deg: 0
+    pitch_deg: 0                       # 0 looks along the nose; negative tilts down
+    yaw_deg: 0
+    tolerance_deg: 1.0
+  intrinsics:
+    source: node                       # node (the drone profile's declaration) | config (values below)
+    # source: config
+    # width_px: 1280
+    # height_px: 720
+    # fx_px: 1015.2
+    # fy_px: 1015.9
+    # cx_px: 641.3
+    # cy_px: 359.0
+    # distortion: [-0.31, 0.11, 0.0002, -0.0004, -0.02]
+  width: 1280
+  height: 720
+  fps: 10
+
+detector:
+  backend: hailo                       # hailo | mock
+  failure_streak: 5
+  hailo:
+    hef: /usr/share/hailo-models/yolov8s_h8.hef   # the team's model: /home/<user>/models/targets_rgb_640/<file>.hef
+    score_threshold: 0.4
+    labels: []                         # class names in model order; empty = COCO (the stock HEF)
+
+pipeline:
+  queue_size: 4
+  max_frame_age_s: 0.5
+
+reports:
+  kind: bearing_sighting.v1
+  subjects:                            # detector label -> the signed mission's subject (landing_pad.v1)
+    person: red
+  min_confidence: 0.5
+  ttl_s: 20
+  min_interval_s: 2.0
+  pose_wait_ms: 150
+  max_age_s: 5
+  max_retry_s: 15
+
+status:
+  path: /run/swarm-payload/status.json
+  interval_s: 2
+  min_free_mb: 8
+  hang_timeout_s: 30
+
+log_level: INFO
