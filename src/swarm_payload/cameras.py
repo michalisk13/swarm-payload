@@ -187,6 +187,10 @@ def capture_time(metadata: dict[str, Any], arrival_ns: int,
         return stamp, "frame_start", 0, None
     mid_first_row = stamp - exposure * 500  # E/2 in ns: E is in µs
     if readout_us is None:
+        # The basis names the instant, and this is mid-exposure (of the first row). API v2 has no label for
+        # "mid-exposure, row unknown" (CAPTURE_BASES: mid_exposure_row, frame_start, arrival), and
+        # frame_start would name SensorTimestamp itself, E/2 later than this value; the node reads the basis
+        # only for its default sigma, so the uncertainty of the unknown row goes in the explicit sigma.
         return mid_first_row, "mid_exposure_row", 0, FRAME_START_SIGMA_US
     return mid_first_row, "mid_exposure_row", readout_us * 1000, None
 

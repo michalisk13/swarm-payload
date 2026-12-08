@@ -1,5 +1,8 @@
 # Bench tests on the Pi
 
+**Props off.** Every test here runs the camera, the Hailo and, for T9, the node with the FC link on the
+bench: take the propellers off before powering the drone, and never run these on a drone in the swarm.
+
 The same code and tests that run on the laptop run on the drone's Pi 5. The camera and the Hailo are
 chosen by the app's own config (`--config`, `$SWARM_PAYLOAD_CONFIG`). On the laptop the backends are the
 synthetic camera and the mock detector, so laptop numbers are only a proxy. **A missing device is a
@@ -9,12 +12,20 @@ measured.
 
 ## Install (once per Pi)
 
+Prerequisites: the swarm-payload checkout `deploy/install.sh` was run from (`~/swarm-payload`), and a
+swarm-orchestrator checkout that has the branch `integ/apiv2-on-db14b24f` (`~/swarm-orchestrator`). The
+branch is local to the development laptop (not on origin, 2026-12-09): if the Pi's checkout lacks it, make
+the export on the laptop with `git -C swarm-orchestrator archive -o swarm-export.tar integ/apiv2-on-db14b24f swarm
+config`, copy the tar to the Pi and use `tar -xf swarm-export.tar -C /var/tmp/swarm-export` instead of the
+archive line below. The stress suite's e2e test runs the node's own code from it and FAILS without it.
+
 ```
 sudo systemctl stop swarm-payload                 # the camera and the Hailo have one user
 cd ~/swarm-payload && git pull                    # the checkout deploy/install.sh was run from
 python3 -m venv --system-site-packages /var/tmp/sp-test
 /var/tmp/sp-test/bin/pip install pytest==9.2.0 hypothesis==6.170.34
 # The stress suite's e2e test needs the node's own code (the orchestrator export):
+mkdir -p /var/tmp/swarm-export
 git -C ~/swarm-orchestrator archive integ/apiv2-on-db14b24f swarm config | tar -x -C /var/tmp/swarm-export
 export PYTHONPATH=/var/tmp/swarm-export
 ```

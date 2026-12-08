@@ -169,3 +169,18 @@ def test_at_the_nodes_default_5_hz_pose_few_sightings_are_skipped_and_reports_ar
             assert app.shutdown()
     finally:
         node.stop()
+
+
+def test_every_capture_basis_the_app_sends_is_one_the_node_knows() -> None:
+    """With no readout_us the stamp is mid-exposure of the first row; the node has no "row unknown" basis,
+    so it goes as mid_exposure_row with the frame-start sigma made explicit (cameras.capture_time)."""
+    from swarm.apps.reports import CAPTURE_BASES  # noqa: PLC0415
+
+    from swarm_payload.cameras import FRAME_START_SIGMA_US, capture_time  # noqa: PLC0415
+
+    now = 10**12
+    meta = {"SensorTimestamp": now - 30_000_000, "ExposureTime": 10_000}
+    for metadata, readout in ((meta, None), (meta, 16_000), ({"SensorTimestamp": now - 30_000_000}, None), ({}, None)):
+        basis = capture_time(metadata, now, readout)[1]
+        assert basis in CAPTURE_BASES
+    assert capture_time(meta, now, None)[3] == FRAME_START_SIGMA_US == CAPTURE_BASES["frame_start"]
