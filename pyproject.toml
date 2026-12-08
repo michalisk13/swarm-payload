@@ -10,7 +10,7 @@ requires-python = ">=3.13"
 dependencies = ["PyYAML==6.0.2"]
 
 [project.optional-dependencies]
-dev = ["pytest==9.2.0", "ruff==0.17.6", "mypy==2.4.1", "types-PyYAML==6.0.12.20261206"]
+dev = ["pytest==9.2.0", "ruff==0.17.6", "mypy==2.4.1", "types-PyYAML==6.0.12.20261206", "hypothesis==6.170.34"]
 
 [project.scripts]
 swarm-payload = "swarm_payload.__main__:main"
@@ -49,4 +49,10 @@ warn_return_any = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q -p no:cacheprovider"
+# The stress suite (minutes) and the hardware suite (a Pi with the camera and the Hailo) run only when
+# selected: `-m stress`, `-m hardware` (docs/bench-pi.md).
+addopts = "-q -p no:cacheprovider -m 'not stress and not hardware'"
+markers = [
+    "stress: limits, randomised faults, long runs and performance budgets (python -m pytest -m stress)",
+    "hardware: needs the Pi's front camera and Hailo-8 (python -m pytest -m hardware); fails, never skips, without them",
+]
