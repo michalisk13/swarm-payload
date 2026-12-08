@@ -145,6 +145,15 @@ def test_401_degrades_and_backs_off_while_the_token_is_unchanged(node: ScriptedN
     posts = node.calls("POST", REPORTS)
     assert 4 <= len(posts) <= 7  # paused 2, 4, 8, 16, 30, 30 s: bounded, never a request per sighting
     assert pub._auth_wait_s == 30.0
+    # main's recovery: once the node accepts the same token again, publishing resumes after the current
+    # pause (at most the 30 s cap) and the degrade clears; the back-off starts again from its floor.
+    node.scripts[("POST", REPORTS)].clear()
+    for _ in range(40):
+        offer(pub, clock)
+        drain(pub, clock, 1.0)
+    assert health.counters["accepted"] >= 1 and not health.has("not-permitted:unauthenticated")
+    assert pub._auth_wait_s == 0.0
+    assert all(p["headers"]["Authorization"] == "Bearer token" for p in node.calls("POST", REPORTS))
 
 
 def test_401_rereads_the_token_file_and_resumes_with_the_new_token(node: ScriptedNode, tmp_path: Path) -> None:
