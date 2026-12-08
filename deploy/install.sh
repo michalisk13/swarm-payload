@@ -110,20 +110,17 @@ fi
 install -m 0644 "$SRC/deploy/swarm-payload.service" "$UNIT"
 # Order after this Pi's node instance (swarm-orchestrator@<sysid>.service), never requiring it.
 bash "$SRC/deploy/node-order.sh" /etc/systemd/system
+# The payload runs in the node's apps slice (CPUWeight 10 against the node's 1000). A node without it
+# (an older branch) would leave systemd to create an empty slice at the default weight 100: install ours,
+# a byte-for-byte copy of the node's, when there is none (deploy/apps-slice.sh).
+bash "$SRC/deploy/apps-slice.sh" /etc/systemd/system
 systemctl daemon-reload
-# The payload runs in the node's apps slice (CPUWeight 10 against the node's 1000), which the swarm
-# node's installer creates. Without it systemd makes an empty slice of that name: the service still runs,
-# but without the node's priority over it.
-if [ ! -e /etc/systemd/system/swarm-apps.slice ] && [ ! -e /usr/lib/systemd/system/swarm-apps.slice ]; then
-    say "warning: swarm-apps.slice is not installed (the swarm node's deployment/install.sh installs it):" \
-        "the node has no CPU priority over this service until it is"
-fi
 CHECK_OK=0
 if [ -e "$ETC/token" ]; then
     if runuser -u "$USER_NAME" -- "$PREFIX/venv/bin/python" -m swarm_payload --config "$ETC/config.yaml" --check; then
         CHECK_OK=1
     else
-        say "the configuration check failed: fix $ETC/config.yaml (the stock model and COCO mappings are refused)"
+        say "the configuration check failed: fix $ETC/config.yaml (the stock COCO model is refused)"
     fi
 fi
 if [ "$ENABLE" -eq 1 ] && [ "$CHECK_OK" -ne 1 ]; then

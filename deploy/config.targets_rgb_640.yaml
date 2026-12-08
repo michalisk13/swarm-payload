@@ -84,8 +84,8 @@ pipeline:
 reports:
   kind: bearing_sighting.v1
   subjects:                            # detector label -> the signed mission's subject id (landing_pad.v1);
-    red: red                           # use the ids your signed mission names. A COCO class (person, car ...)
-    blue: blue                         # is refused: it is never a mission target
+    red: red                           # use the ids your signed mission names. The stock COCO model
+    blue: blue                         # (people, cars) is refused: it is never a mission target detector
     yellow: yellow
   min_confidence: 0.5
   ttl_s: 20

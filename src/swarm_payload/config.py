@@ -391,21 +391,24 @@ def parse(data: object) -> Config:
 
 
 def _refuse_stock_model(config: Config) -> None:
-    """The stock model, or a COCO class mapped to a mission subject, on a drone: a person or a car would be
-    published as a landing pad. Refused at `--check` and at start (exit 2), unless the config says it is a
-    bench test (detector.hailo.allow_stock_model)."""
+    """The stock COCO model on a drone: a person or a car would be published as a landing pad. Refused at
+    `--check` and at start (exit 2), unless the config says it is a bench test (allow_stock_model).
+
+    Only the stock model is refused, by its path or file name, or a configured label set that is COCO's 80
+    classes: a partner's own model may well have classes named person, car or boat. (The stock HEF's
+    sha256 is not pinned here: it was not available to verify.) A model whose labels resolve to COCO only
+    at open (an 80-class HEF without metadata.yaml) is refused by the Hailo backend then."""
     d = config.detector
     if d.backend != "hailo" or d.hailo.allow_stock_model:
         return
     hint = ("set detector.hailo.hef to the team's model (deploy/config.targets_rgb_640.yaml); "
             "detector.hailo.allow_stock_model: true is for a bench test only")
-    if d.hailo.hef == STOCK_HEF:
-        raise ConfigError(f"config.detector.hailo.hef: {STOCK_HEF} is the stock COCO model, "
+    if d.hailo.hef == STOCK_HEF or d.hailo.hef.name == STOCK_HEF.name:
+        raise ConfigError(f"config.detector.hailo.hef: {d.hailo.hef} is the stock COCO model, "
                           f"not a target detector: {hint}")
-    coco = sorted(set(config.reports.subjects) & set(COCO))
-    if coco:
-        raise ConfigError(f"config.reports.subjects: {coco} are COCO classes (people, vehicles, animals), never the "
-                          f"mission's targets: {hint}")
+    if tuple(d.hailo.labels) == COCO:
+        raise ConfigError(f"config.detector.hailo.labels: the 80 COCO classes (people, vehicles, animals) are "
+                          f"never the mission's targets: {hint}")
 
 
 class _StrictLoader(yaml.SafeLoader):

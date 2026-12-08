@@ -389,6 +389,11 @@ class HailoDetector:
     def _settings(self, files: ModelFiles, classes: int) -> tuple[str, str]:
         """Labels, score threshold and pad value: the config first, then the model's files, then defaults."""
         self.labels, labels_source = resolve_labels(self.cfg.labels, files, classes, self.cfg.hef)
+        if self.labels == COCO and not self.cfg.allow_stock_model:
+            # The config cannot see this: an 80-class HEF without metadata.yaml (or with COCO's names) is
+            # the COCO detector whatever its file is called, and its people and cars are no mission targets.
+            raise ModelFileError(f"{self.cfg.hef} resolves to the 80 COCO classes ({labels_source}): not a target "
+                                 "detector (detector.hailo.allow_stock_model: true is for a bench test only)")
         if self.cfg.score_threshold is not None:
             self.score_threshold, score_source = self.cfg.score_threshold, "config"
         elif files.onchip_score is not None:

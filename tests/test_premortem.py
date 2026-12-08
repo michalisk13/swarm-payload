@@ -151,12 +151,20 @@ def test_the_example_maps_no_coco_class_to_a_pad_and_names_no_stock_model() -> N
 @pytest.mark.parametrize("change, match", [
     ({"detector": {"backend": "hailo", "hailo": {"hef": "/usr/share/hailo-models/yolov8s_h8.hef"}}}, "stock COCO"),
     ({"detector": {"backend": "hailo"}}, "stock COCO"),  # the default hef is the stock model
-    ({"detector": {"backend": "hailo", "hailo": {"hef": "/opt/m/best.hef"}},
-      "reports": {"subjects": {"person": "red"}}}, "COCO classes"),
+    ({"detector": {"backend": "hailo", "hailo": {"hef": "/opt/models/x/yolov8s_h8.hef"}}}, "stock COCO"),
+    ({"detector": {"backend": "hailo", "hailo": {"hef": "/opt/m/best.hef", "labels": list(COCO)}},
+      "reports": {"subjects": {"person": "red"}}}, "80 COCO classes"),
 ])
 def test_the_stock_model_or_a_coco_mapping_is_refused_on_a_drone(change: dict[str, Any], match: str) -> None:
     with pytest.raises(ConfigError, match=match):
         make_config(**change)
+
+
+def test_a_partner_model_with_classes_named_like_cocos_is_accepted() -> None:
+    """A partner's own model may call its classes person or car: only the stock model is refused."""
+    cfg = make_config(detector={"backend": "hailo", "hailo": {"hef": "/opt/m/best.hef", "labels": ["person", "car"]}},
+                      reports={"subjects": {"person": "red", "car": "blue"}})
+    assert cfg.detector.hailo.labels == ("person", "car") and not cfg.detector.hailo.allow_stock_model
 
 
 def test_a_bench_may_run_the_stock_model_when_it_says_so() -> None:

@@ -320,3 +320,15 @@ def test_a_frame_that_is_not_bgr_uint8_is_refused(tmp_path: Path, hailo: fake_ha
     with pytest.raises(ValueError, match="BGR"):
         det.detect(Frame(1, 1, 2, "frame_start", 1280, 720, image))
     det.close()
+
+
+def test_an_80_class_model_that_resolves_to_coco_is_refused_at_open(tmp_path: Path, hailo: fake_hailo.State) -> None:
+    """The config cannot see it: an 80-class HEF without metadata.yaml is taken as COCO, the stock detector."""
+    hailo.classes = 80
+    det = detector(hef_dir(tmp_path))
+    with pytest.raises(ModelFileError, match="80 COCO classes"):
+        det.open()
+    bench = detector(hef_dir(tmp_path), allow_stock_model=True)
+    bench.open()
+    assert (bench.info or {})["labels"][0] == "person"
+    bench.close()

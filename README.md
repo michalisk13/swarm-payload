@@ -45,7 +45,9 @@ serial device, never sends a command, and opens no listening socket.
   `SensorTimestamp - ExposureTime/2`. With `camera.readout_us` (the rolling-shutter readout, measured
   in bench test T2) each sighting is stamped at its own box row, `+ readout * row/height`, and sent as
   `basis: mid_exposure_row` (the node assumes σ 1 ms). Without it the row is unknown: the same
-  `mid_exposure_row` stamp goes with an explicit `sigma_us: 20000`, the frame-start sigma. No
+  `mid_exposure_row` stamp goes with an explicit `sigma_us: 20000`, the frame-start sigma (API v2 has
+  no basis for "mid-exposure, row unknown", `frame_start` would name a different instant, and the node
+  uses the basis only for its default sigma, which the explicit one replaces). No
   `ExposureTime`: `SensorTimestamp` as `frame_start`. No plausible sensor stamp: `arrival` (σ 50 ms).
   A request whose `SensorTimestamp` does not advance is a held frame, not a new one.
 - **Receipt time**: when this process got the frame; frame freshness (`max_frame_age_s`) is judged on it.
@@ -73,9 +75,12 @@ readiness reasons.
 
 Detector labels map to the signed mission's subjects in `reports.subjects` (e.g. `red: red` for the
 targets model). A sighting of a subject the mission does not name is dropped before any request. The
-stock COCO model (`/usr/share/hailo-models/yolov8s_h8.hef`) and any COCO class in `reports.subjects`
-(`person`, `car` ...) are refused at `--check` and at start (exit 2): a person would be published as a
-landing pad. `detector.hailo.allow_stock_model: true` allows them for a bench test, never in flight.
+stock COCO model is refused at `--check` and at start (exit 2): a person would be published as a landing
+pad. It is recognised by its path or file name (`yolov8s_h8.hef`) or a configured `labels` list that is
+COCO's 80 classes; an 80-class model whose names resolve to COCO only at open (no `metadata.yaml`) is
+refused by the Hailo backend then (the detector stays degraded). A partner's own model with classes named
+`person` or `car` is accepted. `detector.hailo.allow_stock_model: true` allows the stock model for a bench
+test, never in flight.
 `deploy/config.targets_rgb_640.yaml` is the demo configuration for the red/blue/yellow model; it refuses
 to load until its `hef_sha256` placeholder is filled in. The installer never enables or starts the
 service when the check fails.
@@ -170,8 +175,12 @@ Weights act only under contention: then the node's slice gets 1000 shares to the
 `system.slice` (the VIO, journald, chrony) 100. The payload is not pinned: the VIO pins itself to cores
 2-3, and pinning the payload there as well would put it on exactly the VIO's cores. Its quota (1.8
 cores) is a hard cap even when the Pi is otherwise idle. `swarm-apps.slice` comes from the node's
-installer; `install.sh` warns when it is missing (systemd then makes an empty slice of that name and the
-node loses its priority over the payload). Bench test T8 checks the payload stays within its quota at
+installer on integ/apiv2-on-db14b24f; a node from merge/flight-build-vio has none (its node unit runs in
+`system.slice`, weight 100) and systemd would then create an empty slice at the default weight 100, level
+with the node and the VIO. `install.sh` therefore installs `deploy/swarm-apps.slice`, a byte-for-byte copy
+of the node's file, when the Pi has none (`deploy/apps-slice.sh`), and never replaces one the node
+installed; the node's installer finds the copy identical. Either way the node and the VIO outweigh the
+payload 100 (or 1000) to 10 under contention. Bench test T8 checks the payload stays within its quota at
 30 fps and the SoC below 80 °C.
 
 ### Temperature and supply
