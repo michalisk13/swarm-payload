@@ -1,0 +1,83 @@
+# swarm-payload: the onboard target detector (an API v2 app). Installed by deploy/install.sh.
+# It reads the front camera and the Hailo-8, and talks only to the swarm node's loopback API v2.
+# It has no flight authority, no serial device and no listening socket.
+[Unit]
+Description=Swarm payload target detector (API v2 app)
+Documentation=file:///opt/swarm-payload/README.md
+After=network.target
+# Start after the swarm node when it is installed, but never require it: without the node the app runs
+# degraded (node-unreachable) and recovers when the node comes up.
+After=swarm-orchestrator.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=swarm-payload
+Group=swarm-payload
+SupplementaryGroups=video
+ExecStart=/opt/swarm-payload/venv/bin/python -m swarm_payload --config /etc/swarm-payload/config.yaml
+Restart=on-failure
+RestartSec=5
+# 2 = a bad configuration, token or camera selection: restarting would not fix it.
+RestartPreventExitStatus=2
+# The supervisor pings every status interval while camera, detector and publisher make progress;
+# a call wedged in a driver stops the pings and systemd restarts the service.
+WatchdogSec=60
+TimeoutStartSec=60
+TimeoutStopSec=20
+KillMode=mixed
+RuntimeDirectory=swarm-payload
+RuntimeDirectoryMode=0750
+UMask=0027
+
+# The node keeps CPU and memory priority: cores 0-1 stay free for it (the node's own unit pins there),
+# the payload gets at most two cores' worth of time on 2-3 and a hard memory ceiling.
+CPUAffinity=2 3
+CPUQuota=180%
+CPUWeight=50
+Nice=5
+MemoryHigh=640M
+MemoryMax=768M
+TasksMax=64
+LimitNOFILE=1024
+
+# Hardening.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @swap @reboot @raw-io @debug @cpu-emulation @obsolete
+# Loopback HTTP to the node (AF_INET/AF_INET6), sd_notify and journald (AF_UNIX); libcamera watches
+# udev for camera hotplug (AF_NETLINK). No address beyond localhost is reachable.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+# Devices: only the cameras (V4L2 video and subdevices, the media controller, DMA heaps for libcamera
+# buffers) and the Hailo-8. Serial ports (ttyAMA*, ttyS*, ttyUSB*, ttyACM*) are not allowed, and the
+# user is not in dialout: the flight controller is unreachable from this service.
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-media rw
+DeviceAllow=char-dma_heap rw
+DeviceAllow=/dev/hailo0 rw
+ReadOnlyPaths=/etc/swarm-payload
+
+[Install]
+WantedBy=multi-user.target

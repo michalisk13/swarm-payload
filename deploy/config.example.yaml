@@ -39,7 +39,7 @@ detector:
   backend: hailo                       # hailo | mock
   failure_streak: 5
   hailo:
-    hef: /usr/share/hailo-models/yolov8s_h8.hef   # the team's model: /home/<user>/models/targets_rgb_640/<file>.hef
+    hef: /usr/share/hailo-models/yolov8s_h8.hef   # the team model: /opt/swarm-payload/models/targets_rgb_640/<file>.hef (not ~/models: ProtectHome)
     score_threshold: 0.4
     labels: []                         # class names in model order; empty = COCO (the stock HEF)
 
