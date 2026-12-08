@@ -15,7 +15,7 @@ from typing import Any
 
 from .config import CameraConfig
 from .logs import log
-from .model import Frame, FrameSource
+from .model import CaptureBasis, Frame, FrameSource
 
 LOG = logging.getLogger("swarm_payload.camera")
 # A sensor stamp further than this from the arrival time is not trusted as CLOCK_MONOTONIC.
@@ -155,25 +155,106 @@ def camera_infos() -> list[dict[str, Any]]:
     return infos
 
 
+# The frame-start basis' 1-sigma in API v2 (swarm/apps/reports.py CAPTURE_BASES): sent explicitly with a
+# mid-exposure stamp whose row term is unknown, so the node does not assume the 1 ms of a full one.
+FRAME_START_SIGMA_US = 20_000
+MAX_EXPOSURE_US = 1_000_000  # longer than any frame this app configures: a larger value is not trusted
+# How long close() waits for a capture job that cancel_all_and_flush() could no longer cancel: that job
+# has already taken its request in the camera's event loop and is signalled right after it.
+DRAIN_TIMEOUT_S = 1.0
+
+
+def capture_time(metadata: dict[str, Any], arrival_ns: int,
+                 readout_us: int | None) -> tuple[int, CaptureBasis, int, int | None]:
+    """The capture time of a picamera2 frame from its own request's metadata, as
+    (capture_mono_ns, basis, readout_ns, sigma_us).
+
+    `SensorTimestamp` is the start of readout of the first row on CLOCK_MONOTONIC (rp1-cfe stamps the
+    CSI frame-start interrupt; the Picamera2 manual: "the time ... that the first pixel was read out";
+    picamera2's own wait_for_timestamp_ takes SensorTimestamp - 1000 * ExposureTime as the start of
+    exposure, so ExposureTime is in microseconds). Each row is exposed for ExposureTime ending at its
+    readout, so the first row's mid-exposure is SensorTimestamp - ExposureTime / 2 and row r's is that
+    plus r's share of the readout (orchestrator docs/research/time-sync-and-timestamps.md §1.1; the few
+    embedded-data lines before row 0, ~20 µs, are inside the 1 ms the node assumes).
+
+    Fallbacks, never silent (the basis says which): no ExposureTime -> frame_start; no plausible sensor
+    stamp (missing, or not within MAX_SENSOR_SKEW_NS before arrival: not CLOCK_MONOTONIC) -> arrival."""
+    stamp = metadata.get("SensorTimestamp")
+    if isinstance(stamp, bool) or not isinstance(stamp, int) or not 0 <= arrival_ns - stamp <= MAX_SENSOR_SKEW_NS:
+        return arrival_ns, "arrival", 0, None
+    exposure = metadata.get("ExposureTime")
+    if isinstance(exposure, bool) or not isinstance(exposure, int) or not 0 < exposure <= MAX_EXPOSURE_US:
+        return stamp, "frame_start", 0, None
+    mid_first_row = stamp - exposure * 500  # E/2 in ns: E is in µs
+    if readout_us is None:
+        return mid_first_row, "mid_exposure_row", 0, FRAME_START_SIGMA_US
+    return mid_first_row, "mid_exposure_row", readout_us * 1000, None
+
+
 class Picamera2Source:
-    """A Pi camera through picamera2 (libcamera). The capture time is the frame's SensorTimestamp
-    (libcamera stamps the frame start on CLOCK_MONOTONIC, the clock API v2 maps), so the node pairs the
-    detection with its pose at the instant the frame was exposed, not when we got around to it."""
+    """A Pi camera through picamera2 (libcamera), frames stamped by `capture_time`.
+
+    The read is built on picamera2 0.3.39's job semantics (picamera2.py dispatch_functions,
+    process_requests, cancel_all_and_flush; job.py):
+
+    - `capture_request(wait=False)` appends a Job to the camera's job list and returns it. The camera's
+      event loop runs it when a request completes: the Job pops that CompletedRequest, and from then on
+      the request is ours to release. `wait(job, timeout)` raising TimeoutError does NOT remove the Job:
+      it stays queued and later takes a request. A Job abandoned on a timeout therefore leaks one camera
+      buffer each time (4 here), and a stalled camera stops for good.
+    - So at most one Job is outstanding, and it is carried across reads: a read that times out keeps the
+      Job and the next read waits on the same Job. Every request a Job hands back is released in a
+      `finally`, so each acquired request is released exactly once.
+    - close() first cancels queued Jobs (`cancel_all_and_flush`, under the camera lock: a Job either is
+      still queued and gets CancelledError, or has already taken its request and is signalled at once),
+      collects and releases a request the carried Job may hold, then stops the camera. Cancelling first
+      also matters for stop(): it is itself a Job queued behind ours, and on a stalled camera our Job
+      would never finish, so stop() would wait for ever.
+
+    The camera is also checked after it opens: the camera libcamera opened must be the one selected
+    (Model and Id from its own camera_properties, not the enumeration) and a colour sensor, and every
+    frame must be height x width x 3 (RGB888, B,G,R in memory): a frame that is not is refused, never
+    guessed, because a swapped channel order swaps classes on a colour-target model without any error.
+    """
 
     name = "picamera2"
 
-    def __init__(self, cfg: CameraConfig, now_ns: Callable[[], int] = time.monotonic_ns) -> None:
+    def __init__(self, cfg: CameraConfig, now_ns: Callable[[], int] = time.monotonic_ns,
+                 factory: Callable[[int], Any] | None = None,
+                 infos: Callable[[], list[dict[str, Any]]] = camera_infos) -> None:
         self.cfg, self.now_ns = cfg, now_ns
+        self._factory, self._infos = factory, infos
         self._cam: Any = None
+        self._job: Any = None
         self._seq = itertools.count(1)
+        self._last_stamp = 0
         self.unstamped = 0  # frames whose sensor stamp was missing or implausible (arrival used)
+        self.repeated = 0  # requests whose SensorTimestamp did not advance (a held frame, not a new one)
+        self.requests_taken = 0  # CompletedRequests handed to us...
+        self.requests_released = 0  # ...and released: equal whenever the source is closed
 
     def open(self) -> None:
-        from picamera2 import Picamera2  # noqa: PLC0415  (Raspberry Pi OS python3-picamera2)
+        infos = self._infos()
+        num = select_camera(infos, self.cfg)  # re-checked at every (re)open
+        selected = next((i for i in infos if i.get("Num") == num), {})
+        factory = self._factory
+        if factory is None:
+            from picamera2 import Picamera2  # noqa: PLC0415  (Raspberry Pi OS python3-picamera2)
 
-        num = select_camera(camera_infos(), self.cfg)  # re-checked at every (re)open
+            factory = Picamera2
         try:
-            self._cam = Picamera2(num)
+            self._cam = factory(num)
+            props = dict(self._cam.camera_properties or {})
+            model, cam_id = str(props.get("Model", "")).strip(), props.get("Id")
+            if str(selected.get("Model", "")).strip().lower() != model.lower() or (
+                    selected.get("Id") is not None and cam_id is not None and cam_id != selected.get("Id")):
+                raise CameraSelectionError(f"asked for camera {num} ({selected.get('Model')}, {selected.get('Id')}) "
+                                           f"but libcamera opened {model} ({cam_id})")
+            if model.lower() in {m.lower() for m in self.cfg.forbidden_models} or cam_id in self.cfg.forbidden_ids:
+                raise CameraSelectionError(f"libcamera opened {model} ({cam_id}), "
+                                           "a camera the detector must never open")
+            if props.get("ColorFilterArrangement") == 5:  # libcamera: 5 = MONO
+                raise CameraSelectionError(f"{model} is a monochrome sensor: not the detector's colour camera")
             frame_us = int(1e6 / self.cfg.fps)
             config = self._cam.create_video_configuration(
                 main={"size": (self.cfg.width, self.cfg.height), "format": "RGB888"},
@@ -181,45 +262,82 @@ class Picamera2Source:
                 buffer_count=4,
             )
             self._cam.configure(config)
+            main = (self._cam.camera_config or {}).get("main") or {}
+            if main.get("format") != "RGB888" or tuple(main.get("size") or ()) != (self.cfg.width, self.cfg.height):
+                raise RuntimeError(f"the camera configured {main.get('format')} {main.get('size')}, "
+                                   f"not RGB888 {self.cfg.width}x{self.cfg.height}")
             self._cam.start()
-            log(LOG, logging.INFO, "camera-open", num=num, model=self._cam.camera_properties.get("Model"),
+            self._last_stamp = 0
+            log(LOG, logging.INFO, "camera-open", num=num, model=model, id=cam_id,
                 size=[self.cfg.width, self.cfg.height], fps=self.cfg.fps)
         except BaseException:
             self.close()  # a half-opened camera holds the device: the next open would fail "busy"
             raise
 
     def read(self, timeout_s: float) -> Frame | None:
-        if self._cam is None:
+        cam = self._cam
+        if cam is None:
             raise RuntimeError("camera is closed")
-        # Asynchronous request plus a bounded wait: a camera that stops delivering must not block this
-        # thread past the stop flag or the hang watchdog's view of it.
-        job = self._cam.capture_request(wait=False)
+        if self._job is None:
+            self._job = cam.capture_request(wait=False)
         try:
-            request = self._cam.wait(job, timeout=timeout_s)
+            request = cam.wait(self._job, timeout=timeout_s)
         except TimeoutError:
-            return None
+            return None  # the Job stays outstanding; the next read waits on it, nothing is lost or leaked
+        except Exception:
+            self._job = None  # the Job failed or was cancelled: it holds no request
+            raise
+        self._job = None
         if request is None:
             return None
+        self.requests_taken += 1
         try:
             metadata = request.get_metadata()
-            image = request.make_array("main").copy()
+            image = request.make_array("main")  # already a copy (picamera2 request.py make_array)
         finally:
             request.release()  # an unreleased request starves the camera of buffers
+            self.requests_released += 1
         arrival = self.now_ns()
+        if getattr(image, "shape", None) != (self.cfg.height, self.cfg.width, 3):
+            raise ValueError(f"frame is {getattr(image, 'shape', None)}, expected "
+                             f"{(self.cfg.height, self.cfg.width, 3)} (RGB888): channel order cannot be trusted")
         stamp = metadata.get("SensorTimestamp")
-        if not isinstance(stamp, int) or not 0 <= arrival - stamp <= MAX_SENSOR_SKEW_NS:
+        if isinstance(stamp, int) and not isinstance(stamp, bool) and stamp <= self._last_stamp:
+            self.repeated += 1  # not a new exposure: a held frame must look like no frame (stall detection)
+            return None
+        capture, basis, readout_ns, sigma_us = capture_time(metadata, arrival, self.cfg.readout_us)
+        if basis == "arrival":
             self.unstamped += 1
-            return Frame(next(self._seq), arrival, arrival, "arrival", image.shape[1], image.shape[0], image)
-        return Frame(next(self._seq), stamp, arrival, "frame_start", image.shape[1], image.shape[0], image)
+        else:
+            self._last_stamp = int(stamp)  # an int: capture_time checked it
+        return Frame(next(self._seq), capture, arrival, basis, self.cfg.width, self.cfg.height, image,
+                     readout_ns, sigma_us)
 
     def close(self) -> None:
         cam, self._cam = self._cam, None
-        if cam is not None:
-            for step in (cam.stop, cam.close):
+        job, self._job = self._job, None
+        if cam is None:
+            return
+        try:
+            cam.cancel_all_and_flush()
+        except Exception as error:
+            log(LOG, logging.WARNING, "camera-close-error", step="cancel_all_and_flush", error=str(error))
+        if job is not None:
+            try:
+                request = cam.wait(job, timeout=DRAIN_TIMEOUT_S)
+            except Exception:  # cancelled (the usual case), failed, or never signalled: holds nothing
+                request = None
+            if request is not None:
+                self.requests_taken += 1
                 try:
-                    step()
-                except Exception as error:  # closing must release what it can, whatever failed first
-                    log(LOG, logging.WARNING, "camera-close-error", step=step.__name__, error=str(error))
+                    request.release()
+                finally:
+                    self.requests_released += 1
+        for step in (cam.stop, cam.close):
+            try:
+                step()
+            except Exception as error:  # closing must release what it can, whatever failed first
+                log(LOG, logging.WARNING, "camera-close-error", step=step.__name__, error=str(error))
 
 
 def make_source(cfg: CameraConfig) -> FrameSource:

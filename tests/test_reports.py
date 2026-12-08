@@ -68,3 +68,12 @@ def test_report_shape() -> None:
     assert report["captured_at"] == {"mono_ns": 123_456_789, "basis": "frame_start", "sigma_us": 400}
     assert set(report["body"]) <= {"angle_x_rad", "angle_y_rad", "angular_size_rad", "camera_id", "confidence_pct",
                                    "occupied", "edge_clipped", "fills_frame", "size_mismatch"}
+
+
+def test_the_capture_sigma_comes_from_the_config_then_the_source_then_the_api_default() -> None:
+    s = Sighting("red", Detection("t", 0.9, 300, 200, 340, 240), 10**12, 10**12, "mid_exposure_row", 640, 480, 20_000)
+    captured = build_report(s, CameraModel.from_api(CAMERA), 20, None)["captured_at"]
+    assert captured == {"mono_ns": 10**12, "basis": "mid_exposure_row", "sigma_us": 20_000}
+    assert build_report(s, CameraModel.from_api(CAMERA), 20, 500)["captured_at"]["sigma_us"] == 500
+    full = Sighting("red", s.detection, 10**12, 10**12, "mid_exposure_row", 640, 480, None)
+    assert "sigma_us" not in build_report(full, CameraModel.from_api(CAMERA), 20, None)["captured_at"]

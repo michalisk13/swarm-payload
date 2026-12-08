@@ -10,8 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-# What the capture time marks (API v2 CaptureBasis): picamera2's SensorTimestamp is the frame start;
-# a source with no sensor stamp says "arrival" so the node widens the timing sigma accordingly.
+# What the capture time marks (API v2 CaptureBasis, swarm/apps/reports.py CAPTURE_BASES): the sighting's
+# own instant, the mid-exposure of its rows ("mid_exposure_row", the node assumes 1 ms); the frame start
+# ("frame_start", 20 ms: half a rolling-shutter readout off); or the frame's arrival in the app
+# ("arrival", 50 ms). A source with no sensor stamp says "arrival".
 CaptureBasis = Literal["mid_exposure_row", "frame_start", "arrival"]
 
 
@@ -24,6 +26,16 @@ class Frame:
     width: int
     height: int
     image: object  # backend-specific pixels (numpy array on the Pi; opaque for synthetic frames)
+    # Rolling-shutter row term: with basis mid_exposure_row and readout_ns > 0, `capture_mono_ns` is the
+    # mid-exposure of the first row and row y is exposed readout_ns * y / height later.
+    readout_ns: int = 0
+    sigma_us: int | None = None  # the capture time's 1-sigma when the basis' API default would overstate it
+
+    def capture_at_row(self, y: float) -> int:
+        """The capture time of the pixels at row `y` (clamped to the frame): the sighting's own instant."""
+        if self.readout_ns <= 0 or self.height <= 0:
+            return self.capture_mono_ns
+        return self.capture_mono_ns + round(self.readout_ns * min(max(y, 0.0), float(self.height)) / self.height)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +50,7 @@ class Detection:
     y_max: float
 
     def valid_for(self, width: int, height: int) -> bool:
+        # NaN fails every comparison, so a NaN score or coordinate is invalid here too.
         return (
             0.0 <= self.confidence <= 1.0
             and 0.0 <= self.x_min < self.x_max <= width
@@ -56,6 +69,7 @@ class Sighting:
     basis: CaptureBasis
     frame_width: int
     frame_height: int
+    sigma_us: int | None = None
 
 
 class FrameSource(Protocol):
