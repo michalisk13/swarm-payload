@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 from conftest import CAMERA, ScriptedNode, make_config
 
 from swarm_payload.health import Health
-from swarm_payload.node import NodeApi
+from swarm_payload.node import NodeApi, TokenSource
 from swarm_payload.publisher import NodeContext
 from swarm_payload.watcher import Watcher
 
@@ -54,3 +55,27 @@ def test_a_major_api_version_mismatch_is_refused(node: ScriptedNode) -> None:
     node.defaults[("GET", "/api/v2/picture")] = (200, {}, {"X-Swarm-API-Version": "3.0.0"})
     w, _, health = watcher(node)
     assert not w.refresh() and health.has("node:api-version")
+
+
+def test_a_401_on_the_picture_rereads_the_token_file(node: ScriptedNode, tmp_path: Path) -> None:
+    path = tmp_path / "token"
+    path.write_text("new")
+    path.chmod(0o640)
+    tokens = TokenSource("old", path, lambda: 0.0)
+    node.script("GET", "/api/v2/picture", (401, {"code": "unauthenticated", "status": 401}, {}))
+    context, health = NodeContext(), Health(lambda: 0.0)
+    w = Watcher(NodeApi.connect(node.url, tokens, 2.0, 8.0), make_config().camera, context, health, threading.Event())
+    assert not w.refresh() and health.has("node:unauthenticated") and health.counters["token-reloaded"] == 1
+    assert w.refresh() and not health.has("node:unauthenticated")
+    assert node.calls("GET", "/api/v2/picture")[-1]["headers"]["Authorization"] == "Bearer new"
+
+
+def test_report_states_and_codes_from_the_node_are_clamped(node: ScriptedNode) -> None:
+    w, _, health = watcher(node)
+    for i in range(50):
+        w._handle({"type": "report.done", "data": {"state": f"weird-{i}"}})
+    w._handle({"type": "report.done", "data": {"state": "delivered"}})
+    assert health.counters["done:other"] == 50 and health.counters["done:delivered"] == 1
+    node.defaults[("GET", "/api/v2/picture")] = (500, {"code": "x" * 300, "status": 500}, {})
+    w.refresh()
+    assert health.has("node:other") and not [r for r in health.snapshot()["reasons"] if "xxx" in r]

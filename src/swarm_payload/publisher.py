@@ -10,12 +10,18 @@ retried with the same key and body after the node's `retry_after_ms` (doubling, 
 report's own deadline; a lost response therefore comes back as `200 replayed`, never as a second
 report. Any other refusal is final for that report (counted by code); refusals that say the app may
 not publish here (401, 403, 409) pause publishing and degrade readiness until a publish succeeds.
+
+A 401 means the node no longer accepts our token: the token file is re-read (an operator rotating the
+token does not need to restart the app), and publishing resumes at once with a new token or after a
+doubling pause (2 s .. 30 s) with the same one. Codes from the node are clamped to the known set before
+they become counter keys or readiness reasons (`node.code_key`).
 """
 
 from __future__ import annotations
 
 import itertools
 import logging
+import math
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -25,17 +31,27 @@ from typing import Any
 from .config import ReportsConfig
 from .health import Health
 from .logs import log
+from .metrics import Metrics
 from .model import Sighting
-from .node import NodeApi, NodeError, Problem, backoff
+from .node import POSE_REASONS, NodeApi, NodeError, Problem, backoff, code_key
 from .reports import CameraModel, MappingError, build_report
 
 LOG = logging.getLogger("swarm_payload.publisher")
 NS = 1_000_000_000
 POSE_UNAVAILABLE = ("pose-unavailable", "no-pose-yet", "no-pose-source")
-AUTH_PAUSE_S = 30.0
+AUTH_PAUSE_S = 30.0  # the cap of the 401 pause
+AUTH_FLOOR_S = 2.0
+AUTH_RETRY_NEW_TOKEN_S = 0.2
 NOT_PERMITTED_PAUSE_S = 60.0
 NO_ANSWER_FLOOR_S = 0.5
-RECENT_PER_SUBJECT = 16  # > fps x pose_wait at 30 fps and 150 ms
+RECENT_PER_SUBJECT = 16  # the floor of the per-subject buffer; see recent_per_subject()
+
+
+def recent_per_subject(fps: float, pose_wait_ms: int) -> int:
+    """How many recent sightings to keep per subject: more than arrive during one pose wait, or the oldest
+    is pushed out before any ripens and nothing is ever published (60 fps x 300 ms is 18 > 16). Bounded by
+    the config's limits: 60 fps x 2 s + 8 = 128."""
+    return max(RECENT_PER_SUBJECT, math.ceil(fps * pose_wait_ms / 1000) + 8)
 # Codes whose refusal means "not on this node as configured", not "this report was wrong".
 NOT_PERMITTED = ("publish-not-granted", "tasking-off", "not-carried", "kind-not-publishable", "no-camera",
                  "no-pose-source", "unknown-camera", "scope-missing", "unauthenticated", "api-version")
@@ -68,13 +84,17 @@ class InFlight:
     retry_at_ns: int = 0
     wait_s: float = 0.0
     attempts: int = 0
+    received_ns: int = 0
 
 
 class Publisher:
     def __init__(self, cfg: ReportsConfig, capture_sigma_us: int | None, api: NodeApi, context: NodeContext,
-                 health: Health, now_ns: Callable[[], int], run_id: str) -> None:
+                 health: Health, now_ns: Callable[[], int], run_id: str, metrics: Metrics | None = None,
+                 fps: float = 30.0) -> None:
         self.cfg, self.sigma_us, self.api, self.context, self.health = cfg, capture_sigma_us, api, context, health
-        self.now_ns, self.run_id = now_ns, run_id
+        self.now_ns, self.run_id, self.metrics = now_ns, run_id, metrics
+        self._auth_wait_s = 0.0
+        self.recent_max = recent_per_subject(fps, cfg.pose_wait_ms)
         self._lock = threading.Lock()
         self.pending: dict[str, deque[Sighting]] = {}
         self.last_sent_ns: dict[str, int] = {}
@@ -86,12 +106,20 @@ class Publisher:
     # --- from the detector thread ------------------------------------------------------------------
 
     def offer(self, s: Sighting) -> None:
+        """Never blocks on the node: a lock held for a few dict operations, nothing else (the detector
+        thread calls it per detection)."""
         _, subjects = self.context.get()
         if subjects is not None and s.subject not in subjects:
             self.health.count("dropped:not-a-mission-subject")
             return
+        if s.capture_mono_ns > s.received_mono_ns:
+            # Captured after its frame arrived: a bad stamp (a readout_us longer than the real readout, a
+            # source's clock). Kept, it would never ripen and, as the newest, would make every later
+            # sighting of the subject look out of order: the subject silenced until the clock caught up.
+            self.health.count("dropped:future-capture")
+            return
         with self._lock:
-            recent = self.pending.setdefault(s.subject, deque(maxlen=RECENT_PER_SUBJECT))
+            recent = self.pending.setdefault(s.subject, deque(maxlen=self.recent_max))
             if recent and s.capture_mono_ns <= recent[-1].capture_mono_ns:
                 last = recent[-1]  # the same frame again (or out of order): keep the more confident one
                 if s.capture_mono_ns == last.capture_mono_ns and s.detection.confidence > last.detection.confidence:
@@ -133,7 +161,8 @@ class Publisher:
         # The report may be retried until whichever comes first: its ttl on the capture time, or the
         # retry bound (a long-dead capture is not worth a radio frame even if still inside its ttl).
         deadline = min(sighting.capture_mono_ns + self.cfg.ttl_s * NS, now + int(self.cfg.max_retry_s * NS))
-        self.inflight = InFlight(report, f"{self.run_id}.{next(self._keys)}", deadline)
+        self.inflight = InFlight(report, f"{self.run_id}.{next(self._keys)}", deadline,
+                                 received_ns=sighting.received_mono_ns)
         self.last_sent_ns[sighting.subject] = now
         if self.api.bucket.take():
             self._send(self.inflight)
@@ -166,19 +195,21 @@ class Publisher:
 
     def _put_back(self, s: Sighting) -> None:
         with self._lock:
-            recent = self.pending.setdefault(s.subject, deque(maxlen=RECENT_PER_SUBJECT))
+            recent = self.pending.setdefault(s.subject, deque(maxlen=self.recent_max))
             if not recent or recent[0].capture_mono_ns > s.capture_mono_ns:
                 recent.appendleft(s)
 
     def _pose_ok(self, s: Sighting, now: int) -> bool:
         """The node must hold a pose at the capture time: the bearing is useless without one, and the
         node never extrapolates. When it has none, the sighting is skipped and counted."""
+        t0 = self.now_ns()
         try:
             pose = self.api.pose_at(s.capture_mono_ns)
         except NodeError as error:
             p = error.problem
             if p.code in POSE_UNAVAILABLE:
-                self.health.count(f"skipped:pose-unavailable:{p.reason or p.code}")
+                why = code_key(p.reason, POSE_REASONS) if p.reason else code_key(p.code)
+                self.health.count(f"skipped:pose-unavailable:{why}")
             elif p.transient:
                 self._put_back(s)
                 self._pause(now, backoff(0.0, p.retry_after_s or NO_ANSWER_FLOOR_S))
@@ -186,6 +217,8 @@ class Publisher:
             else:
                 self._refused(p, now)
             return False
+        if self.metrics is not None:
+            self.metrics.observe("pose_lookup_ms", (self.now_ns() - t0) / 1e6)
         position, attitude = pose.get("position") or {}, pose.get("attitude") or {}
         if not (position.get("valid") and attitude.get("valid")):
             self.health.count("skipped:pose-invalid")
@@ -206,6 +239,7 @@ class Publisher:
 
     def _send(self, f: InFlight) -> None:
         f.attempts += 1
+        t0 = self.now_ns()
         try:
             answer = self.api.publish(f.report, f.key)
         except NodeError as error:
@@ -213,13 +247,20 @@ class Publisher:
             if p.transient:
                 f.wait_s = backoff(f.wait_s, p.retry_after_s or NO_ANSWER_FLOOR_S)
                 f.retry_at_ns = self.now_ns() + int(f.wait_s * NS)
-                self.health.count(f"retry:{p.code}")
+                self.health.count(f"retry:{code_key(p.code)}")
                 self._degrade_transient(p)
             else:
                 self.inflight = None
                 self._refused(p, self.now_ns())
             return
         self.inflight = None
+        self._auth_wait_s = 0.0
+        if self.metrics is not None:
+            now = self.now_ns()
+            self.metrics.observe("publish_request_ms", (now - t0) / 1e6)
+            self.metrics.observe("capture_to_accepted_ms", (now - f.report["captured_at"]["mono_ns"]) / 1e6)
+            if f.received_ns:
+                self.metrics.observe("receipt_to_accepted_ms", (now - f.received_ns) / 1e6)
         status = self.api.client.last_status
         self.health.count("replayed" if answer.get("replayed") else {202: "coalesced"}.get(status or 0, "accepted"))
         for reason in self._blocking:
@@ -229,17 +270,28 @@ class Publisher:
             state=answer.get("state"), attempts=f.attempts)
 
     def _degrade_transient(self, p: Problem) -> None:
-        reason = "node-unreachable" if p.code == "no-answer" else f"node:{p.code}"
+        reason = "node-unreachable" if p.code == "no-answer" else f"node:{code_key(p.code)}"
         self._blocking.add(reason)
         self.health.degrade(reason, p.detail)
 
     def _refused(self, p: Problem, now: int) -> None:
-        self.health.count(f"refused:{p.code}")
-        if p.code in NOT_PERMITTED or p.status in (401, 403):
-            reason = f"not-permitted:{p.code}"
+        code = code_key(p.code)
+        self.health.count(f"refused:{code}")
+        if p.status == 401:
+            reason = f"not-permitted:{code}"
             self._blocking.add(reason)
             self.health.degrade(reason, p.detail)
-            self._pause(now, AUTH_PAUSE_S if p.status == 401 else NOT_PERMITTED_PAUSE_S)
+            if self.api.refresh_token():
+                self.health.count("token-reloaded")
+                self._pause(now, AUTH_RETRY_NEW_TOKEN_S)
+            else:
+                self._auth_wait_s = backoff(self._auth_wait_s, AUTH_FLOOR_S, AUTH_PAUSE_S)
+                self._pause(now, self._auth_wait_s)
+        elif p.code in NOT_PERMITTED or p.status == 403:
+            reason = f"not-permitted:{code}"
+            self._blocking.add(reason)
+            self.health.degrade(reason, p.detail)
+            self._pause(now, NOT_PERMITTED_PAUSE_S)
         elif p.code == "clock-epoch-changed":
             self.context.refresh.set()
         level = logging.ERROR if p.status == 400 else logging.INFO  # a 400 is a bug in this app

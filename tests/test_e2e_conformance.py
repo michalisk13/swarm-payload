@@ -126,3 +126,46 @@ def test_reports_reach_the_leader_and_faults_are_ridden_out(system: tuple[Any, A
     # Over the whole run: no malformed, ungranted or otherwise refused report.
     assert not [k for k in c if k.startswith("refused:")], dict(c)
     assert all(app.status()["workers_alive"].values())
+
+
+def test_at_the_nodes_default_5_hz_pose_few_sightings_are_skipped_and_reports_are_geolocated() -> None:
+    """The node's built-in attitude rate is 5 Hz (pose.py DEFAULT_HZ) and it waits at most 60 ms for the
+    sample after a capture: the app's default pose wait must cover that (review M1; bench test T9 < 5 %)."""
+    policy = AppsPolicy({APP_ID: AppGrant(publish_kinds=("bearing_sighting.v1",))},
+                        subjects=(conformance.parse_subject("landing_pad.v1:red:size_m=2,capacity=2"),), explicit=True)
+    node = conformance.ConformanceNode(policy, pose_hz=5.0,
+                                       cameras=(NodeCamera(id="front", pitch_deg=0.0, hfov_deg=90.0, vfov_deg=60.0,
+                                                           width_px=1280, height_px=720),))
+    node.start()
+    try:
+        cfg = make_config(node={"url": node.base_url}, camera={"fps": 10}, reports={"min_interval_s": 0.5, "ttl_s": 30})
+        assert cfg.reports.pose_wait_ms >= 300
+        app = App(cfg, token=node.tokens[APP_ID])
+        app.start()
+        try:
+            c = app.health.counters
+
+            def published() -> int:
+                return c["accepted"] + c["coalesced"] + c["replayed"]
+
+            def skipped() -> int:
+                return sum(v for k, v in c.items() if k.startswith("skipped:pose-unavailable"))
+
+            # Warm-up: until the node's history holds a pose, captures are before it (before-history).
+            wait_for(lambda: published() >= 2, timeout_s=20)
+            published0, skipped0 = published(), skipped()
+            wait_for(lambda: published() - published0 >= 20, timeout_s=60)
+            n_skipped, n_published = skipped() - skipped0, published() - published0
+            assert n_skipped / (n_skipped + n_published) < 0.05, dict(c)
+            reader = v2.Client(node.base_url, node.tokens[APP_ID])
+            report = reader.get_report(reader.list_reports()["reports"][0]["report_id"])
+            # The node paired it with its pose at the capture time (interpolated across the 5 Hz bracket),
+            # made the ray FACT and the leader acknowledged it.
+            pose = report["pose_used"]
+            assert pose["interpolated"] and pose["mono_ns"] == report["captured_at"]["mono_ns"]
+            assert report["ref"].startswith("fact.") and report["delivery"]["acknowledged"], report
+            assert report["captured_at"]["basis"] == "frame_start"  # the synthetic camera's stamp
+        finally:
+            assert app.shutdown()
+    finally:
+        node.stop()

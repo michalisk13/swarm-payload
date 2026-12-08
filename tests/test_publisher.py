@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
 from conftest import CAMERA, SUBJECT, FakeClock, ScriptedNode, make_config, problem
 
 from swarm_payload.health import Health
 from swarm_payload.model import Detection, Sighting
-from swarm_payload.node import NodeApi
+from swarm_payload.node import NodeApi, TokenSource
 from swarm_payload.publisher import NodeContext, Publisher
 from swarm_payload.reports import CameraModel
 
@@ -128,23 +131,86 @@ def test_a_lost_response_is_retried_with_the_same_key_and_body(node: ScriptedNod
     assert health.counters["retry:no-answer"] == 1 and health.counters["replayed"] == 1
 
 
-def test_401_degrades_and_pauses_publishing(node: ScriptedNode) -> None:
+def test_401_degrades_and_backs_off_while_the_token_is_unchanged(node: ScriptedNode) -> None:
     clock = FakeClock()
     pub, health = make(node, clock)
-    node.script("POST", REPORTS, problem(401, "unauthenticated"))
+    node.script("POST", REPORTS, *[problem(401, "unauthenticated")] * 100)
     offer(pub, clock)
-    clock.advance(0.2)
+    clock.advance(0.4)
     drain(pub, clock, 0.3)
     assert health.has("not-permitted:unauthenticated")
-    before = len(node.requests)
-    for _ in range(20):
+    for _ in range(60):  # a minute of fresh sightings against a node that keeps refusing the token
         offer(pub, clock)
         drain(pub, clock, 1.0)
-    assert len(node.requests) - before <= 2  # paused 30 s: nothing for 20 s, then one probe
-    for _ in range(12):  # the pause ends after 30 s: a fresh sighting then goes through
+    posts = node.calls("POST", REPORTS)
+    assert 4 <= len(posts) <= 7  # paused 2, 4, 8, 16, 30, 30 s: bounded, never a request per sighting
+    assert pub._auth_wait_s == 30.0
+
+
+def test_401_rereads_the_token_file_and_resumes_with_the_new_token(node: ScriptedNode, tmp_path: Path) -> None:
+    clock = FakeClock()
+    token_file = tmp_path / "token"
+    token_file.write_text("old-token\n")
+    token_file.chmod(0o640)
+    tokens = TokenSource("old-token", token_file, clock.seconds)
+    cfg = make_config()
+    health, context = Health(clock.seconds), NodeContext()
+    context.set(CameraModel.from_api(CAMERA), frozenset({SUBJECT}))
+    pub = Publisher(cfg.reports, None, NodeApi.connect(node.url, tokens, 2.0, 8.0, clock.seconds), context, health,
+                    clock, "run1")
+    # The node refuses the old token (revoked) for as long as it is sent.
+    node.script("POST", REPORTS, problem(401, "unauthenticated"), problem(401, "unauthenticated"))
+    offer(pub, clock)
+    clock.advance(0.4)
+    drain(pub, clock, 0.2)
+    assert health.has("not-permitted:unauthenticated")
+    token_file.write_text("new-token\n")  # the operator rotates the token
+    offer(pub, clock)
+    drain(pub, clock, 2.5)  # the 2 s pause ends: a second 401, the file is re-read
+    refused_at = clock.seconds()
+    offer(pub, clock)
+    while health.counters["accepted"] == 0 and clock.seconds() - refused_at < 5:
+        drain(pub, clock, 0.05)
+    sent = [p["headers"]["Authorization"] for p in node.calls("POST", REPORTS)]
+    assert sent == ["Bearer old-token", "Bearer old-token", "Bearer new-token"]
+    # With a new token the next sighting goes as soon as the subject's own 2 s interval allows, not after
+    # an auth pause (the old code paused 30 s).
+    assert clock.seconds() - refused_at < 3.0
+    assert health.counters["token-reloaded"] == 1 and not health.has("not-permitted:unauthenticated")
+
+
+@pytest.mark.parametrize("content", [None, "", "two tokens\n", "x" * 600])
+def test_a_deleted_or_garbage_token_file_keeps_the_current_token(tmp_path: Path, content: str | None) -> None:
+    path = tmp_path / "token"
+    if content is not None:
+        path.write_text(content)
+        path.chmod(0o640)
+    tokens = TokenSource("good", path, lambda: 0.0)
+    assert not tokens.reload() and tokens.current() == "good"
+
+
+def test_a_world_readable_rotated_token_is_not_taken(tmp_path: Path) -> None:
+    path = tmp_path / "token"
+    path.write_text("new")
+    path.chmod(0o644)
+    tokens = TokenSource("good", path, lambda: 0.0)
+    assert not tokens.reload() and tokens.current() == "good"
+
+
+def test_codes_from_the_node_are_clamped_before_they_become_counters(node: ScriptedNode) -> None:
+    clock = FakeClock()
+    pub, health = make(node, clock)
+    weird = [problem(422, f"made-up-{i}-" + "x" * 100) for i in range(30)]
+    node.script("POST", REPORTS, *weird)
+    node.script("GET", POSE, *[problem(422, "pose-unavailable", reason=f"r{i}") for i in range(5)])
+    for _ in range(40):
         offer(pub, clock)
-        drain(pub, clock, 1.0)
-    assert health.counters["accepted"] >= 1 and not health.has("not-permitted:unauthenticated")
+        clock.advance(0.4)
+        drain(pub, clock, 2.5)
+    keys = set(health.counters)
+    assert "refused:other" in keys and "skipped:pose-unavailable:other" in keys
+    assert not [k for k in keys if "made-up" in k or k.endswith(":r1")]
+    assert len(keys) < 12
 
 
 def test_403_publish_not_granted_pauses_a_minute(node: ScriptedNode) -> None:
@@ -211,3 +277,36 @@ def test_the_request_budget_holds_under_a_flood(node: ScriptedNode) -> None:
         pub.step()
         clock.advance(0.05)
     assert len(node.requests) <= 2.0 * 10 + 2  # rate x duration + burst
+
+
+def test_a_sighting_captured_after_its_frame_arrived_does_not_silence_the_subject(node: ScriptedNode) -> None:
+    """With a capture stamp in the future (e.g. readout_us longer than the real readout), the sighting was
+    kept as the subject's newest: every later, correct sighting then looked out of order and was dropped."""
+    clock = FakeClock()
+    pub, health = make(node, clock)
+    t = clock()
+    pub.offer(Sighting(SUBJECT, Detection("target", 0.9, 300, 200, 340, 240), t + 10**10, t, "frame_start", 640, 480))
+    assert health.counters["dropped:future-capture"] == 1
+    clock.advance(0.1)
+    offer(pub, clock)
+    clock.advance(0.4)
+    drain(pub, clock, 0.5)
+    assert health.counters["accepted"] == 1
+
+
+def test_at_60_fps_with_the_default_pose_wait_sightings_ripen_and_are_published(node: ScriptedNode) -> None:
+    """A fixed 16-sighting buffer covers 267 ms at 60 fps: with a 300 ms pose wait every sighting was pushed
+    out before it ripened and nothing was ever published (found by the benchmark at 60 fps)."""
+    clock = FakeClock()
+    cfg = make_config(camera={"fps": 60})
+    health, context = Health(clock.seconds), NodeContext()
+    context.set(CameraModel.from_api(CAMERA), frozenset({SUBJECT}))
+    pub = Publisher(cfg.reports, None, NodeApi.connect(node.url, "token", 2.0, 8.0, clock.seconds), context, health,
+                    clock, "run1", fps=cfg.camera.fps)
+    assert cfg.reports.pose_wait_ms == 300
+    for _ in range(120):  # two seconds at 60 fps
+        offer(pub, clock)
+        clock.advance(1 / 60)
+        pub.step()
+    assert health.counters["accepted"] >= 1
+    assert pub.recent_max >= 18 + 1

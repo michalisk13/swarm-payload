@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import stat
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,10 +20,35 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ._vendor import swarm_apps_v2 as v2
+from .logs import log
 
 LOG = logging.getLogger("swarm_payload.node")
 PINNED_API_VERSION = "2.0.0-beta.2"
 T = TypeVar("T")
+
+# The node's problem codes (API v2 at 2.0.0-beta.2: swarm/api/v2.py and swarm/apps/*.py) and our own for
+# "no usable answer". Counter keys and readiness reasons embed a code, and the node is outside this
+# process: any code not listed becomes "other", so a misbehaving or newer node cannot grow the counters,
+# the status file or the log without bound (the raw code still goes to the log line).
+KNOWN_CODES = frozenset({
+    "below-min-confidence", "captured-in-future", "clock-epoch-changed", "clock-unsynced", "cursor-expired",
+    "expired", "idempotency-key-reused", "invalid-field", "invalid-idempotency-key", "invalid-json",
+    "invalid-last-event-id", "invalid-measurement", "invalid-page-token", "invalid-parameter", "kind-share",
+    "label-not-tasked", "no-camera", "no-pose-source", "no-pose-yet", "not-carried", "not-queued", "outbox-full",
+    "pose-unavailable", "publish-not-granted", "rate-limited", "read-not-granted", "record-too-large",
+    "tasking-off", "too-large", "too-many-apps", "too-many-open", "too-many-streams", "unknown-camera",
+    "unknown-field", "unknown-kind", "unknown-report", "unknown-subject", "unauthenticated", "scope-missing",
+    "not-found", "method-not-allowed", "no-lease", "kind-not-publishable",
+    "no-answer", "bad-answer", "api-version",
+})
+# GET /pose 422 reasons (swarm/observations/pose.py REFUSAL_REASONS) and report.done states (swarm/apps/book.py).
+POSE_REASONS = frozenset({"no-history", "not-ready", "before-history", "after-history", "gap"})
+REPORT_STATES = frozenset({"pending", "delivered", "done", "expired", "failed", "rejected", "superseded"})
+
+
+def code_key(code: str, known: frozenset[str] = KNOWN_CODES) -> str:
+    """A code safe to embed in a counter key or a readiness reason: itself when known, else "other"."""
+    return code if code in known else "other"
 
 
 @dataclass(frozen=True)
@@ -100,16 +126,66 @@ def load_token(path: Path) -> str:
     return token
 
 
+class TokenSource:
+    """The token, and its file to re-read when the node stops accepting it (a 401: the operator may have
+    revoked it and put a new one in the file). Shared by the threads' clients; re-reads are rate-limited
+    so a node that keeps answering 401 never turns into a file-read loop. A file that cannot be read or
+    holds no valid token keeps the current token (logged)."""
+
+    MIN_INTERVAL_S = 1.0
+
+    def __init__(self, token: str, path: Path | None = None, now: Callable[[], float] = time.monotonic) -> None:
+        self._token, self.path, self._now = token, path, now
+        self._lock = threading.Lock()
+        self._read_at = -math.inf
+        self.reloads = 0
+
+    def current(self) -> str:
+        with self._lock:
+            return self._token
+
+    def reload(self) -> bool:
+        """Re-read the file; True when it now holds a different valid token."""
+        with self._lock:
+            now = self._now()
+            if self.path is None or now - self._read_at < self.MIN_INTERVAL_S:
+                return False
+            self._read_at = now
+            try:
+                token = load_token(self.path)
+            except ValueError as error:
+                log(LOG, logging.WARNING, "token-reload-failed", error=str(error))
+                return False
+            if token == self._token:
+                return False
+            self._token = token
+            self.reloads += 1
+        log(LOG, logging.INFO, "token-reloaded", path=str(self.path))
+        return True
+
+
 class NodeApi:
     """One client per thread (the generated client keeps the last response's headers)."""
 
-    def __init__(self, client: v2.Client, bucket: TokenBucket) -> None:
-        self.client, self.bucket = client, bucket
+    def __init__(self, client: v2.Client, bucket: TokenBucket, tokens: TokenSource | None = None) -> None:
+        self.client, self.bucket, self.tokens = client, bucket, tokens
 
     @classmethod
-    def connect(cls, url: str, token: str, timeout_s: float, rate: float,
+    def connect(cls, url: str, token: str | TokenSource, timeout_s: float, rate: float,
                 now: Callable[[], float] = time.monotonic) -> NodeApi:
-        return cls(v2.Client(url, token, timeout_s), TokenBucket(rate, max(2.0, rate), now))
+        tokens = token if isinstance(token, TokenSource) else TokenSource(token)
+        return cls(v2.Client(url, tokens.current(), timeout_s), TokenBucket(rate, max(2.0, rate), now), tokens)
+
+    def refresh_token(self) -> bool:
+        """After a 401: take the file's token if it changed (here or in another thread's client)."""
+        if self.tokens is None:
+            return False
+        self.tokens.reload()
+        token = self.tokens.current()
+        if token == self.client.token:
+            return False
+        self.client.token = token
+        return True
 
     def call(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         try:

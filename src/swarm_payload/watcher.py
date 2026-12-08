@@ -16,7 +16,7 @@ from ._vendor import swarm_apps_v2 as v2
 from .config import CameraConfig
 from .health import Health
 from .logs import log
-from .node import NodeApi, NodeError, backoff, mission_subjects, to_problem
+from .node import REPORT_STATES, NodeApi, NodeError, backoff, code_key, mission_subjects, to_problem
 from .publisher import NodeContext
 from .reports import CameraModel, MappingError
 
@@ -40,8 +40,13 @@ class Watcher:
             cameras = self.api.cameras()
         except NodeError as error:
             p = error.problem
-            self._failure = "node-unreachable" if p.code == "no-answer" else f"node:{p.code}"
-            self.health.degrade(self._failure, p.detail)
+            if p.status == 401 and self.api.refresh_token():
+                self.health.count("token-reloaded")
+            reason = self._reason(p.code)
+            if self._failure and self._failure != reason:
+                self.health.recover(self._failure)  # one reason for the current failure, not every past one
+            self._failure = reason
+            self.health.degrade(reason, p.detail)
             return False
         if self._failure:
             self.health.recover(self._failure)
@@ -62,6 +67,10 @@ class Watcher:
         self.context.set(camera, mission_subjects(picture))
         self.context.refresh.clear()
         return True
+
+    @staticmethod
+    def _reason(code: str) -> str:
+        return "node-unreachable" if code == "no-answer" else f"node:{code_key(code)}"
 
     def _camera_model(self, declared: dict[str, Any]) -> CameraModel | None:
         """The pixel -> angle model, or None while the node's declared mount disagrees with the fitted
@@ -98,6 +107,8 @@ class Watcher:
         except v2.ApiError as error:
             p = to_problem(error, self.api.client.last_headers)
             log(LOG, logging.WARNING, "stream-refused", status=p.status, code=p.code)
+            if p.status == 401 and self.api.refresh_token():
+                self.health.count("token-reloaded")
             self._sleep(backoff(self._wait, p.retry_after_s or 2.0))
             return
         except (OSError, ValueError) as error:  # a dropped connection or a malformed event line
@@ -110,7 +121,7 @@ class Watcher:
             self.context.refresh.set()
         if kind == "report.done":
             data = event.get("data") or {}
-            self.health.count(f"done:{data.get('state', 'unknown')}")
+            self.health.count(f"done:{code_key(str(data.get('state', 'unknown')), REPORT_STATES)}")
         elif kind == "report.delivered":
             self.health.count("delivered")
 
