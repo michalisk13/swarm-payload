@@ -24,27 +24,38 @@ serial device, never sends a command, and opens no listening socket.
 |---|---|
 | `model.py` | `Frame`, `Detection`, `Sighting`; the `FrameSource` and `Detector` Protocols |
 | `config.py` | the one YAML file, validated whole into frozen dataclasses (unknown keys, repeated keys and out-of-range values refused) |
-| `cameras.py` | picamera2 (capture time = `SensorTimestamp`, CLOCK_MONOTONIC), video file, synthetic; camera selection by libcamera Id or sensor model |
+| `cameras.py` | picamera2 (mid-exposure capture time from the request's own `SensorTimestamp` and `ExposureTime`, CLOCK_MONOTONIC; one capture job carried across reads, every request released), video file, synthetic; camera selection by libcamera Id or sensor model, checked again on the opened camera |
 | `framequeue.py` | bounded drop-oldest queue: the camera never waits for the detector |
-| `detectors.py`, `hailo.py` | mock detector; YOLOv8 `.hef` on the Hailo-8 (NMS on chip, letterbox, class-count cross-check) |
+| `detectors.py`, `hailo.py` | mock detector; YOLOv8 `.hef` on the Hailo-8 via HailoRT 4.23 (scheduler, NMS on chip in every output wrapping, letterbox fill 114, labels and threshold from the model's `metadata.yaml`/`nms_config.json`, `.hef` sha256 pin) |
 | `reports.py` | **the report mapping**: pixels to API angles with the declared intrinsics, the `bearing_sighting.v1` body |
 | `node.py` | the API v2 boundary: the vendored client, problem+json as one `Problem`, a token bucket |
 | `publisher.py` | pose check at the capture time, pacing, retries (same `Idempotency-Key` and body), refusal handling |
 | `watcher.py` | mission subjects, the declared camera and its mount check, the event stream (resumed after every end) |
-| `pipeline.py` | camera and detector stages: each owns, reopens and releases its device; failures degrade, never crash |
+| `pipeline.py` | camera and detector stages: each owns, reopens (with backoff) and releases its device; a stalled camera is reopened; failures degrade, never crash |
+| `metrics.py` | per-stage latency histograms (fixed buckets) in the status file |
+| `bench.py` | `python -m swarm_payload.bench`: the real pipeline measured stage by stage (laptop and Pi) |
 | `app.py`, `health.py` | supervision, readiness reasons and counters, status file, sd_notify |
 | `_vendor/swarm_apps_v2.py` | the generated API v2 client, byte for byte from the swarm repo (`VENDORED.md`) |
 
 ### Times
 
-- **Capture time** (source): the camera's `SensorTimestamp` (frame start, CLOCK_MONOTONIC), sent as
-  `captured_at.mono_ns` with `basis: frame_start`. Sources without a sensor stamp say `arrival`, and
-  the node widens its timing sigma accordingly.
+- **Capture time** (source), from the frame's own request metadata. `SensorTimestamp` is the start of
+  readout of the first row on CLOCK_MONOTONIC (the Picamera2 manual: "the first pixel was read out";
+  rp1-cfe's frame-start interrupt) and `ExposureTime` is in µs, so the first row's mid-exposure is
+  `SensorTimestamp - ExposureTime/2`. With `camera.readout_us` (the rolling-shutter readout, measured
+  in bench test T2) each sighting is stamped at its own box row, `+ readout * row/height`, and sent as
+  `basis: mid_exposure_row` (the node assumes σ 1 ms). Without it the row is unknown: the same
+  `mid_exposure_row` stamp goes with an explicit `sigma_us: 20000`, the frame-start sigma. No
+  `ExposureTime`: `SensorTimestamp` as `frame_start`. No plausible sensor stamp: `arrival` (σ 50 ms).
+  A request whose `SensorTimestamp` does not advance is a held frame, not a new one.
 - **Receipt time**: when this process got the frame; frame freshness (`max_frame_age_s`) is judged on it.
-- **Pose**: `GET /api/v2/pose?at_mono_ns=<capture>` after `pose_wait_ms` (the node needs the next pose
-  sample after the capture to interpolate). The node never extrapolates; a frame with no pose is
-  skipped and counted (`skipped:pose-unavailable:<reason>`). The node pairs the bearing with its own
-  pose and the camera mount it declares.
+- **Pose**: `GET /api/v2/pose?at_mono_ns=<capture>` after `pose_wait_ms` (default 300). The node
+  interpolates only between pose samples and waits at most 60 ms for the one after the capture
+  (swarm/observations/pose.py), so the wait must cover one attitude period plus the FC link's delivery
+  latency, less 60 ms: 200 + ~90 - 60 = 230 ms at the node's default 5 Hz ATTITUDE; 100 ms is enough
+  with `mavlink.attitude_hz: 25`. The node never extrapolates; a frame with no pose is skipped and
+  counted (`skipped:pose-unavailable:<reason>`; bench test T9 wants < 5 %). The node pairs the bearing
+  with its own pose and the camera mount it declares.
 - All local deadlines (pacing, back-off, report deadlines) are on the monotonic clock.
 
 ### Reports and the radio
@@ -55,10 +66,19 @@ version replaces a queued one anyway (API v2 §5.4). All requests share `request
 API v2's 20 reads/s and 10 publishes/s. 429/503 and lost answers are retried with the **same key and
 body** after `retry_after_ms`/`Retry-After` (doubling, capped at 30 s) until the report's deadline;
 other refusals are final and counted (`refused:<code>`); 401/403/409 pause publishing and degrade
-readiness until a publish succeeds again.
+readiness until a publish succeeds again. A 401 re-reads the token file (a rotated token needs no
+restart): with a new token publishing resumes at once, with the same one after 2, 4 ... 30 s. Codes
+from the node are clamped to the known API v2 set (else `other`) before they become counter keys or
+readiness reasons.
 
-Detector labels map to the signed mission's subjects in `reports.subjects` (e.g. `person: red`). A
-sighting of a subject the mission does not name is dropped before any request.
+Detector labels map to the signed mission's subjects in `reports.subjects` (e.g. `red: red` for the
+targets model). A sighting of a subject the mission does not name is dropped before any request. The
+stock COCO model (`/usr/share/hailo-models/yolov8s_h8.hef`) and any COCO class in `reports.subjects`
+(`person`, `car` ...) are refused at `--check` and at start (exit 2): a person would be published as a
+landing pad. `detector.hailo.allow_stock_model: true` allows them for a bench test, never in flight.
+`deploy/config.targets_rgb_640.yaml` is the demo configuration for the red/blue/yellow model; it refuses
+to load until its `hef_sha256` placeholder is filled in. The installer never enables or starts the
+service when the check fails.
 
 ### Cameras
 
@@ -66,7 +86,18 @@ The drone has two cameras. The detector uses the **front** camera only; the down
 global shutter) belongs to the future visual odometry and is never opened: `forbidden_models: [ov9281]`
 refuses it at config load and again at camera selection. The camera is chosen by `sensor_id`
 (libcamera's camera Id, from `rpicam-hello --list-cameras`) or `sensor_model` (default `imx477`), never
-by enumeration order. An absent, ambiguous or forbidden camera stops the service at start (exit 2).
+by enumeration order. An absent, ambiguous or forbidden camera does not stop the service: it starts
+degraded (`camera`, with the reason), the camera worker selects again at every open with backoff (1, 2,
+4 ... 30 s) and detection starts when the camera appears, without a restart. Exit 2 (never restarted)
+is kept for a bad configuration or token and a missing picamera2.
+After each open the camera libcamera actually opened is checked (its own Model and Id, and a colour
+sensor), and every frame must be height x width x 3: a 4-channel frame means the format was not
+honoured and its channel order cannot be trusted, so it is refused, never guessed.
+
+A camera that stops delivering is degraded (`camera-stalled`) after 2 s (or 3 frame periods at low
+rates) and closed and reopened after 5 s (or 6 periods), then again after 1, 2, 4 ... 30 s until frames
+come back; the first frame recovers it (bench test T6). A detector that fails `failure_streak` times
+in a row is reopened after 1, 2, 4 ... 30 s, never once per streak.
 
 `camera.mount` is the front camera's mounting as fitted. API v2 lets only the node declare a mount (the
 drone profile's `cameras`), so the app compares the two at every refresh and publishes no bearing while
@@ -94,18 +125,71 @@ stream; sightings in flight are lost, and the next frames replace them. A node r
    the `swarm-payload` user (groups `video`, and the Hailo device's group if needed; never `dialout`),
    `/opt/swarm-payload/venv` with hash-pinned dependencies, `/etc/swarm-payload/config.yaml` from the
    example (never overwritten), and the systemd unit.
-3. Token: on the node, `python -m swarm.api.clients add --id payload --scope app`; put the token in
-   `/etc/swarm-payload/token` (root:swarm-payload, mode 640; a world-readable token is refused).
-4. The node's drone profile must declare the front camera (`cameras`: id `front`, the same mount as
-   `camera.mount`), and the signed mission must grant the app `bearing_sighting.v1` and name the subjects.
-5. The team's model: copy the `targets_rgb_640` folder to `/opt/swarm-payload/models/` (the service
-   cannot read home directories), set `detector.hailo.hef` and `labels` (class names in model order).
-6. `sudo systemctl start swarm-payload`; `journalctl -u swarm-payload -f` (JSON lines);
+3. Token: on the node, as the node's user, `python -m swarm.api.clients --file <security.api_clients_file>
+   add --id payload --scope app` (the file the node's config names, e.g.
+   `/opt/swarm-orchestrator/secrets/api-clients.yaml`; `--file` is required), then restart the node (it
+   reads the file at start). Put the printed token in `/etc/swarm-payload/token` (root:swarm-payload,
+   mode 640; a world-readable token is refused). To rotate it, replace the file: the app re-reads it on
+   the next 401.
+4. The node's drone profile must declare the front camera, or bearing reports answer 409 and the status
+   shows `camera-not-declared`. In the node's config, top-level `cameras` (swarm/config.py CameraConfig):
+   `id: front` (= `camera.camera_id`), `roll_deg`/`pitch_deg`/`yaw_deg` as fitted (body FRD, Z-Y-X; the
+   node's default `pitch_deg` is -90, looking down: set 0 for the front camera; it must match
+   `camera.mount` within `tolerance_deg`), `offset_m`, `hfov_deg`/`vfov_deg` or `fx_px`/`fy_px`/`cx_px`/
+   `cy_px` (+ `distortion`), `width_px`/`height_px`, `attitude_sigma_deg`. The example config shows the
+   block. The signed mission must grant the app `bearing_sighting.v1` and name the subjects.
+5. The team's model: copy the `targets_rgb_640` folder (the `.hef` with its `metadata.yaml` and
+   `nms_config.json`) to `/opt/swarm-payload/models/` (the service cannot read home directories) and set
+   `detector.hailo.hef`. Class names come from `metadata.yaml` (`labels`, if given, must equal them in
+   order), the score threshold from `nms_config.json` (`nms_scores_th`) unless `score_threshold` is set,
+   the letterbox fill is 114. Pin the model for flight: `hef_sha256: <sha256sum of the .hef>`. The
+   status file's `detector` shows what runs: the `.hef` sha256, the HailoRT version, labels and their
+   source, threshold, pad.
+6. HailoRT is pinned: the installer refuses any `python3-hailort` but 4.23.0-1 (the version the Hailo
+   code was checked against); hold it with `sudo apt-mark hold python3-hailort`.
+7. `sudo systemctl start swarm-payload`; `journalctl -u swarm-payload -f` (JSON lines);
    `cat /run/swarm-payload/status.json`. `python -m swarm_payload --config ... --check` validates only.
 
 The unit runs on cores 2-3 (`CPUAffinity`, `CPUQuota=180%`, `MemoryMax=768M`, `Nice=5`) so the node keeps
 cores 0-1 and priority; `ProtectSystem=strict`, `NoNewPrivileges`, loopback-only networking,
 `DevicePolicy=closed` with only V4L2/media/DMA-heap devices and `/dev/hailo0`.
+
+### CPU budget
+
+Who gets the Pi 5's four cores (`systemctl show -p Slice,CPUQuotaPerSecUSec,CPUWeight,CPUAffinity <unit>`):
+
+| Unit | Slice (weight) | CPUQuota | Pinned | Source |
+|---|---|---|---|---|
+| `swarm-orchestrator@<sysid>` (the node) | `swarm-node.slice` (1000) | 150 % | no | swarm-orchestrator `deployment/` |
+| `swarm-vio-openvins` | `system.slice` (100), unit weight 30 | 150 % | cores 2-3 | swarm-vio `deploy/` |
+| `swarm-vio-record` | `system.slice` (100), unit weight 20 | 100 % | cores 2-3 | swarm-vio `deploy/` |
+| `swarm-vio-live` | `system.slice` (100), unit weight 10 | 50 % | cores 2-3 | swarm-vio `deploy/` |
+| `swarm-payload` (this) | `swarm-apps.slice` (10), unit weight 50 | 180 % | no | `deploy/swarm-payload.service` |
+
+Weights act only under contention: then the node's slice gets 1000 shares to the apps' 10, and
+`system.slice` (the VIO, journald, chrony) 100. The payload is not pinned: the VIO pins itself to cores
+2-3, and pinning the payload there as well would put it on exactly the VIO's cores. Its quota (1.8
+cores) is a hard cap even when the Pi is otherwise idle. `swarm-apps.slice` comes from the node's
+installer; `install.sh` warns when it is missing (systemd then makes an empty slice of that name and the
+node loses its priority over the payload). Bench test T8 checks the payload stays within its quota at
+30 fps and the SoC below 80 °C.
+
+### Temperature and supply
+
+Every status interval the app reads the SoC temperature (`/sys/class/thermal/thermal_zone*/temp` of the
+`cpu-thermal` zone) and the firmware's under-voltage flag (hwmon `rpi_volt`, `in0_lcrit_alarm`, which the
+kernel's raspberrypi-hwmon driver polls from the firmware every 2 s). Both are in the status file
+(`thermal`); readiness is degraded at 80 °C and above (`thermal:hot`: the Pi 5 firmware throttles from
+there) and while under-voltage is reported (`power:undervoltage`). The firmware's frequency-capped and
+throttled bits (`vcgencmd get_throttled` bits 1-3) are not in sysfs; reading them needs the firmware
+mailbox (`/dev/vcio`), which can also change clocks and voltages, so the service is not given it. Bench
+test T8 reads `vcgencmd get_throttled` from outside.
+
+The node's unit is a template, `swarm-orchestrator@<sysid>.service`, which systemd cannot order on by
+its template name. `install.sh` writes `swarm-payload.service.d/10-after-node.conf` with
+`After=swarm-orchestrator@<sysid>.service` for the instance(s) enabled on the Pi (`deploy/node-order.sh`;
+re-run the installer if the drone's sysid changes). It is ordering only: the app never requires the
+node, runs degraded without it, and recovers when it comes up.
 
 ## Development and tests
 
@@ -113,10 +197,16 @@ Python 3.13 in a container (`dev/Dockerfile`: the pinned tools plus the conforma
 
 ```
 docker build -t swarm-payload-dev:local dev/
-git -C ../swarm-orchestrator archive integ/api-v2-next swarm config | tar -x -C /tmp/swarm-export
-docker run --rm -v $PWD:/w -w /w -v /tmp/swarm-export:/swarm:ro -e PYTHONPATH=/w/src:/swarm \
+git -C ../swarm-orchestrator archive integ/apiv2-on-db14b24f swarm config | tar -x -C /tmp/swarm-export
+docker run --rm --network none -v $PWD:/w -w /w -v /tmp/swarm-export:/swarm:ro -e PYTHONPATH=/w/src:/swarm \
     swarm-payload-dev:local sh -c "ruff check . && mypy && python -m pytest"
 ```
+
+The stress, limits and budget suite is marked `stress` and skipped by default (it takes minutes):
+`python -m pytest -m stress` (with `PYTHONDEVMODE=1` for the concurrency run). Performance:
+`python -m swarm_payload.bench --duration 30` (JSON on stdout, a table on stderr). The same suite and
+benchmark run unchanged on a Pi with the real camera and Hailo: see `docs/bench-pi.md` and
+`tools/pi-suite.sh`.
 
 Without the swarm export the two end-to-end tests are skipped. `test_e2e_conformance.py` runs the app
 in process against the swarm repo's conformance node (the node's own API v2 code) through no-lease,
@@ -126,7 +216,9 @@ on the real entry point as a separate process.
 ## Status
 
 Built and tested (laptop, container): everything above with the synthetic camera and the mock detector.
-**Not yet run on hardware:** the picamera2 source, the Hailo detector (its HailoRT calls follow the 4.x API
-the prototype used on the drones), the systemd unit and the installer on a Pi. Phase 2: verify those on
+**Not yet run on hardware:** the picamera2 source (tested against a faithful fake of picamera2 0.3.39's
+job and request code), the Hailo detector (tested against HailoRT 4.23's Python source and a stand-in of
+its binding), the systemd unit and the installer on a Pi. `docs/bench-pi.md` is the runbook that
+verifies them (T1-T13). Phase 2: verify those on
 a Pi, a frame recorder (bounded, with the disk floor), and whatever report kind the API v2 owners settle
 for target detections (see the API gaps in the commit history and the hand-off report).
