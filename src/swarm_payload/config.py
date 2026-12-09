@@ -396,8 +396,9 @@ def _refuse_stock_model(config: Config) -> None:
 
     Only the stock model is refused, by its path or file name, or a configured label set that is COCO's 80
     classes: a partner's own model may well have classes named person, car or boat. (The stock HEF's
-    sha256 is not pinned here: it was not available to verify.) A model whose labels resolve to COCO only
-    at open (an 80-class HEF without metadata.yaml) is refused by the Hailo backend then."""
+    sha256 is not pinned here: it was not available to verify.) The Hailo backend refuses at open what
+    the config cannot see: a model whose labels resolve to COCO (an 80-class HEF without metadata.yaml),
+    and the stock HEF renamed, by its content (hailo.stock_signature)."""
     d = config.detector
     if d.backend != "hailo" or d.hailo.allow_stock_model:
         return

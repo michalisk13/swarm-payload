@@ -332,3 +332,36 @@ def test_an_80_class_model_that_resolves_to_coco_is_refused_at_open(tmp_path: Pa
     bench.open()
     assert (bench.info or {})["labels"][0] == "person"
     bench.close()
+
+
+CUSTOM_80 = "names: [" + ", ".join(f"pad_{i}" for i in range(80)) + "]\n"
+
+
+def test_a_renamed_stock_hef_is_refused_by_its_content_whatever_its_labels(tmp_path: Path,
+                                                                           hailo: fake_hailo.State) -> None:
+    """The config check sees only the path and file name, and metadata.yaml (or the config's labels) can
+    give the stock COCO model 80 innocent names. The HEF's own network group name, with its 80-class NMS
+    output and 640x640 input, is the stock model's signature, read from the binary that actually runs."""
+    hailo.classes, hailo.network_group = 80, "yolov8s"
+    hef = hef_dir(tmp_path, CUSTOM_80)  # the stock HEF copied to best.hef, with 80 made-up names beside it
+    with pytest.raises(ModelFileError, match="stock COCO model"):
+        detector(hef).open()
+    assert hailo.vdevices == 0  # refused before the device was opened
+    bench = detector(hef, allow_stock_model=True)
+    bench.open()
+    assert (bench.info or {})["network_groups"] == ["yolov8s"]
+    bench.close()
+
+
+@pytest.mark.parametrize("group, classes, shape", [("best", 80, (640, 640, 3)), ("yolov8s", 3, (640, 640, 3)),
+                                                   ("yolov8s", 80, (736, 736, 3))])
+def test_a_model_without_the_whole_stock_signature_is_not_refused(tmp_path: Path, hailo: fake_hailo.State,
+                                                                  group: str, classes: int,
+                                                                  shape: tuple[int, int, int]) -> None:
+    """A team model compiled from the yolov8s recipe keeps the name "yolov8s" but has its own classes."""
+    hailo.network_group, hailo.classes, hailo.input_shape = group, classes, shape
+    names = CUSTOM_80 if classes == 80 else "names: [red, blue, tank]\n"
+    det = detector(hef_dir(tmp_path, names))
+    det.open()
+    assert (det.info or {})["network_groups"] == [group]
+    det.close()

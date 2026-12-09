@@ -44,7 +44,7 @@ from typing import Any
 
 import yaml
 
-from .coco import COCO, STOCK_HEF
+from .coco import COCO, STOCK_HEF, STOCK_INPUT, STOCK_NETWORK_GROUP
 from .config import HailoConfig
 from .logs import log
 from .model import Detection, Frame
@@ -288,6 +288,13 @@ def resolve_labels(configured: tuple[str, ...], files: ModelFiles, hef_classes: 
     return labels, source
 
 
+def stock_signature(groups: list[str], classes: int, input_shape: tuple[int, ...]) -> bool:
+    """The stock COCO model by its content (coco.STOCK_NETWORK_GROUP): its network group name, 80 NMS
+    classes and a 640x640x3 input, all three. The name alone is not enough: a team model compiled from the
+    same yolov8s recipe keeps the name but has its own classes, and must not be refused."""
+    return STOCK_NETWORK_GROUP in groups and classes == len(COCO) and tuple(input_shape) == STOCK_INPUT
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as f:
@@ -351,6 +358,14 @@ class HailoDetector:
             classes = int(getattr(getattr(outputs[0], "nms_shape", None), "number_of_classes", 0) or 0)
             if not classes:
                 raise ModelFileError("the HEF's output is not NMS by class (no nms_shape.number_of_classes)")
+            groups = [str(g) for g in hef.get_network_group_names()]
+            if stock_signature(groups, classes, tuple(inputs[0].shape)) and not self.cfg.allow_stock_model:
+                # The config check sees only the path and file name, and metadata.yaml or the config's
+                # labels can give this model 80 other names: its content still says what it is.
+                raise ModelFileError(f"{hef_path} is the stock COCO model by its content (network group "
+                                     f"{STOCK_NETWORK_GROUP!r}, 80 NMS classes, 640x640x3 input), whatever "
+                                     "it is called: not a target detector (detector.hailo.allow_stock_model: "
+                                     "true is for a bench test only)")
             labels_source, score_source = self._settings(files, classes)
             # VDevice is held for the whole session: re-creating it per frame costs tens of ms, and a
             # VDevice left open after an error makes the next open fail "device in use", so every
@@ -375,6 +390,7 @@ class HailoDetector:
         self._lb = None
         self.info = {
             "hef": str(hef_path), "hef_sha256": digest, "hef_pinned": self.cfg.hef_sha256 is not None,
+            "network_groups": groups,
             "hailort_version": version, "hailort_supported": version == SUPPORTED_HAILORT,
             "scheduler": "round-robin" if scheduled else "none", "input": [self.net_w, self.net_h],
             "classes": classes, "labels": list(self.labels)[:100], "labels_source": labels_source,
