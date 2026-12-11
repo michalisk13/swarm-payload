@@ -231,3 +231,21 @@ its binding), the systemd unit and the installer on a Pi. `docs/bench-pi.md` is 
 verifies them (T1-T13). Phase 2: verify those on
 a Pi, a frame recorder (bounded, with the disk floor), and whatever report kind the API v2 owners settle
 for target detections (see the API gaps in the commit history and the hand-off report).
+
+### 2026-12-11: next steps toward the 6-drone pad demo
+
+The demo (about 2026-12-18, not confirmed): 6 drones, coloured landing pads, two drones per pad; find, classify
+by colour, lock and hover (scenario A), landing on the pads if the owner keeps it in (B); processed video with
+boxes and LOCKED to the C2. Plan and order for all three repositories: swarm-orchestrator
+`docs/roadmap/demo-landing-pads-plan.md` (branch `docs/status-2026-12-11`), items P1-P7. Nothing below has
+run on hardware yet; simulation results count as "not proven".
+
+| # | Next | Depends on | Proof needed | Status |
+|---|---|---|---|---|
+| P1 | Merge `fix/small-gaps-2026-12-09` (= `feat/landing-stream-client`, 41c93ff: bounded camera close, landing stream client, bench T2 tools) into `main` | review | - | not merged |
+| P2 | Run on a drone's Pi: bench-pi T1, T3, T5-T9 beside the node and VIO; the 2-minute `camera_timing.source` check | the node's API v2 on that Pi (orchestrator demo base, backlog B179) | the tests' pass criteria; CPU and temperature in budget | not run |
+| P3 | Real pads: `targets_rgb_640` (red, blue, yellow) on real coloured pads from search height and on the glide; per-colour range and false-colour rate; subjects mapped to the mission | P2, real pads | correct colour at the planned search height on recorded real frames, then in flight in shadow | not measured |
+| P4 | LOCKED (`GET /api/v2/tasks/me`) and the overlay in a separate video process, file sink first (design: `docs/design/video-output.md` on branch `design/video-output`) | P2 | bench recording with LOCKED on the assigned pad; report rate and latency unchanged with video on vs off | design only |
+| P5 | SIYI HM30 sink (RTSP on the SIYI interface only) and the C2 video panel | P4, the HM30 fitted (band not verified) | live at the C2; swarm-radio loss unchanged with video on | not started |
+| P6 | (B) Landing stream client on hardware | orchestrator B81 re-port | one landing on a real pad | client built (P1 branch), no hardware |
+| P7 | After the demo: bench T2 (LED readout), frame recorder, `target_sighting.v1` (owner decision) | - | - | later |
