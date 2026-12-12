@@ -11,13 +11,35 @@ serial device, never sends a command, and opens no listening socket.
 
 ## How the pieces fit
 
-```
- front camera ─> FrameQueue ─> detector ─> Publisher ──────────────> node API v2 (127.0.0.1)
- (picamera2 |   (bounded,     (hailo |    latest-wins per subject,   GET  /pose?at_mono_ns=  (skip if none)
-  video |        drop-oldest,  mock)      paced, rate-budgeted,      POST /reports           (bearing_sighting.v1)
-  synthetic)     counted)                 retried with one key
-                                          Watcher ─ picture, cameras, event stream ─────────┘
- supervisor (main thread): readiness, status file, systemd notify + watchdog, clean shutdown
+```mermaid
+flowchart LR
+    subgraph Pipeline["Vision & Publishing Pipeline"]
+        direction LR
+        CAM["front camera<br/>picamera2 | video | synthetic"]
+        FQ["FrameQueue<br/>bounded, drop-oldest, counted"]
+        DET["detector<br/>hailo | mock"]
+        PUB["Publisher<br/>latest-wins per subject, paced, rate-budgeted, retried with one key"]
+
+        CAM --> FQ --> DET --> PUB
+    end
+
+    subgraph WatcherSub["Watcher"]
+        W["Watcher<br/>picture, cameras, event stream"]
+    end
+
+    subgraph API["node API v2 (127.0.0.1)"]
+        POSE["GET /pose?at_mono_ns=<br/>(skip if none)"]
+        REP["POST /reports<br/>(bearing_sighting.v1)"]
+    end
+
+    PUB --> POSE
+    PUB --> REP
+    W --> API
+
+    SUP["supervisor (main thread)<br/>readiness · status file · systemd notify + watchdog · clean shutdown"]
+    SUP -. "manages & monitors" .-> Pipeline
+    SUP -. "manages & monitors" .-> WatcherSub
+    SUP -. "monitors / health" .-> API
 ```
 
 | Module | Role |
