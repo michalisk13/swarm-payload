@@ -161,16 +161,20 @@ class App:
         if hot != was_hot or bool(now.undervoltage) != bool(before.undervoltage):
             log(LOG, logging.WARNING if hot or now.undervoltage else logging.INFO, "thermal", **now.as_dict())
 
-    def run(self) -> None:
+    def run(self) -> bool:
+        """Run until stopped; True when the stop was clean (see shutdown)."""
         self.start()
+        clean = False
         try:
             while not self.stop.wait(self.cfg.status.interval_s):
                 self.supervise_once()
         finally:
-            self.shutdown()
+            clean = self.shutdown()
+        return clean
 
     def shutdown(self) -> bool:
-        """Stop every worker and wait for the device workers to release their devices."""
+        """Stop every worker and wait for the device workers to release their devices. Not clean when a
+        device worker did not stop in time or the camera could not be closed (a wedged event loop)."""
         self.stop.set()
         sd_notify("STOPPING=1")
         clean = True
@@ -179,6 +183,8 @@ class App:
             if thread.is_alive() and name != "watcher":
                 clean = False
                 log(LOG, logging.ERROR, "worker-did-not-stop", worker=name)
+        if self.camera.wedged:
+            clean = False
         if self.cfg.status.path is not None:
             write_status(self.cfg.status.path, {**self.status(), "ready": False, "stopped": True},
                          self.cfg.status.min_free_mb)

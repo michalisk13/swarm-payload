@@ -16,6 +16,11 @@ behaviour our read depends on, including the parts that make a careless read lea
   immediate=True)`) queued behind any pending job, and waits without a timeout.
 - `cancel_all_and_flush` cancels every queued job (CancelledError to its waiter) and empties the list.
 
+Two fault hooks (not picamera2 behaviour, the faults a test drives): `wedge()` makes the event loop take
+`lock` and never return (a libcamera call stuck in a driver), and `signal_delay_s` delays the next signalling
+of finished jobs after the lock is released, once (a slow loop: a job has taken its request but is not signalled
+yet, so cancel_all_and_flush cannot cancel it).
+
 What is not modelled: the display, encoders, mode switches, the DMA allocator. Buffers are counted so a
 test can assert that every request handed out was released (`live_requests() == 0`).
 """
@@ -135,6 +140,11 @@ class FakePicamera2:
         self._sensor: threading.Thread | None = None
         self._event_loop_running = False
         self.stop_calls = self.close_calls = 0
+        self.signal_delay_s = 0.0
+        self.executed = threading.Event()  # set when a job has run to completion (taken its result)
+        self._wedge = threading.Event()
+        self.wedged = threading.Event()  # set once the loop holds the lock and is stuck
+        self.unwedge = threading.Event()  # lets a test end the stuck loop thread at teardown
 
     # --- configuration ------------------------------------------------------------------------------
     def create_video_configuration(self, main: dict[str, Any], controls: dict[str, Any] | None = None,
@@ -181,6 +191,11 @@ class FakePicamera2:
 
     def _event_loop(self) -> None:
         while not self._quit.is_set():
+            if self._wedge.is_set():
+                with self.lock:
+                    self.wedged.set()
+                    self.unwedge.wait()
+                return
             if self._notify.wait(0.05):
                 self._notify.clear()
                 self.process_requests()
@@ -208,6 +223,11 @@ class FakePicamera2:
                 req.release()
             while len(self.completed_requests) > self._max_queue_len:
                 self.completed_requests.pop(0).release()
+        if finished:
+            self.executed.set()
+            delay, self.signal_delay_s = self.signal_delay_s, 0.0  # one slow pass, then a normal loop
+            if delay:
+                time.sleep(delay)
         for job in finished:
             job.signal()
 
@@ -287,6 +307,11 @@ class FakePicamera2:
         self.is_open = False
 
     # --- for the tests ----------------------------------------------------------------------------------
+    def wedge(self) -> None:
+        """The event loop takes `lock` on its next pass and never returns (until `unwedge` is set)."""
+        self._wedge.set()
+        self._notify.set()
+
     def live_requests(self) -> int:
         """Requests handed out by the camera and not yet released by everyone."""
         with self.request_lock:

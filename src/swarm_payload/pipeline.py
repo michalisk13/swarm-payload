@@ -17,6 +17,7 @@ import logging
 import threading
 from collections.abc import Callable
 
+from .cameras import CameraCloseTimeout
 from .config import Config
 from .framequeue import FrameQueue
 from .health import Health
@@ -70,6 +71,10 @@ class CameraStage:
         self.stall_s = max(STALL_S, STALL_PERIODS * period)
         self.reopen_s = max(REOPEN_S, REOPEN_PERIODS * period)
         self.is_open = False
+        # Set when the source could not be closed in time (an event loop wedged in a driver): the device
+        # stays held, so no reopen can succeed in this process. The stage then asks the app to stop, and
+        # the app exits non-zero for systemd to restart it (Restart=on-failure).
+        self.wedged = False
         # Reset only by a frame, not by a successful open: a camera that opens and then never delivers
         # is reopened ever less often, not every reopen_s for ever.
         self.retry = Retry(1.0, now_ns)
@@ -82,6 +87,9 @@ class CameraStage:
                 return
             try:
                 self.source.open()
+            except CameraCloseTimeout as error:  # open() failed and closing the half-open camera hung
+                self._wedged(error)
+                return
             except Exception as error:
                 self._fault("camera-open-failed", "camera", error)
                 return
@@ -118,11 +126,21 @@ class CameraStage:
         log(LOG, logging.WARNING, event, source=self.source.name, error=f"{type(error).__name__}: {error}",
             retry_in_s=wait)
 
+    def _wedged(self, error: CameraCloseTimeout) -> None:
+        self.wedged = True
+        self.health.count("camera-close-timeout")
+        self.health.degrade("camera-wedged", str(error))
+        log(LOG, logging.ERROR, "camera-wedged", source=self.source.name, error=str(error),
+            action="stopping the service for systemd to restart it")
+        self.stop.set()
+
     def _close(self) -> None:
         if self.is_open:
             self.is_open = False
             try:
                 self.source.close()
+            except CameraCloseTimeout as error:
+                self._wedged(error)
             except Exception as error:
                 log(LOG, logging.WARNING, "camera-close-failed", error=str(error))
 

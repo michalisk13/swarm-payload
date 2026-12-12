@@ -47,6 +47,9 @@ class State:
         self.fail_infer_vstreams = False
         self.classes = 3
         self.input_shape = (640, 640, 3)
+        # HEF.get_network_group_names() (pyhailort.py; a list of str): the compiled model's own name, also
+        # the prefix of its vstream names (hailortcli parse-hef: "yolov8s/input_layer1" on the stock HEF).
+        self.network_group = "yolov8"
 
 
 STATE = State()
@@ -61,11 +64,14 @@ class HEF:
     def __init__(self, path: str) -> None:
         self.path = path
 
+    def get_network_group_names(self) -> list[str]:
+        return [STATE.network_group]
+
     def get_input_vstream_infos(self) -> list[Any]:
-        return [types.SimpleNamespace(name="yolov8/input_layer1", shape=STATE.input_shape)]
+        return [types.SimpleNamespace(name=f"{STATE.network_group}/input_layer1", shape=STATE.input_shape)]
 
     def get_output_vstream_infos(self) -> list[Any]:
-        return [types.SimpleNamespace(name="yolov8/yolov8_nms_postprocess",
+        return [types.SimpleNamespace(name=f"{STATE.network_group}/yolov8_nms_postprocess",
                                       nms_shape=types.SimpleNamespace(number_of_classes=STATE.classes))]
 
 

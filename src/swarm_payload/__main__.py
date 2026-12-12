@@ -1,6 +1,7 @@
 """`python -m swarm_payload --config /etc/swarm-payload/config.yaml` (or `--check` to validate only).
 
-Exit status: 0 after a clean stop (SIGTERM, Ctrl-C), 1 when a worker would not stop, 2 for a bad
+Exit status: 0 after a clean stop (SIGTERM, Ctrl-C), 1 when a worker would not stop or the camera could
+not be closed (a wedged event loop: systemd restarts the service, Restart=on-failure), 2 for a bad
 configuration or token, or picamera2 not installed (systemd does not restart on 2:
 RestartPreventExitStatus). An absent camera is not an exit: the service runs degraded and retries.
 """
@@ -9,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
+import threading
 from pathlib import Path
 
 from . import logs
@@ -59,8 +62,20 @@ def main(argv: list[str] | None = None) -> int:
     app = App(cfg, token=token)
     signal.signal(signal.SIGTERM, lambda *_: app.stop.set())
     signal.signal(signal.SIGINT, lambda *_: app.stop.set())
-    app.run()
-    return 0 if all(not t.is_alive() for n, t in app.threads.items() if n != "watcher") else 1
+    if app.run():
+        return 0
+    main_thread = threading.main_thread()
+    stuck = [t.name for t in threading.enumerate() if t.is_alive() and not t.daemon and t is not main_thread]
+    if stuck:
+        # A worker still stuck in a driver call is a non-daemon thread, and the interpreter joins those
+        # before it exits: returning would hang the stop until systemd's TimeoutStopSec kill. Exit now;
+        # the devices are released by the kernel with the process.
+        logs.log(logging.getLogger("swarm_payload"), logging.ERROR, "exit-with-stuck-workers", workers=stuck,
+                 status=1)
+        logging.shutdown()
+        sys.stderr.flush()
+        os._exit(1)
+    return 1
 
 
 if __name__ == "__main__":

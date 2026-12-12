@@ -53,8 +53,9 @@ def test_a_camera_missing_at_boot_does_not_stop_the_service(tmp_path: Path, monk
             self.threads: dict[str, Any] = {}
             self.stop = type("E", (), {"set": lambda self: None})()
 
-        def run(self) -> None:
+        def run(self) -> bool:
             ran.append(True)
+            return True  # a clean stop
 
     monkeypatch.setattr(entry, "camera_infos", lambda: [])
     monkeypatch.setattr(entry, "App", StubApp)

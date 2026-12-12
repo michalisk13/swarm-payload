@@ -100,7 +100,13 @@ targets model). A sighting of a subject the mission does not name is dropped bef
 stock COCO model is refused at `--check` and at start (exit 2): a person would be published as a landing
 pad. It is recognised by its path or file name (`yolov8s_h8.hef`) or a configured `labels` list that is
 COCO's 80 classes; an 80-class model whose names resolve to COCO only at open (no `metadata.yaml`) is
-refused by the Hailo backend then (the detector stays degraded). A partner's own model with classes named
+refused by the Hailo backend then (the detector stays degraded). The stock HEF renamed is also refused
+at open, by its content: network group `yolov8s` (pyhailort `HEF.get_network_group_names()`) with 80 NMS
+classes on a 640x640x3 input, whatever its file name or labels. A team model compiled from the yolov8s
+recipe keeps that name but not 80 classes, so it is not refused. Residual risk: `yolov8s` is inferred
+from the stock HEF's vstream names measured with `hailortcli parse-hef` (`yolov8s/input_layer1`), not
+read from the stock file here, and the stock file's sha256 is not pinned (no copy to verify); a stock
+model recompiled under another name is caught only by its COCO labels. A partner's own model with classes named
 `person` or `car` is accepted. `detector.hailo.allow_stock_model: true` allows the stock model for a bench
 test, never in flight.
 `deploy/config.targets_rgb_640.yaml` is the demo configuration for the red/blue/yellow model; it refuses
@@ -123,7 +129,10 @@ honoured and its channel order cannot be trusted, so it is refused, never guesse
 
 A camera that stops delivering is degraded (`camera-stalled`) after 2 s (or 3 frame periods at low
 rates) and closed and reopened after 5 s (or 6 periods), then again after 1, 2, 4 ... 30 s until frames
-come back; the first frame recovers it (bench test T6). A detector that fails `failure_streak` times
+come back; the first frame recovers it (bench test T6). Closing the camera is bounded (4 s): an event
+loop wedged in a driver call cannot be closed or reopened in-process, so the app logs `camera-close-timeout`
+and `camera-wedged`, stops, and exits 1 for systemd to restart it (`Restart=on-failure`); a worker still
+stuck at exit (e.g. a Hailo release) does not hold the exit either (`exit-with-stuck-workers`, exit 1). A detector that fails `failure_streak` times
 in a row is reopened after 1, 2, 4 ... 30 s, never once per streak.
 
 `camera.mount` is the front camera's mounting as fitted. API v2 lets only the node declare a mount (the

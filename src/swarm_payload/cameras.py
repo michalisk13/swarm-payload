@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -162,6 +163,19 @@ MAX_EXPOSURE_US = 1_000_000  # longer than any frame this app configures: a larg
 # How long close() waits for a capture job that cancel_all_and_flush() could no longer cancel: that job
 # has already taken its request in the camera's event loop and is signalled right after it.
 DRAIN_TIMEOUT_S = 1.0
+# The bound on the whole of close(). cancel_all_and_flush() takes picamera2's lock and stop() is a Job for
+# the event loop, so an event loop wedged in a driver call blocks both for ever, and the camera worker
+# with them. Below app.JOIN_TIMEOUT_S (5 s), so a wedge is reported by the camera stage and not as a
+# worker that would not stop, and well inside the unit's TimeoutStopSec=20.
+CLOSE_TIMEOUT_S = 4.0
+# How long a request signalled after the drain wait is still collected and released (the loop was slow,
+# not wedged). Bounded so a Job that is never signalled does not keep a thread for the process lifetime.
+LATE_RELEASE_TIMEOUT_S = 60.0
+
+
+class CameraCloseTimeout(RuntimeError):
+    """close() did not finish within CLOSE_TIMEOUT_S: the camera's event loop is wedged and libcamera
+    still holds the device, so it cannot be reopened in this process."""
 
 
 def capture_time(metadata: dict[str, Any], arrival_ns: int,
@@ -214,6 +228,10 @@ class Picamera2Source:
       collects and releases a request the carried Job may hold, then stops the camera. Cancelling first
       also matters for stop(): it is itself a Job queued behind ours, and on a stalled camera our Job
       would never finish, so stop() would wait for ever.
+    - close() is bounded (CLOSE_TIMEOUT_S): the teardown runs on a daemon thread, and an event loop wedged
+      in a driver call raises CameraCloseTimeout instead of holding the camera worker (and with it the
+      process exit) for ever. A Job signalled after the drain wait is collected on another daemon thread
+      and its request released then (up to LATE_RELEASE_TIMEOUT_S).
 
     The camera is also checked after it opens: the camera libcamera opened must be the one selected
     (Model and Id from its own camera_properties, not the enumeration) and a colour sensor, and every
@@ -236,6 +254,8 @@ class Picamera2Source:
         self.repeated = 0  # requests whose SensorTimestamp did not advance (a held frame, not a new one)
         self.requests_taken = 0  # CompletedRequests handed to us...
         self.requests_released = 0  # ...and released: equal whenever the source is closed
+        self._count_lock = threading.Lock()  # a late request is released on a reaper thread
+        self._opened: dict[str, Any] = {}  # num and model of the open camera, for close-timeout logs
 
     def open(self) -> None:
         infos = self._infos()
@@ -247,6 +267,7 @@ class Picamera2Source:
 
             factory = Picamera2
         try:
+            self._opened = {"num": num, "model": selected.get("Model")}
             self._cam = factory(num)
             props = dict(self._cam.camera_properties or {})
             model, cam_id = str(props.get("Model", "")).strip(), props.get("Id")
@@ -294,13 +315,12 @@ class Picamera2Source:
         self._job = None
         if request is None:
             return None
-        self.requests_taken += 1
+        self._took()
         try:
             metadata = request.get_metadata()
             image = request.make_array("main")  # already a copy (picamera2 request.py make_array)
         finally:
-            request.release()  # an unreleased request starves the camera of buffers
-            self.requests_released += 1
+            self._release(request)  # an unreleased request starves the camera of buffers
         arrival = self.now_ns()
         if getattr(image, "shape", None) != (self.cfg.height, self.cfg.width, 3):
             raise ValueError(f"frame is {getattr(image, 'shape', None)}, expected "
@@ -317,31 +337,79 @@ class Picamera2Source:
         return Frame(next(self._seq), capture, arrival, basis, self.cfg.width, self.cfg.height, image,
                      readout_ns, sigma_us)
 
+    def _took(self) -> None:
+        with self._count_lock:
+            self.requests_taken += 1
+
+    def _release(self, request: Any) -> None:
+        try:
+            request.release()
+        finally:
+            with self._count_lock:
+                self.requests_released += 1
+
     def close(self) -> None:
+        """Release the camera, within CLOSE_TIMEOUT_S. The teardown runs on its own daemon thread so a
+        wedged event loop holds only that thread: CameraCloseTimeout is raised (and logged) instead, and
+        the caller ends the process for systemd to restart, the one way libcamera lets go of the device."""
         cam, self._cam = self._cam, None
         job, self._job = self._job, None
         if cam is None:
             return
+        step = ["start"]  # the teardown step in progress, for the timeout log
+        opened = dict(self._opened)
+        teardown = threading.Thread(target=self._teardown, args=(cam, job, step, opened), name="camera-close",
+                                    daemon=True)
+        teardown.start()
+        teardown.join(CLOSE_TIMEOUT_S)
+        if teardown.is_alive():
+            log(LOG, logging.ERROR, "camera-close-timeout", step=step[0], timeout_s=CLOSE_TIMEOUT_S,
+                pending_job=job is not None, requests_taken=self.requests_taken,
+                requests_released=self.requests_released, **opened)
+            raise CameraCloseTimeout(f"camera close did not finish within {CLOSE_TIMEOUT_S} s "
+                                     f"(stuck in {step[0]}): the camera's event loop is wedged")
+
+    def _teardown(self, cam: Any, job: Any, step: list[str], opened: dict[str, Any]) -> None:
+        step[0] = "cancel_all_and_flush"
         try:
             cam.cancel_all_and_flush()
         except Exception as error:
             log(LOG, logging.WARNING, "camera-close-error", step="cancel_all_and_flush", error=str(error))
         if job is not None:
+            step[0] = "drain"
             try:
                 request = cam.wait(job, timeout=DRAIN_TIMEOUT_S)
-            except Exception:  # cancelled (the usual case), failed, or never signalled: holds nothing
+            except TimeoutError:
+                # The Job took its request in the event loop but is not signalled yet (a slow loop). Its
+                # request is ours to release whenever the signal comes, after the camera stops or not.
+                threading.Thread(target=self._release_late, args=(cam, job, opened), name="camera-late-release",
+                                 daemon=True).start()
+                request = None
+            except Exception:  # cancelled (the usual case) or failed: holds nothing
                 request = None
             if request is not None:
-                self.requests_taken += 1
-                try:
-                    request.release()
-                finally:
-                    self.requests_released += 1
-        for step in (cam.stop, cam.close):
+                self._took()
+                self._release(request)
+        for close_step in (cam.stop, cam.close):
+            step[0] = close_step.__name__
             try:
-                step()
+                close_step()
             except Exception as error:  # closing must release what it can, whatever failed first
-                log(LOG, logging.WARNING, "camera-close-error", step=step.__name__, error=str(error))
+                log(LOG, logging.WARNING, "camera-close-error", step=close_step.__name__, error=str(error))
+        step[0] = "done"
+
+    def _release_late(self, cam: Any, job: Any, opened: dict[str, Any]) -> None:
+        try:
+            request = cam.wait(job, timeout=LATE_RELEASE_TIMEOUT_S)
+        except Exception as error:  # never signalled within the bound, cancelled or failed: holds nothing
+            if isinstance(error, TimeoutError):
+                log(LOG, logging.WARNING, "camera-late-request-abandoned", timeout_s=LATE_RELEASE_TIMEOUT_S,
+                    **opened)
+            return
+        if request is not None:
+            self._took()
+            self._release(request)
+            log(LOG, logging.INFO, "camera-late-request-released", **opened)
 
 
 def make_source(cfg: CameraConfig) -> FrameSource:
