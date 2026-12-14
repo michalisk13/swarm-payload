@@ -273,7 +273,7 @@ run on hardware yet; simulation results count as "not proven".
 
 | # | Next | Depends on | Proof needed | Status |
 |---|---|---|---|---|
-| P1 | Merge `fix/small-gaps-2026-12-09` (= `feat/landing-stream-client`, 41c93ff: bounded camera close, landing stream client, bench T2 tools) into `main` | review | - | not merged |
+| P1 | Merge `fix/small-gaps-2026-12-09` (= `feat/landing-stream-client`, 41c93ff: bounded camera close, landing stream client, bench T2 tools) into `main` | review | - | merged (70d59f7, pull request #1) |
 | P2 | Run on a drone's Pi: bench-pi T1, T3, T5-T9 beside the node and VIO; the 2-minute `camera_timing.source` check | the node's API v2 on that Pi (orchestrator demo base, backlog B179) | the tests' pass criteria; CPU and temperature in budget | not run |
 | P3 | Real pads: `targets_rgb_640` (red, blue, yellow) on real coloured pads from search height and on the glide; per-colour range and false-colour rate; subjects mapped to the mission | P2, real pads | correct colour at the planned search height on recorded real frames, then in flight in shadow | not measured |
 | P4 | LOCKED (`GET /api/v2/tasks/me`) and the overlay in a separate video process, file sink first (design: `docs/design/video-output.md` on branch `design/video-output`) | P2 | bench recording with LOCKED on the assigned pad; report rate and latency unchanged with video on vs off | design only |

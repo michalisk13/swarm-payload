@@ -1,7 +1,7 @@
 # Front camera integration on Wednesday 2026-12-16: SIYI A8 mini + swarm-payload
 
 Owner, 2026-12-14: swarm-payload adopts the useful features of Marios's app before Wednesday. On Wednesday,
-when the **SIYI A8 mini** arrives, everything is integrated and measured on the bench. Backlog: [backlog.md](backlog.md) P1-P3 here; in swarm-orchestrator (`docs/backlog.md`): B235 (pointer), B197 (the swarm side), B184 (AI video to the C2).
+when the **SIYI A8 mini** arrives, everything is integrated and measured on the bench. Backlog: [backlog.md](backlog.md) C1-C4 here; in swarm-orchestrator (`docs/backlog.md`): B235 (pointer), B197 (the swarm side), B184 (AI video to the C2).
 
 **Rules for all of it:**
 - The app measures and reports; the swarm decides; the gateway flies. Nothing here gives the app any flight
