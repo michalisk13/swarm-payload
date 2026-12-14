@@ -5,3 +5,8 @@ dist/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
+
+# Model files: kept beside the code, never committed (binary, large; pinned by sha256 in the config).
+# models/MODELS.md records each one.
+models/**
+!models/MODELS.md

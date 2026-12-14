@@ -280,3 +280,9 @@ run on hardware yet; simulation results count as "not proven".
 | P5 | SIYI HM30 sink (RTSP on the SIYI interface only) and the C2 video panel | P4, the HM30 fitted (band not verified) | live at the C2; swarm-radio loss unchanged with video on | not started |
 | P6 | (B) Landing stream client on hardware | orchestrator B81 re-port | one landing on a real pad | client built (P1 branch), no hardware |
 | P7 | After the demo: bench T2 (LED readout), frame recorder, `target_sighting.v1` (owner decision) | - | - | later |
+
+## Plans and backlog
+
+- [docs/backlog.md](docs/backlog.md): open work for this repository.
+- [docs/camera-integration-2026-12-16.md](docs/camera-integration-2026-12-16.md): the front camera plan (Marios's features, the SIYI A8 mini).
+- [models/MODELS.md](models/MODELS.md): the models used, with their checksums (the files are not in git).
