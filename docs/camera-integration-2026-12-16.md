@@ -48,7 +48,7 @@ In this order; every number goes into swarm-orchestrator's `docs/operations/came
 
 | # | Step | How | Accept / record |
 |---|---|---|---|
-| W1 | **Connect** | Ethernet to the Pi. This takes the Pi's only Ethernet port, so check nothing else needs it on the drone (the bench network moves to Wi-Fi). Set a static IP, the RTSP URL and the SDK port in the config | The RTSP stream and the SDK both reachable from the Pi; firmware version recorded |
+| W1 | **Connect** | Ethernet to the Pi. This takes the Pi's only Ethernet port, so check nothing else needs it on the drone (the bench network moves to Wi-Fi). **On the demo drone with the HM30 (§4), connect through a small Ethernet switch instead** (Pi, A8 mini and HM30 air unit on one 192.168.144.x network). Set a static IP, the RTSP URL and the SDK port in the config | The RTSP stream and the SDK both reachable from the Pi; firmware version recorded |
 | W2 | **Fix the camera's settings** | **Zoom at 1×** (zoom changes the intrinsics); a fixed resolution and frame rate (target 1280×720 at 25-30 fps; at least 20 fps for the servo); **gimbal in follow mode**, constant pitch (about 40-45° down, as B197), not FPV | Settings saved on the camera and in the config |
 | W3 | **Colour stability (T1)** | Through the SIYI's own white-balance and exposure settings (SDK or its app) | Red, blue and yellow target pads keep their colour in sun and shade |
 | W4 | **Delay and jitter** (B197, the LED test) | An LED switched by the Pi in view; measure from the switch to the frame's arrival, 200+ samples | Mean latency and sigma recorded and declared (T5); expected 150-300 ms. **If above 300 ms, stop and report**: it decides whether the SIYI is usable for the servo |
@@ -59,6 +59,50 @@ In this order; every number goes into swarm-orchestrator's `docs/operations/came
 | W9 | **The Pi under load** | Hailo + RTSP decode + node + VIO together on the drone's Pi; `bench.py`; CPU, temperature, power (B199: brownout risk) | Per-stage latency p50/p99; no throttling; frame rate held |
 | W10 | **End to end on the bench** | The node with a mission, swarm-payload with the SIYI over API v2: sightings in SEARCH, `target_servo` with `acquire`, bearing and range, the 7 s hold, `lock_released`; the app killed and restarted | The partner conformance checks (B218, if built) or the guidance harness pass with the SIYI's timing model |
 | W11 | **Ready for shadow flights** | Config for the flight drones: detections logged and shown on the C2, no swarm reaction (roadmap 6.6) | A flight config committed; the operator guide says what the C2 shows |
+
+## 4. Demo drone: processed video to the ground over a SIYI HM30 (owner, 2026-12-14)
+
+**Goal (demo only, one drone):** the video after the AI detection, with a rectangle drawn round each detected
+target pad, goes to the ground over a **SIYI HM30** (Fly More combo) and plays on a separate laptop. It is not
+part of the swarm: no flight authority, nothing on the flight controller, no change in swarm-orchestrator.
+
+**How the HM30 carries it (HM30 User Manual v1.8, §6.5 and §6.8; SIYI spec page).**
+- The link is an IP network between the two ends: air unit `192.168.144.11`, ground unit `192.168.144.12`.
+  Any device on the drone with an address `192.168.144.X` is reachable from a computer plugged into the ground
+  unit's Ethernet port (the manual's "third-party Ethernet camera": the ground side opens its RTSP stream).
+- Reserved addresses: `.11` (air unit), `.12` (ground unit), `.20` (SIYI handheld's Android). SIYI cameras
+  default to `.25` (the A8 mini, RTSP `rtsp://192.168.144.25:8554/video1` main stream) and `.26`.
+- Air unit: one Ethernet port (GH1.25 8-pin), UART to FC, S.Bus/PWM, USB-C (firmware). Power 3S-6S straight
+  from the battery (the manual asks for battery power or SIYI's power module, not a PDB); 2.8 W average,
+  12 W peak; 74 g. Radio 5.1-5.8 GHz (no clash with the swarm's 2.4 GHz link). Video 1080p60/720p30,
+  H.264/H.265, about 150 ms. The ground unit has Ethernet (GH1.25 4-pin), Wi-Fi and a small OLED, no HDMI out.
+- **Use the HM30 for video only:** do not connect its UART (telemetry) or its RC outputs to the flight
+  controller. The swarm's command gateway stays the only command path (swarm-orchestrator AGENTS.md).
+
+**Wiring on the drone: a small Ethernet switch (recommended).** The Raspberry Pi 5 has one Ethernet port and
+the A8 mini is itself an Ethernet camera on `192.168.144.x`. A USB-to-Ethernet adapter for the HM30 would put
+two interfaces on the same subnet, which Linux cannot route cleanly (the A8 would have to move to another
+subnet). A small 5-port switch (drone switches weigh about 10-20 g, 5 or 12 V) puts the Pi, the A8 and the
+HM30 air unit on one network, as SIYI designs it; the Pi keeps its built-in port. Pi address: a free
+`192.168.144.X`, e.g. `.50` (not `.11`, `.12`, `.20`, `.25`, `.26`, `.60`). Alternative: SIYI's Air Unit HDMI
+Input Converter fed from the Pi's micro-HDMI (no networking; an extra 3 W box, the Pi drives a display).
+
+**What to build in swarm-payload (branch `feat/demo-video-out`, about half a day to a day).**
+
+| # | Item | Detail | Accept |
+|---|---|---|---|
+| H1 | **Overlay** | Draw each detection's box, class and confidence on the frame it was detected in (not a later frame); colour per class; a small status line (lock, frame rate). Drawn after detection, never fed back into it | Recorded clip: every reported detection has its box on the same frame |
+| H2 | **Encode** | **The Pi 5 has no hardware H.264 encoder** (the Pi 4 had one): software x264 (`ultrafast`, `zerolatency`), 1280×720 at 15-30 fps, 2-4 Mbit/s, keyframe every 1-2 s. Its own process, `nice` and a CPU quota (systemd `CPUQuota`, e.g. 150 %) so it can never starve the flight node, the Hailo or VIO | `bench.py`: node, Hailo and VIO latency unchanged with the encoder on; CPU and temperature recorded (W9) |
+| H3 | **Serve** | An RTSP server on the Pi (`mediamtx`, publish from GStreamer or FFmpeg), e.g. `rtsp://192.168.144.50:8554/ai`. Bounded: one frame queue, drop when behind, never block detection | VLC on the laptop plays it; killing the encoder never affects detection |
+| H4 | **Config and off switch** | `video_out: {enabled, url, fps, bitrate_kbps, width}` validated with the rest; **off by default**, on only on the demo drone | Disabled: no process, no CPU cost |
+| H5 | **Ground laptop** | Laptop on the HM30 ground unit's Ethernet with a static `192.168.144.30` (manual §4.2.1); open the RTSP URL in VLC (`--network-caching=100`) or QGroundControl's video settings. Do not run SIYI FPV and QGC at once (manual: shared bandwidth, less range) | Picture on the laptop within about 0.5 s of real time |
+| H6 | **Bench test, Wednesday after W1-W10** | A8 → Pi (Hailo + overlay + encode) → switch → HM30 → laptop; measure the glass-to-glass delay (the LED of W4) and the link's bandwidth with the A8's own stream not opened on the ground (both streams share the link) | Delay and frame rate recorded in `docs/bench-pi.md`; flight config for the demo drone committed |
+
+**Buy before Wednesday:** the HM30 Fly More combo; a small Ethernet switch with short GH1.25-to-RJ45 or
+plain RJ45 leads to suit the A8 and HM30 cables; the HM30 air unit's power lead from the battery.
+
+**Risks:** CPU on the demo drone's Pi (H2's quota and W9 decide the frame rate); 5 GHz range and antenna
+placement on the X500 (keep the antennas clear of the carbon frame); one more 2.8-12 W load on the battery.
 
 ## 3. After Wednesday
 
