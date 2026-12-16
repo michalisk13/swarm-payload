@@ -1,4 +1,4 @@
-"""deploy/record-camera.sh, the raw recorder of the front camera, against a fake ffmpeg and a fake df."""
+"""deploy/record_camera.py, the raw recorder of the front camera, against a fake ffmpeg and a fake df."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -41,28 +42,34 @@ class Recorder:
 trap 'echo closed >> {self.calls}; exit 0' TERM
 end=$((SECONDS + $(cat {self.life}))); while (( SECONDS < end )); do sleep 0.05; done; exit 1
 ''')
-        _exe(bin_dir / "df", f'echo head; echo "disk 1 1 $(eval "echo $(cat {self.free})") 1% /"\n')
         self.node = tmp / "node"  # the node's health page; no file: the node does not answer
-        _exe(bin_dir / "curl", f"cat {self.node} 2>/dev/null\n")
+        self.launch = tmp / "launch.py"  # the real program; only the free space comes from a file
+        self.launch.write_text(f'''import subprocess, sys
+sys.path.insert(0, {str(DEPLOY)!r})
+import record_camera as r
+def free(_self):
+    text = open({str(self.free)!r}).read()
+    out = subprocess.run(["bash", "-c", "echo " + text], capture_output=True, text=True).stdout.strip()
+    return int(out) if out.isdigit() else None
+r.Recorder.free_mb = free
+sys.exit(r.main())
+''')
         self.env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "OUT": str(self.out), "TICK_S": "0.1",
-                    "MIN_FREE_MB": "2000", "URL": "rtsp://10.0.0.9/s"}
+                    "MIN_FREE_MB": "2000", "URL": "rtsp://10.0.0.9/s", "NODE": self.node.as_uri()}
         self.procs: list[subprocess.Popen[str]] = []
 
     def start(self) -> subprocess.Popen[str]:
-        proc = subprocess.Popen(["bash", str(DEPLOY / "record-camera.sh")], env=self.env, text=True,
+        proc = subprocess.Popen([sys.executable, str(self.launch)], env=self.env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.procs.append(proc)
         return proc
 
     def stop(self, proc: subprocess.Popen[str], seconds: float = 15.0) -> str:
-        """As the unit's ExecStop does: the signal again and again until it has ended."""
-        end = time.monotonic() + seconds
-        while proc.poll() is None:
-            assert time.monotonic() < end, "it did not stop"
-            proc.send_signal(signal.SIGTERM)
-            time.sleep(0.3)
-        assert proc.returncode == 0
-        return proc.communicate(timeout=5)[0]
+        """One signal, as systemd sends it. Reads to the end: nothing it started may be left holding its output."""
+        proc.send_signal(signal.SIGTERM)
+        out = proc.communicate(timeout=seconds)[0]
+        assert proc.returncode == 0, out
+        return out
 
     def log(self) -> list[str]:
         return self.calls.read_text().splitlines() if self.calls.exists() else []
@@ -126,10 +133,9 @@ def test_the_service_reaches_the_camera_only_and_nothing_waits_for_it() -> None:
     unit = (DEPLOY / "swarm-camera-recorder.service").read_text()
     assert re.findall(r"^IPAddressAllow=(.*)$", unit, re.M) == ["localhost", "192.168.144.25"]
     assert "IPAddressDeny=any" in unit
-    assert re.search(r"^ExecStop=.*while kill -TERM \$MAINPID", unit, re.M)
     assert "Restart=always" in unit and "User=swarm-payload" in unit
     assert not re.search(r"^(Requires|Wants|Before|BindsTo)=", unit, re.M)
-    for script in ("record-camera.sh", "install-recorder.sh", "pull-recordings.sh"):
+    for script in ("install-recorder.sh", "pull-recordings.sh"):
         assert subprocess.run(["bash", "-n", str(DEPLOY / script)], check=False).returncode == 0
 
 
@@ -162,7 +168,7 @@ def test_low_space_deletes_bench_then_copied_flights_and_never_an_uncopied_fligh
     out = _clean(recorder, "2500")  # never enough room, whatever is deleted
     assert [d.exists() for d in bench] == [False, False, True, True, True]  # the newest three stay
     assert not copied.exists() and flight.exists()
-    assert out.count("deleted the bench recording") == 2 and f"deleted the flight {copied.name}" in out
+    assert out.count("deleted the bench recording") == 2 and f"deleted the copied flight {copied.name}" in out
 
 
 def test_it_deletes_the_oldest_only_until_there_is_room(recorder: Recorder) -> None:
@@ -216,7 +222,7 @@ def test_armed_is_taken_only_from_a_node_that_hears_the_flight_controller(
         recorder: Recorder, page: str, armed: str) -> None:
     recorder.node.write_text(page)
     recorder.start()
-    _until(lambda: any(recorder.out.glob("*/clock.log")))
+    _until(lambda: any(log.read_text().endswith("\n") for log in recorder.out.glob("*/clock.log")))
     assert next(recorder.out.glob("*/clock.log")).read_text().split("\n")[0].split()[-1] == armed
 
 
@@ -269,3 +275,39 @@ def test_a_slow_disk_holds_up_neither_the_stop_nor_the_space_check(recorder: Rec
     _until(lambda: recorder.log()[-1] == "closed", 8)
     recorder.stop(proc, 8)
     assert (tmp_path / "syncs").read_text().count("sync") == 1  # one at a time, they do not pile up
+
+
+def test_a_stop_signal_at_any_moment_never_hangs_the_recorder(tmp_path: Path) -> None:
+    """With a threading.Event it could: set() in the handler waits for the lock that the interrupted wait() holds."""
+    program = tmp_path / "signals.py"
+    program.write_text(f'''import signal, sys, time
+sys.path.insert(0, {str(DEPLOY)!r})
+from record_camera import Stop
+count = 0
+def handler(*_):
+    global count
+    count += 1
+    stop.set()
+stop = Stop()
+signal.signal(signal.SIGALRM, handler)
+signal.setitimer(signal.ITIMER_REAL, 0.002, 0.002)
+end = time.monotonic() + 2
+while time.monotonic() < end:
+    stop.wait(0.00005)
+signal.setitimer(signal.ITIMER_REAL, 0)
+assert count > 50 and stop.is_set() and stop.wait(5)
+''')
+    subprocess.run([sys.executable, str(program)], check=True, timeout=60)
+
+
+def test_the_stop_flag_waits_and_stays_set() -> None:
+    sys.path.insert(0, str(DEPLOY))
+    try:
+        from record_camera import Stop  # noqa: PLC0415  (a script beside the package, not in it)
+    finally:
+        sys.path.pop(0)
+    stop = Stop()
+    before = time.monotonic()
+    assert not stop.wait(0.2) and time.monotonic() - before >= 0.19 and not stop.is_set()
+    stop.set()
+    assert stop.is_set() and stop.wait(60) and stop.is_set()

@@ -26,7 +26,8 @@ case ${1:-install} in
     command -v ffmpeg >/dev/null || { echo "ffmpeg is missing: sudo deploy/host-setup.sh"; exit 1; }
     id swarm-payload >/dev/null || { echo "install the AI app first: sudo deploy/install.sh"; exit 1; }
     install -d -m 755 "$DIR"
-    install -m 755 "$here/record-camera.sh" "$DIR/record-camera.sh"
+    install -m 755 "$here/record_camera.py" "$DIR/record_camera.py"
+    rm -f "$DIR/record-camera.sh"  # the first version
     install -m 644 "$here/$UNIT" /etc/systemd/system/$UNIT
     systemctl daemon-reload; systemctl enable -q $UNIT; systemctl restart $UNIT
     sleep 8; status;;

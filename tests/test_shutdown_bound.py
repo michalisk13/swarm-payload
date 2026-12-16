@@ -176,6 +176,14 @@ def test_a_camera_wedged_while_running_stops_the_app_for_a_restart() -> None:
         deadline = time.monotonic() + 10
         while source.requests_taken < 3 and time.monotonic() < deadline:
             time.sleep(0.05)
+        # The wedge must find a capture already waiting. Between two captures the worker would block in picamera2's
+        # lock instead (the next test): on a slow CPU that happened in 1 of 3 runs.
+        cam.stalled.set()
+        job, since = source._job, time.monotonic()
+        while (job is None or time.monotonic() - since < 0.3) and time.monotonic() < deadline:
+            time.sleep(0.01)
+            if source._job is not job:
+                job, since = source._job, time.monotonic()
         cam.wedge()
         assert app.stop.wait(20.0), "the app was not stopped after the camera close timed out"
         assert app.camera.wedged and app.health.counters["camera-close-timeout"] == 1
@@ -184,4 +192,40 @@ def test_a_camera_wedged_while_running_stops_the_app_for_a_restart() -> None:
     finally:
         assert app.shutdown() is False
         cam.unwedge.set()
+    assert not app.threads["camera"].is_alive()
+
+
+def test_a_camera_wedged_between_two_captures_stops_the_watchdog_pings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The loop wedges with no capture waiting: the next capture_request() blocks in picamera2's lock, so the stage
+    never gets to close the camera. The supervisor must see the silent worker, say so and stop pinging systemd, which
+    then kills and restarts the service (WatchdogSec)."""
+    cfg = make_config(camera={"backend": "picamera2", "sensor_model": "imx477", "width": 96, "height": 64,
+                              "fps": 50})
+    cam = FakePicamera2(fps=50)
+    source = Picamera2Source(cfg.camera, factory=lambda num: cam, infos=lambda: [dict(i) for i in INFOS])
+    app = App(cfg, token="t", source=source, detector=MockDetector(cfg.detector))
+    pings: list[str] = []
+    monkeypatch.setattr("swarm_payload.app.sd_notify", pings.append)
+    request = cam.capture_request
+
+    def wedged_first(*args: Any, **kwargs: Any) -> Any:
+        if source.requests_taken >= 3:
+            cam.wedge()
+            assert cam.wedged.wait(10.0)
+        return request(*args, **kwargs)
+
+    monkeypatch.setattr(cam, "capture_request", wedged_first)
+    app.start()
+    try:
+        assert cam.wedged.wait(20.0)
+        assert "WATCHDOG=1" not in pings
+        # the worker's last beat, moved back instead of waiting hang_timeout_s
+        monkeypatch.setattr(app.health, "_now", lambda: time.monotonic_ns() + 10**9 * 3600)
+        app.health.beat("detector")
+        assert "hung:camera" in app.supervise_once()["reasons"]
+        assert "WATCHDOG=1" not in pings
+        assert app.threads["camera"].is_alive()
+    finally:
+        cam.unwedge.set()
+        app.shutdown()
     assert not app.threads["camera"].is_alive()

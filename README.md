@@ -537,16 +537,18 @@ either runs without the other, and neither the node nor the flight depends on it
   arrival on the Pi: third column / 90000 = unix seconds; capture is earlier by `camera.latency_ms`), `clock.log`.
 - **Space:** about 12 MB a minute, whenever the Pi is on. Under 3000 MB free it deletes, oldest first and only until
   there is room: bench recordings (the newest three stay), then flights that have a checked copy on a laptop. **A flight
-  without a checked copy is never deleted.** Bench means the node read "disarmed" throughout, with no gap over 20 s; anything not sure (the
-  node or the flight controller not heard, the drone's FC without power) counts as a flight. Under 2000 MB it stops and
+  without a checked copy is never deleted.** Bench means the node read "disarmed"
+  throughout, with no gap over 20 s; anything not sure (the node or the flight controller not heard, the drone's FC
+  without power) counts as a flight. Under 2000 MB it stops and
   says so in its log. For a long time on the bench stop it (`sudo systemctl stop swarm-camera-recorder`; the next
   power-up starts it again).
 - **Check before a flight:** `sudo deploy/install-recorder.sh status` must say `RECORDING`.
 - **Copy to the laptop:** `deploy/pull-recordings.sh pi@drone-1.local` copies, compares every file and then marks the
   recording as copied on the drone (into `~/flight-videos/drone-1.local/`).
 - **Measured on drone 1 (2026-12-16, on the bench):** 25 pictures a second, 1.4 % of one core; the AI app beside it kept
-  its 25 pictures a second and 144-149 ms (142 ms without); copied to a laptop and compared. **Not tried:** in flight, a power cut, a full disk on the
-  real Pi (the last is tested with a fake one), the A8's own memory card.
+  its 25 pictures a second and 144-149 ms (142 ms without); copied to a laptop and compared.
+  That was the first version, a shell script; the Python one (`deploy/record_camera.py`, the same ffmpeg command) has
+  passed its tests only. **Not tried:** in flight, a power cut, a full disk on the real Pi (the last is tested with a fake one), the A8's own memory card.
 
 ### CPU budget
 

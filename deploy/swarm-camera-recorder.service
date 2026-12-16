@@ -1,4 +1,4 @@
-# Records the front camera's stream as it comes (deploy/record-camera.sh). Installed by deploy/install-recorder.sh.
+# Records the front camera's stream as it comes (deploy/record_camera.py). Installed by deploy/install-recorder.sh.
 # Nothing depends on it and it depends on nothing: if it fails, the flight and the AI app go on.
 [Unit]
 Description=Front camera recorder (raw stream, no boxes)
@@ -8,12 +8,10 @@ StartLimitIntervalSec=0
 [Service]
 User=swarm-payload
 Group=swarm-payload
-ExecStart=/opt/swarm-camera-recorder/record-camera.sh
-# Again and again until it has ended: a loaded bash can lose one signal (reproduced 2026-12-16).
-ExecStop=/bin/sh -c 'while kill -TERM $MAINPID 2>/dev/null; do sleep 0.3; done'
+ExecStart=/usr/bin/python3 -I /opt/swarm-camera-recorder/record_camera.py
 Restart=always
 RestartSec=5
-# A tick (5 s), the node asked three times (4 s) and ffmpeg closing its file (5 s) at the very most.
+# The node asked (1 s a try) and ffmpeg closing its file (5 s), with room for a loaded Pi.
 TimeoutStopSec=20
 KillMode=mixed
 StateDirectory=swarm-camera
