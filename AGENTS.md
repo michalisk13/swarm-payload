@@ -3,9 +3,13 @@
 This repository is the onboard payload software of the swarm drones (Raspberry Pi 5). Phase 1 is a
 target detector that reports through the swarm node's local API v2. It mirrors the swarm repo's guide.
 
-- **The app measures and reports; the swarm decides; the drone's own gateway flies.** This code talks
+- **The app measures and reports; the swarm decides; the drone's own gateway flies.** This code publishes
   only to the node's loopback API v2 with its `app` token. It never opens the flight-controller port or
-  any serial device, never sends a command, and opens no network listener. Do not add any of these.
+  any serial device, never sends a flight command, and opens no network listener. Do not add any of these.
+  The one device it commands is its own camera, and only when the configuration says so: the SIYI gimbal's
+  mode and pitch (`gimbal.py`, README "Gimbal ownership"; owner's task of 2026-12-15, wording of this
+  sentence still to be confirmed by the owner). The unit's sandbox allows the camera's address and, on the
+  demo drone, the video ground station, and nothing else beyond loopback.
 - Keep the layers separate: frame sources, detectors, report mapping, the API v2 boundary, supervision.
   Backends are swapped behind the typed Protocols in `model.py`; prefer small typed interfaces and
   explicit dependencies (clocks are injected). Preserve unrelated changes.

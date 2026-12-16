@@ -25,7 +25,7 @@ node:
 #
 # Without it bearing reports answer 409 and the status shows camera-not-declared.
 camera:
-  backend: picamera2                   # picamera2 | video | synthetic
+  backend: picamera2                   # picamera2 | rtsp | video | synthetic
   camera_id: front                     # the camera's id in the node's drone profile (GET /api/v2/self/cameras)
   # The detector's camera, by a stable identifier (never by enumeration order). Prefer the libcamera
   # camera Id (`rpicam-hello --list-cameras`), e.g. /base/axi/pcie@120000/rp1/i2c@80000/imx477@1a;
@@ -53,6 +53,31 @@ camera:
   fps: 10
   # readout_us: 16000                  # the rolling-shutter readout of the frame, measured in bench test T2:
   #                                      each sighting is then stamped at its own row (sigma 1 ms, not 20 ms)
+  #
+  # backend: rtsp (an Ethernet camera's RTSP stream; the SIYI A8 mini). README "SIYI A8 mini over RTSP".
+  # Uncomment the block, set `backend: rtsp` above, and set width, height and fps to the stream's own
+  # (1280, 720, 30 measured on drone 1, 2026-12-15): a frame of another size is refused, never resized.
+  # sensor_model, sensor_id and forbidden_models are not used by this backend.
+  # The unit allows no address but localhost (IPAddressDeny=any): the camera's address must be allowed
+  # by a drop-in, /etc/systemd/system/swarm-payload.service.d/20-rtsp-camera.conf, with exactly
+  #   [Service]
+  #   IPAddressAllow=192.168.144.25
+  # (the address in the URL below, nothing wider). deploy/install.sh does not write it yet.
+  # rtsp:
+  #   url: rtsp://192.168.144.25:8554/main.264   # measured on drone 1 (2026-12-15); /video1 answers 404
+  #   transport: udp                   # udp | tcp
+  #   transport_api: ffmpeg            # ffmpeg | gstreamer: which OpenCV VideoCapture backend opens it
+  #   codec: h265                      # h264 | h265; the A8 mini sends H.265 (builds the GStreamer pipeline)
+  #   # PLACEHOLDERS, NOT MEASURED: bench step W4 (the LED test, docs/camera-integration-2026-12-16.md)
+  #   # measures both. They have no default; do not fly on these two numbers.
+  #   latency_ms: 200                  # PLACEHOLDER: capture -> decoded frame; capture time = arrival - this
+  #   latency_sigma_ms: 50             # PLACEHOLDER: its 1-sigma, sent as the capture time's sigma
+  #   # stream_clock_sigma_ms: 15      # set: capture time from the stream's own timestamps, with this 1-sigma
+  #   stall_timeout_s: 3               # no frame for this long: close and reopen (1, 2, 4 ... 30 s apart)
+  #   max_frame_age_ms: 200            # a decoded frame older than this when handed on is dropped, counted
+  #   open_timeout_s: 5                # the bound on connecting and on one network read
+  #   # gstreamer_pipeline: "..."      # only with transport_api: gstreamer: replaces the built pipeline
+  #   #                                  (the hook for hardware H.265 decode; none has been tried on the Pi)
 
 detector:
   backend: hailo                       # hailo | mock
@@ -92,5 +117,36 @@ status:
   interval_s: 2
   min_free_mb: 8
   hang_timeout_s: 30
+
+# The picture with the detections drawn on it, encoded by an ffmpeg child process (README "Standalone
+# preview and video out"). Off by default: only a drone with a video link turns it on (deploy/install.sh
+# --video IP[:PORT] sets sink udp and the target). Used by the service and by the preview alike.
+video_out:
+  enabled: false
+  sink: rtsp                           # rtsp | file | udp
+  url: rtsp://127.0.0.1:8554/ai        # loopback only, no credentials (MediaMTX on this Pi)
+  # udp_target: 192.168.144.30:5600    # sink: udp: the one ground station (IPv4 unicast, port 1024..65535)
+  # path: /var/tmp/swarm-payload-ai.ts # sink: file (bench): an absolute .ts or .mp4 path
+  width: 1280                          # 64..1920, even
+  height: 720                          # 64..1080, even
+  fps: 15                              # 5..30
+  bitrate_kbps: 2000                   # 300..6000
+  overlay: true                        # false: the camera's picture as it came
+  max_file_mb: 512                     # sink: file: a file stops at this size; at most 8 files a run
+
+# A SIYI gimbal kept by the service (deploy/config.siyi_a8.yaml shows the block in use). No section: the
+# service never talks to a gimbal. With it, the service is not ready and publishes nothing until the mode
+# and the pitch are set and confirmed.
+# gimbal:
+#   mode: fpv                          # lock | follow | fpv
+#   pitch_deg: -40                     # negative is down (-90..25); in fpv it must be camera.mount.pitch_deg
+#   host: 192.168.144.25               # the camera's SDK address (UDP 37260)
+
+# The node's local target stream, which the Scenario A standoff is steered on (README "Guidance stream").
+# The address and the token are the node section's; every limit is the one the node sends.
+guidance:
+  enabled: false
+  association_gate: 0.15               # frame widths (0.01..1): further from its last position is another target
+  max_missed_frames: 25                # 0..300: frames in a row without it, then the track is over
 
 log_level: INFO

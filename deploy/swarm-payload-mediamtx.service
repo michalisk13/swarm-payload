@@ -1,0 +1,69 @@
+# swarm-payload-mediamtx: the RTSP server for the demo video (plan §4, H3). Not installed by
+# deploy/install.sh yet, and MediaMTX itself is not installed on the Pi: this unit has not run.
+# It serves what swarm-payload's encoder publishes on loopback to the ground laptop behind the SIYI HM30
+# (192.168.144.0/24), and nothing else. It has no flight authority, no device and no access to the node.
+# Enable it only on the demo drone.
+[Unit]
+Description=Swarm payload demo video RTSP server (MediaMTX)
+Documentation=file:///opt/swarm-payload/README.md
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+# Its own throwaway user: it shares nothing with the detector (not its token, camera or Hailo).
+DynamicUser=yes
+# The binary's place is an assumption (a release unpacked to /opt/mediamtx by hand). The configuration
+# has its own directory, readable by anyone (it holds no secret): /etc/swarm-payload is closed to this user.
+ExecStart=/opt/mediamtx/mediamtx /etc/swarm-payload-mediamtx/mediamtx.yml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+UMask=0077
+
+# CPU budget: with the onboard apps, far below the node and the VIO (deploy/swarm-payload.service). It
+# only copies packets; the encoder is the expensive part and is not in this unit.
+Slice=swarm-apps.slice
+CPUQuota=50%
+CPUWeight=20
+Nice=10
+MemoryHigh=96M
+MemoryMax=128M
+TasksMax=64
+LimitNOFILE=1024
+
+# Hardening, as deploy/swarm-payload.service.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @swap @reboot @raw-io @debug @cpu-emulation @obsolete
+# TCP and UDP sockets, journald; AF_NETLINK because Go's net package lists interfaces through it.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# The listener is on every interface (deploy/mediamtx.swarm-payload.yml says why); the kernel lets in
+# only loopback (the encoder) and the HM30 video network (the ground laptop). No other network reaches it.
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=192.168.144.0/24
+DevicePolicy=closed
+
+[Install]
+WantedBy=multi-user.target

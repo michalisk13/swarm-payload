@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
+from typing import Protocol
 
 from .cameras import CameraCloseTimeout
 from .config import Config
@@ -25,7 +26,6 @@ from .logs import log
 from .metrics import Metrics
 from .model import Detector, FrameSource, Sighting
 from .node import backoff
-from .publisher import Publisher
 
 LOG = logging.getLogger("swarm_payload.pipeline")
 NS = 1_000_000_000
@@ -39,6 +39,13 @@ STALL_PERIODS = 3
 REOPEN_S = 5.0
 REOPEN_PERIODS = 6
 BACKOFF_CAP_S = 30.0
+
+
+class SightingSink(Protocol):
+    """Where the detector stage offers what it accepted: the Publisher in the service, a counter in the
+    standalone preview (which publishes nothing)."""
+
+    def offer(self, s: Sighting) -> None: ...
 
 
 class Retry:
@@ -149,7 +156,7 @@ class CameraStage:
 
 
 class DetectorStage:
-    def __init__(self, detector: Detector, cfg: Config, queue: FrameQueue, publisher: Publisher, health: Health,
+    def __init__(self, detector: Detector, cfg: Config, queue: FrameQueue, publisher: SightingSink, health: Health,
                  stop: threading.Event, now_ns: Callable[[], int], metrics: Metrics | None = None) -> None:
         self.detector, self.cfg, self.queue, self.publisher = detector, cfg, queue, publisher
         self.health, self.stop, self.now_ns, self.metrics = health, stop, now_ns, metrics

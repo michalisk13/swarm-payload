@@ -10,7 +10,8 @@ requires-python = ">=3.13"
 dependencies = ["PyYAML==6.0.2"]
 
 [project.optional-dependencies]
-dev = ["pytest==9.2.0", "ruff==0.17.6", "mypy==2.4.1", "types-PyYAML==6.0.12.20261206", "hypothesis==6.170.34"]
+dev = ["pytest==9.2.0", "ruff==0.17.6", "mypy==2.4.1", "types-PyYAML==6.0.12.20261206", "hypothesis==6.170.34",
+       "jsonschema==4.26.0"]
 
 [project.scripts]
 swarm-payload = "swarm_payload.__main__:main"

@@ -1,0 +1,341 @@
+"""The worker that keeps the node's local target stream open and feeds it the newest detected frame.
+
+    detector thread ── show() ──> one slot (the newest frame) ──> worker: Session ──> WebSocket ──> node
+
+Off by default (`guidance.enabled`). On, the stream is open from start to stop, because the node starts a
+standoff only on a stream that is already open and idle. The protocol is guidance.Session; this module owns
+the connection, the clock, the reconnects and what the service reports about all of it.
+
+- **Detection is never held up.** `show()` filters the frame's detections, replaces the one slot (an unsent
+  older frame is dropped and counted) and wakes the worker. It never touches the socket.
+- **No backlog in the socket either.** A measurement is sent only when the socket takes it at once, and the
+  kernel's send buffer is kept small: a node that stops reading loses frames (counted `dropped:socket-busy`),
+  it does not get old ones later.
+- **Reconnect** after any close or refusal: 0.5 s doubling to 5 s, never sooner than the node's `Retry-After`,
+  from 0.5 s again once a session was welcomed (contract R1). A 401 re-reads the token file.
+- **Identity** is the bearer token of `node.token_file`, the one the reports use: the node takes the client the
+  token belongs to as the app, and refuses any client without the `app` scope (403).
+- **Readiness** says why the stream cannot serve: `guidance:<code>` while there is no welcomed session, and
+  `guidance:frame-age`, `guidance:capture-sigma`, `guidance:low-rate` when this camera does not meet the
+  limits the node sent.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import json
+import logging
+import select
+import socket
+import threading
+from collections.abc import Callable
+from typing import Any
+from urllib.parse import urlsplit
+
+from . import __version__
+from .config import Config
+from .gimbal import GimbalGuard
+from .guidance import (
+    BACKOFF_FACTOR,
+    BACKOFF_INITIAL_S,
+    BACKOFF_MAX_S,
+    MAX_MESSAGE_BYTES,
+    MS,
+    NS,
+    PATH,
+    SUBPROTOCOL,
+    Hello,
+    Message,
+    Session,
+    SessionEnd,
+    known,
+    observe,
+)
+from .health import Health
+from .logs import log
+from .metrics import Metrics
+from .model import Detection, Frame
+from .node import TokenBucket, TokenSource
+from .publisher import NodeContext
+from .videofeed import reported
+from .wsclient import WsClosed, WsConnection, WsError, WsRefused
+
+LOG = logging.getLogger("swarm_payload.guidance")
+POLL_S = 0.05
+CONNECT_TIMEOUT_S = 2.0  # also the bound on one send; below the service's 5 s join
+CLOSE_WAIT_S = 0.5
+MAX_NODE_MESSAGE_BYTES = 16 * 1024
+SEND_BUFFER_BYTES = 8 * 1024
+STATUS_EVERY_NS = NS // 4
+REFUSALS = frozenset({"node-restarting", "not-found", "unauthenticated", "forbidden", "subprotocol-required",
+                      "too-many-streams", "upgrade-required"})
+CLOSE_CODES = frozenset({1000, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009, 1011, 1012, 4000})
+FIT_REASONS = ("frame-age", "capture-sigma", "low-rate")
+STARTING = "starting:guidance"
+
+Connect = Callable[..., WsConnection]
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+class GuidanceLink:
+    """`show` is the detector tap's callback (videofeed.DetectorTap), `step` the app's worker loop; `close` runs
+    on the worker's thread, `status` on the supervisor's."""
+
+    def __init__(self, cfg: Config, tokens: TokenSource, context: NodeContext, health: Health, metrics: Metrics,
+                 now_ns: Callable[[], int], guard: GimbalGuard | None = None, *,
+                 connect: Connect = WsConnection.open, hello: Hello | None = None, propose: bool = False) -> None:
+        self.cfg, self.tokens, self.context, self.health, self.metrics = cfg, tokens, context, health, metrics
+        self.now_ns, self.guard, self._connect, self._propose = now_ns, guard, connect, propose
+        parts = urlsplit(cfg.node.url)
+        self.host, self.port = parts.hostname or "127.0.0.1", parts.port or 80
+        self.hello = hello or Hello(__version__, cfg.camera.camera_id, cfg.camera.fps,
+                                    tuple(sorted(set(cfg.reports.subjects.values()))))
+        self.conn: WsConnection | None = None
+        self.session: Session | None = None
+        self._lock = threading.Lock()
+        self._slot: tuple[Frame, list[Detection], int] | None = None
+        self._open = False  # a welcomed session: frames are wanted
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        self._track_ids = itertools.count(1)
+        self._notes = TokenBucket(2.0, 20.0, lambda: now_ns() / 1e9)
+        self._backoff_s = BACKOFF_INITIAL_S
+        self._retry_at_ns = 0
+        self._reason = STARTING
+        health.degrade(STARTING, "the node has not welcomed the guidance stream yet")
+        self._fit_at_ns = 0
+        self._reported_misses: frozenset[str] = frozenset()
+        self._attempts = 0
+        self._last_end: str | None = None
+        self._snapshot: dict[str, Any] | None = None
+
+    def _count(self, name: str) -> None:
+        self.health.count(f"guidance:{name}")
+
+    def _note(self, event: str, fields: dict[str, Any]) -> None:
+        if self._notes.take():
+            log(LOG, logging.INFO, event, **fields)
+        else:
+            self._count("log-suppressed")
+
+    # ---- the detector's thread ---------------------------------------------------------------------
+
+    def show(self, frame: Frame, detections: list[Detection], looked: bool, start_ns: int, done_ns: int) -> None:
+        """Every frame the detector was given. One it failed on says nothing about the target: no measurement."""
+        if not looked or not self._open:
+            return
+        if self.guard is not None and not self.guard.confirmed_at(frame.capture_mono_ns):
+            self._count("dropped:gimbal-unconfirmed")  # its angles are not those of the mount the node applies
+            return
+        kept = reported(self.cfg.reports, frame, detections)
+        with self._lock:
+            superseded, self._slot = self._slot is not None, (frame, kept, done_ns)
+        if superseded:
+            self._count("dropped:superseded")
+        with contextlib.suppress(OSError):  # already awake (the pipe is full), or closing
+            self._wake_w.send(b"\0")
+
+    # ---- the worker --------------------------------------------------------------------------------
+
+    def step(self) -> None:
+        """One bounded turn: at most one connection attempt, or one wait of POLL_S and what it brought."""
+        if self.conn is None:
+            self._reconnect()
+            return
+        try:
+            self._serve(self.conn)
+        except SessionEnd as end:
+            self._hang_up(end.reason)
+            self._failed(end.reason, end.detail)
+        except WsClosed as closed:
+            self._closed(closed)
+
+    def _reconnect(self) -> None:
+        wait_s = (self._retry_at_ns - self.now_ns()) / NS
+        if wait_s > 0:
+            self._sleep(min(POLL_S, wait_s))
+            return
+        if self.context.get()[0] is None:
+            # Without the declared camera no pixel is an angle; the watcher says what is missing.
+            self._failed("no-camera-model", "waiting for the node's camera declaration", retry_s=BACKOFF_INITIAL_S)
+            return
+        self._attempts += 1
+        self._count("connect-attempts")
+        try:
+            conn = self._connect(self.host, self.port, PATH, token=self.tokens.current(), subprotocol=SUBPROTOCOL,
+                                 timeout_s=CONNECT_TIMEOUT_S, max_message_bytes=MAX_NODE_MESSAGE_BYTES)
+        except WsRefused as refusal:
+            code = known(refusal.code, REFUSALS)
+            self._count(f"refused:{code}")
+            if refusal.status == 401 and self.tokens.reload():
+                self.health.count("token-reloaded")
+            self._failed(code, str(refusal)[:200], refusal.retry_after_s)
+            return
+        except WsError as error:
+            self._failed("unreachable", str(error)[:200])
+            return
+        self.conn = conn
+        with contextlib.suppress(OSError):
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
+        now = self.now_ns()
+        g = self.cfg.guidance
+        self.session = Session(self.hello, self._track_ids, now, gate=g.association_gate,
+                               max_missed=g.max_missed_frames, count=self._count, note=self._note,
+                               propose=self._propose)
+        try:
+            self._send(conn, self.session.start(now))
+        except WsClosed as closed:
+            self._closed(closed)
+
+    def _serve(self, conn: WsConnection) -> None:
+        session = self.session
+        assert session is not None
+        texts = conn.receive(0.0)
+        if not texts:
+            ready, _, _ = select.select([conn.sock, self._wake_r], [], [], POLL_S)
+            if self._wake_r in ready:
+                self._drain_wake()
+            if conn.sock in ready:
+                texts = conn.receive(0.0)
+        for text in texts:
+            self._message(conn, session, text)
+        with self._lock:
+            taken, self._slot = self._slot, None
+        if taken is not None:
+            self._frame(conn, session, *taken)
+        now = self.now_ns()
+        self._send(conn, session.tick(now))
+        if now - self._fit_at_ns >= STATUS_EVERY_NS:
+            self._fit_at_ns = now
+            self._snapshot = session.status()
+            self._report_fit(session.fit.misses() if session.fit is not None else {})
+
+    def _message(self, conn: WsConnection, session: Session, text: str) -> None:
+        try:
+            message = json.loads(text, parse_constant=_no_constant)
+        except (ValueError, RecursionError):
+            message = None
+        if not isinstance(message, dict):
+            self._count("ignored:invalid-message")
+            return
+        before = session.welcomed
+        self._send(conn, session.on_message(message, self.now_ns()))
+        if session.welcomed and not before:
+            self._backoff_s = BACKOFF_INITIAL_S
+            self._open = True
+            self._count("welcomed")
+            self.health.recover(self._reason)
+            self._reason = ""
+            assert session.fit is not None
+            log(LOG, logging.INFO, "guidance-welcomed", session=session.session_id, client=session.client_id,
+                node_version=session.node_version, limits=session.fit.limits.as_dict())
+
+    def _frame(self, conn: WsConnection, session: Session, frame: Frame, kept: list[Detection], done_ns: int) -> None:
+        camera = self.context.get()[0]
+        if camera is None:  # the declaration went away or no longer agrees with the mount that is fitted
+            self._count("dropped:no-camera-model")
+            return
+        try:
+            obs = observe(frame, kept, camera, self.cfg.reports.subjects, self.cfg.camera.capture_sigma_us)
+        except ValueError:
+            self._count("dropped:unmappable")
+            return
+        now = self.now_ns()
+        sent = self._send(conn, session.on_frame(obs, now))
+        if sent:
+            self.metrics.observe("guidance_detected_to_sent_ms", (now - done_ns) / MS)
+            self.metrics.observe("guidance_capture_to_sent_ms", (now - obs.capture_mono_ns) / MS)
+
+    def _send(self, conn: WsConnection, messages: list[Message]) -> bool:
+        sent = False
+        for message in messages:
+            kind = message["type"]
+            if kind in ("measurement", "candidate") and not select.select([], [conn.sock], [], 0.0)[1]:
+                self._count("dropped:socket-busy")
+                continue
+            text = json.dumps(message, separators=(",", ":"), allow_nan=False)
+            if len(text) > MAX_MESSAGE_BYTES:  # ASCII: characters are bytes
+                raise SessionEnd("message-too-big", f"a {kind} of {len(text)} bytes (labels too many or too long)")
+            conn.send_text(text)
+            self._count(f"sent:{kind}")
+            sent = True
+        return sent
+
+    # ---- ends and failures -------------------------------------------------------------------------
+
+    def _closed(self, closed: WsClosed) -> None:
+        refused = self.session.refused if self.session is not None else None
+        self._drop()
+        self._count(f"closed:{closed.code if closed.code in CLOSE_CODES else 'other'}")
+        self._failed(refused or ("node-restarting" if closed.code == 1012 else "closed"), str(closed)[:200])
+
+    def _failed(self, code: str, detail: str, retry_after_s: float | None = None, *,
+                retry_s: float | None = None) -> None:
+        """No stream, for this reason; try again after the backoff (or `retry_s`, which is not a failure)."""
+        wait_s = retry_s if retry_s is not None else max(self._backoff_s, retry_after_s or 0.0)
+        if retry_s is None:
+            self._backoff_s = min(BACKOFF_MAX_S, self._backoff_s * BACKOFF_FACTOR)
+        self._retry_at_ns = self.now_ns() + int(wait_s * NS)
+        self._last_end = f"{code}: {detail}"
+        reason = f"guidance:{code}"
+        if reason != self._reason:
+            self.health.recover(self._reason)
+            self._reason = reason
+        self.health.degrade(reason, detail)
+
+    def _drop(self) -> None:
+        conn, self.conn, self.session, self._snapshot = self.conn, None, None, None
+        self._open = False
+        with self._lock:
+            self._slot = None  # a new connection starts from frames taken after it (contract R2)
+        self._report_fit({})  # the limits were that session's
+        if conn is not None:
+            conn.abort()
+
+    def _hang_up(self, reason: str) -> None:
+        conn, session = self.conn, self.session
+        if conn is not None and session is not None:
+            with contextlib.suppress(WsClosed, WsError, SessionEnd, OSError):
+                self._send(conn, session.release(reason, self.now_ns()))
+                conn.close(1000, reason, wait_s=CLOSE_WAIT_S)
+        self._drop()
+
+    def release(self, reason: str) -> None:
+        """Give the lock up and stay connected. On the worker's thread."""
+        if self.conn is not None and self.session is not None:
+            self._send(self.conn, self.session.release(reason, self.now_ns()))
+
+    def _report_fit(self, misses: dict[str, str]) -> None:
+        for code in FIT_REASONS:
+            if code in misses:
+                if code not in self._reported_misses:
+                    self._count(f"camera-unfit:{code}")
+                    log(LOG, logging.WARNING, "guidance-camera-unfit", limit=code, detail=misses[code])
+                self.health.degrade(f"guidance:{code}", misses[code])
+            elif code in self._reported_misses:
+                self.health.recover(f"guidance:{code}")
+        self._reported_misses = frozenset(misses)
+
+    def _sleep(self, seconds: float) -> None:
+        if select.select([self._wake_r], [], [], seconds)[0]:
+            self._drain_wake()
+
+    def _drain_wake(self) -> None:
+        with contextlib.suppress(BlockingIOError):
+            self._wake_r.recv(4096)
+
+    def close(self) -> None:
+        """On the worker's thread at shutdown: the lock is given up and the stream closed (1000), bounded."""
+        self._hang_up("app-stopping")
+        self._wake_r.close()
+        self._wake_w.close()
+
+    def status(self) -> dict[str, Any]:
+        """From any thread: the worker replaces its snapshot whole, about four times a second."""
+        return {"connected": self._open, "attempts": self._attempts, "last_failure": self._last_end,
+                **(self._snapshot or {"state": "disconnected"})}

@@ -1,0 +1,135 @@
+# A drone with the SIYI A8 mini as the front camera, run as the installed service (README "Running as a
+# service with the SIYI A8 mini"). Installed as /etc/swarm-payload/config.yaml by
+#
+#   sudo deploy/install.sh --camera siyi-a8                    # drones without a video link (2-6)
+#   sudo deploy/install.sh --camera siyi-a8 --video 192.168.144.30:5600   # drone 1: the SIYI HM30
+#
+# The same file serves the standalone preview, which needs no node:
+#
+#   python -m swarm_payload.preview --config deploy/config.siyi_a8.yaml --seconds 60
+#
+# What is measured and what is a placeholder is said on each line. Do not fly on the placeholders
+# (camera.mount is the nominal angle, not a calibration; the lens comes from the node, calibrated per camera).
+# Every key is checked at start; an unknown key or an out-of-range value is exit status 2.
+
+node:
+  url: http://127.0.0.1:5000          # the swarm node's loopback API (api.port); loopback only
+  token_file: /etc/swarm-payload/token # the `app`-scope token: root:swarm-payload, mode 640
+  timeout_s: 5
+  requests_per_s: 4                    # our budget, under API v2's 20 reads/s and 10 publishes/s
+
+# Addresses (README "The address plan"): the Pi (192.168.144.50), the camera (192.168.144.25, its factory
+# address) and, on drone 1 only, the HM30 air unit on one small Ethernet switch. The installer allows the
+# service exactly the addresses this file names (the camera's, and the video target when video is on).
+# The node must declare this camera with the same mount: README "Running as a service", step 4.
+camera:
+  backend: rtsp
+  camera_id: front                     # the camera's id in the node's drone profile
+  mount:                               # NOMINAL, not calibrated (plan W6): the angle the gimbal is set to
+    roll_deg: 0                        # below (fpv: the camera is fixed to the airframe at gimbal.pitch_deg).
+    pitch_deg: -40                     # Negative is down. It must match the node's declaration (within
+    yaw_deg: 0                         # tolerance_deg) before the service publishes a bearing, and
+    tolerance_deg: 1.0                 # gimbal.pitch_deg within 5 degrees; the preview does not use it.
+  intrinsics:
+    source: node                       # from the node's camera declaration: calibrate each A8 (plan W5)
+  width: 1280                          # the stream's own size, measured on drone 1 (2026-12-15); a frame of
+  height: 720                          # another size is refused, never resized
+  # The stream measured 25 fps when read from the laptop on 2026-12-15, although the camera's own setting
+  # reports 30. 25 is used: it sets the camera stage's read timeout and stall times, and a stream that is
+  # really 30 fps works with it too. Settle which it is on the bench (plan W2).
+  fps: 25
+  rtsp:
+    url: rtsp://192.168.144.25:8554/main.264   # measured on drone 1 (2026-12-15); /video1 answers 404
+    transport: tcp                     # the transport used when the stream was read on 2026-12-15; udp is untested
+    transport_api: gstreamer           # 37 ms faster than ffmpeg on this camera (see latency_ms)
+    codec: h265                        # the A8 mini sends H.265 (measured: rtpmap 96 H265/90000)
+    # Measured on drone 1 on 2026-12-15 with `python -m swarm_payload.latency --screen` (a laptop screen as
+    # the light, 200 of 200 switches seen): 263 ms, 1-sigma 16 ms, including about 1.5 ms of link and the
+    # laptop's own display delay (not measured, typically 10..40 ms). 240 is the middle of what is left
+    # (220..250) and the sigma is widened to cover that unknown. Repeat with an LED (--gpio) to narrow it.
+    # That 240 was with the decoder on four threads. With one thread (cameras.DECODER_THREADS, since
+    # 2026-12-15) the same picture arrives 112 ms earlier (measured side by side, 426 pictures): 240 - 112.
+    # GStreamer then delivers it another 37 ms earlier than that (measured side by side on 2026-12-16, 619
+    # pictures): 128 - 37.
+    # Measured again with the light in this configuration on 2026-12-16 (300 of 300 switches seen): 157 ms,
+    # 1-sigma 27 ms, over Wi-Fi to an external monitor, whose own delay (typically 10..40 ms) is in it. 132 is
+    # the middle of what is left (117..147). The sums above give 91:
+    # the two disagree and the cause is not known, so 132 is an estimate to be settled with an LED (--gpio).
+    latency_ms: 132                    # capture -> decoded frame; capture time = typical arrival - this
+    latency_sigma_ms: 25               # its 1-sigma for a frame stamped by its own arrival
+    # The capture time comes from the stream's own timestamps, which removes the arrival jitter. What is
+    # left is the uncertainty of latency_ms itself, mostly the laptop screen used to measure it. An LED on
+    # a GPIO pin (--gpio) brings this down; do not lower it without that measurement.
+    stream_clock_sigma_ms: 15
+    stall_timeout_s: 3
+    max_frame_age_ms: 200
+    open_timeout_s: 5
+
+detector:
+  backend: hailo                       # hailo | mock
+  failure_streak: 5
+  hailo:
+    # The team's model (the folder with the .hef, metadata.yaml and nms_config.json; not under ~: ProtectHome).
+    # The stock COCO model (/usr/share/hailo-models/yolov8s_h8.hef) is refused: it finds people, not target pads.
+    # As deploy/config.targets_rgb_640.yaml (the red/blue/yellow targets model), with the checksum filled in.
+    hef: /opt/swarm-payload/models/targets_rgb_640/best.hef
+    # score_threshold: 0.4             # default: the model's nms_config.json nms_scores_th, else 0.4
+    labels: []                         # from the model's metadata.yaml (red, blue, yellow in its order)
+    # pad_value: 114                   # letterbox fill; default: metadata.yaml letterbox_pad, else 114
+    hef_sha256: c5e4e926766637fd450bada66c36acd0d53603b635019dd0543f4864ac50e662   # models/MODELS.md, best.hef
+    max_detections: 100
+    # allow_stock_model: false        # true only for a bench test with the stock COCO model, never in flight
+
+pipeline:
+  queue_size: 4
+  max_frame_age_s: 0.5
+
+reports:
+  kind: bearing_sighting.v1
+  subjects:                            # detector label -> the signed mission's subject id (landing_pad.v1);
+    red: red                           # use the ids your signed mission names. The stock COCO model
+    blue: blue                         # (people, cars) is refused: it is never a mission target detector
+    yellow: yellow
+  min_confidence: 0.5
+  ttl_s: 20
+  min_interval_s: 2.0
+  pose_wait_ms: 300                    # >= one node attitude period (200 ms at 5 Hz) + link latency - 60 ms
+  max_age_s: 5
+  max_retry_s: 15
+
+status:
+  path: /run/swarm-payload/status.json
+  interval_s: 2
+  min_free_mb: 8
+  hang_timeout_s: 30
+
+# The gimbal, kept by the service (README "Gimbal ownership"): at start it selects the mode, reads it back,
+# waits until the gimbal has stopped moving and sends the pitch; it reads the mode back every recheck_s and
+# points the gimbal again when the camera's stream had to be reopened. Until the gimbal is confirmed the
+# service is not ready and publishes no sighting. Remove this section to leave the gimbal alone.
+# Owner, 2026-12-15: fpv (the camera fixed to the airframe: it looks where the drone looks), 40 degrees down.
+gimbal:
+  mode: fpv                            # lock | follow | fpv (bearings assume fpv: a camera fixed to the airframe)
+  pitch_deg: -40                       # negative is down; in fpv against the airframe (-90..25)
+  host: 192.168.144.25                 # the camera's SDK address (UDP)
+  port: 37260
+  timeout_s: 1                         # per try of one request
+  retries: 2
+  settle_s: 5                          # the bound on each wait (mode read-back, gimbal still)
+  recheck_s: 30                        # 0: only at start and after a stream reopen
+
+# The picture with the detections drawn on it, sent as MPEG-TS over UDP to one ground station (README "Video
+# out"). OFF here: only drone 1 carries the SIYI HM30. `deploy/install.sh --video IP[:PORT]` turns it on and
+# sets udp_target (and allows the service that one address); `--no-video` turns it off again.
+# ffmpeg encodes (software x264: the Pi 5 has no hardware H.264 encoder).
+video_out:
+  enabled: false
+  sink: udp                            # rtsp | file | udp
+  udp_target: 192.168.144.30:5600      # the ground laptop on the HM30 ground unit
+  width: 1280
+  height: 720
+  fps: 15                              # 5..30
+  bitrate_kbps: 2000                   # 300..6000
+  overlay: true                        # false: the camera's picture as it came
+
+log_level: INFO

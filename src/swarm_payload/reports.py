@@ -109,7 +109,8 @@ def build_report(s: Sighting, camera: CameraModel, ttl_s: int, capture_sigma_us:
     """The full POST /api/v2/reports request (without the Idempotency-Key, which the publisher owns)."""
     captured: dict[str, Any] = {"mono_ns": s.capture_mono_ns, "basis": s.basis}
     # The configured sigma wins; otherwise the source's own (a mid-exposure stamp without its row term
-    # carries the frame-start sigma); otherwise the API's default for the basis.
+    # carries the frame-start sigma, an RTSP frame its declared latency sigma); otherwise the API's
+    # default for the basis.
     sigma = capture_sigma_us if capture_sigma_us is not None else s.sigma_us
     if sigma is not None:
         captured["sigma_us"] = sigma

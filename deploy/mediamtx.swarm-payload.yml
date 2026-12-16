@@ -1,0 +1,63 @@
+# MediaMTX for swarm-payload's demo video (plan: docs/camera-integration-2026-12-16.md §4, H3).
+# Installed as /etc/swarm-payload-mediamtx/mediamtx.yml and run by deploy/swarm-payload-mediamtx.service.
+#
+#   ffmpeg (video_out, on this Pi) ── publish rtsp://127.0.0.1:8554/ai ──> MediaMTX
+#   ground laptop (192.168.144.30, behind the HM30) <── read rtsp://192.168.144.50:8554/ai ── MediaMTX
+#
+# RTSP only; every other protocol and the control API are off. One path, `ai`: published from this Pi
+# only (loopback), read from the HM30 video network only.
+#
+# NOT VERIFIED: MediaMTX is not installed on the Pi and this file has not been loaded by any MediaMTX.
+# It is written for the configuration names of MediaMTX 1.9 or later (authInternalUsers, rtspTransports).
+# MediaMTX refuses a name it does not know, so a mismatch shows at its first start (journalctl), not later.
+
+logLevel: info
+logDestinations: [stdout]
+
+# >>> THE LISTEN ADDRESS: the one line to change (address:port; an empty address is every interface). <<<
+rtspAddress: ":8554"
+# Why not 192.168.144.50:8554 (the Pi's address on the HM30 video link), as the plan first said: MediaMTX
+# has one RTSP address, and the encoder publishes to 127.0.0.1 (video_out.url is loopback only). Bound to
+# 192.168.144.50 alone, the encoder could not connect, and MediaMTX could not start while the USB
+# Ethernet adapter is absent. So it listens on every interface and is confined twice: by the address
+# rules below, and by the unit (IPAddressDeny=any, IPAddressAllow=localhost 192.168.144.0/24), where the
+# kernel drops every packet from any other network before MediaMTX sees it. Run by hand without the
+# unit, only the rules below apply: other networks can connect and are refused.
+# RTP and RTCP over UDP use MediaMTX's default ports 8000 and 8001 (rtpAddress, rtcpAddress), same rule.
+
+rtsp: true
+rtspTransports: [udp, tcp]   # no multicast
+rtspEncryption: "no"
+
+# Everything else off.
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+api: false
+metrics: false
+pprof: false
+playback: false
+
+# Who may do what, by source address (no passwords: the HM30 link is a closed point-to-point network, and
+# a password would travel in clear on it anyway). Nobody else may do anything.
+authMethod: internal
+authInternalUsers:
+  # Publishing: this Pi only (loopback).
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: publish
+        path: ai
+  # Reading: the HM30 video network (the ground laptop is 192.168.144.30).
+  - user: any
+    pass:
+    ips: ["192.168.144.0/24"]
+    permissions:
+      - action: read
+        path: ai
+
+paths:
+  ai:
+    source: publisher

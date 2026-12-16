@@ -1,6 +1,9 @@
 # swarm-payload: the onboard target detector (an API v2 app). Installed by deploy/install.sh.
-# It reads the front camera and the Hailo-8, and talks only to the swarm node's loopback API v2.
+# It reads the front camera and the Hailo-8, and publishes only to the swarm node's loopback API v2.
 # It has no flight authority, no serial device and no listening socket.
+# As shipped it reaches loopback only. An Ethernet camera (the SIYI A8 mini: its RTSP stream and its
+# gimbal's SDK port) and, on the demo drone, the video ground station are single addresses added by
+# install.sh in swarm-payload.service.d/20-network.conf, from the configuration file (deploy/net-allow.sh).
 [Unit]
 Description=Swarm payload target detector (API v2 app)
 Documentation=file:///opt/swarm-payload/README.md
@@ -76,7 +79,10 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @mount @swap @reboot @raw-io @debug @cpu-emulation @obsolete
 # Loopback HTTP to the node (AF_INET/AF_INET6), sd_notify and journald (AF_UNIX); libcamera watches
-# udev for camera hotplug (AF_NETLINK). No address beyond localhost is reachable.
+# udev for camera hotplug (AF_NETLINK). No address beyond localhost is reachable from this file alone;
+# the installer's drop-in (20-network.conf) adds IPAddressAllow= lines for exactly the hosts the
+# configuration names, and the lists add up: everything else stays denied. The filter is by address,
+# for every process of the unit (the video encoder child too); systemd has no per-port filter.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 IPAddressDeny=any
 IPAddressAllow=localhost

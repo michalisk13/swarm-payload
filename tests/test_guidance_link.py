@@ -1,0 +1,344 @@
+"""The guidance worker over a real loopback socket against a scripted node (fake_ws.py): the whole path from a
+detected frame to the wire, refusals, reconnects and a node that stops reading. Both sides' messages are
+checked against the contract's schema. The node's own session code is exercised by the conformance harness
+(tools/guidance_harness_app.py), not here."""
+
+from __future__ import annotations
+
+import itertools
+import socket
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytest.importorskip("jsonschema", reason="the contract's schema needs jsonschema (pyproject extra dev)")
+from conftest import CAMERA, FakeClock, make_config
+from fake_ws import FakeWsServer, Refusal, ServerConn
+from guidance_fakes import LIMITS, acquire, frame, granted, pad, released, state, valid, welcome
+
+from swarm_payload.app import App
+from swarm_payload.config import ConfigError
+from swarm_payload.guidance_link import GuidanceLink
+from swarm_payload.health import Health
+from swarm_payload.metrics import Metrics
+from swarm_payload.node import TokenSource
+from swarm_payload.publisher import NodeContext
+from swarm_payload.reports import CameraModel
+
+
+def wait_for(predicate: Callable[[], bool], timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        assert time.monotonic() < deadline, "condition not met in time"
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def server() -> Iterator[FakeWsServer]:
+    s = FakeWsServer()
+    yield s
+    s.close()
+    for conn in s.conns:
+        for message in conn.messages():
+            valid(message, "app")
+
+
+class Guard:
+    ok = True
+
+    def confirmed_at(self, capture_mono_ns: int) -> bool:
+        return self.ok
+
+
+class Rig:
+    def __init__(self, server: FakeWsServer, now_ns: Callable[[], int] = time.monotonic_ns,
+                 token_file: Path | None = None, camera: bool = True) -> None:
+        self.cfg = make_config(node={"url": server.url}, guidance={"enabled": True, "max_missed_frames": 3},
+                               camera={"width": 1280, "height": 720, "fps": 25},
+                               reports={"subjects": {"red": "red", "blue": "blue"}})
+        self.health = Health(lambda: now_ns() / 1e9)
+        self.context = NodeContext()
+        if camera:
+            self.context.set(CameraModel.from_api(CAMERA), None)
+        self.metrics, self.guard = Metrics(), Guard()
+        self.tokens = TokenSource("tok-1", token_file)
+        self.link = GuidanceLink(self.cfg, self.tokens, self.context, self.health, self.metrics, now_ns, self.guard)
+        self.stop = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.seq = 0
+
+    def run(self) -> Rig:
+        def work() -> None:
+            try:
+                while not self.stop.is_set():
+                    self.link.step()
+            finally:
+                self.link.close()
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+        return self
+
+    def end(self) -> None:
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(5)
+            assert not self.thread.is_alive()
+
+    def show(self, *detections: Any, age_ms: float = 20.0) -> None:
+        self.seq += 1
+        now = time.monotonic_ns()
+        self.link.show(frame(self.seq, age_ms), list(detections), True, now, now)
+
+    def counter(self, name: str) -> int:
+        return self.health.counters[f"guidance:{name}"]
+
+
+@pytest.fixture
+def rig(server: FakeWsServer) -> Iterator[Rig]:
+    r = Rig(server).run()
+    yield r
+    r.end()
+
+
+def play(conn: ServerConn, message: dict[str, Any]) -> None:
+    conn.send(valid(message, "node"))
+
+
+def open_stream(server: FakeWsServer, rig: Rig, n: int = 1, **extra: Any) -> ServerConn:
+    conn = server.wait_conn(n)
+    assert conn.next(kind="hello")["tasks"] == ["target_servo"]
+    play(conn, welcome(**extra))
+    wait_for(lambda: rig.link.status()["connected"])
+    return conn
+
+
+def lock(conn: ServerConn, rig: Rig, lock_id: str = "L1", request: str = "req-1") -> str:
+    play(conn, acquire(request))
+    wait_for(lambda: rig.counter("acquire") > 0 and rig.link.session is not None
+             and rig.link.session.last_request_id == request)
+    rig.show(pad())
+    track = str(conn.next(kind="candidate")["track_id"])
+    play(conn, granted(track, lock_id))
+    wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+    return track
+
+
+def test_from_hello_to_tracking(server: FakeWsServer, rig: Rig) -> None:
+    assert rig.health.has("starting:guidance")
+    conn = open_stream(server, rig)
+    assert conn.headers["authorization"] == "Bearer tok-1"
+    assert conn.headers["sec-websocket-protocol"] == "swarm-guidance.v1"
+    assert rig.health.snapshot()["ready"]
+    track = lock(conn, rig)
+    for i in range(10):
+        rig.show(pad(x=640 + i))
+        m = conn.next(kind="measurement")
+        assert m["visible"] and m["track_id"] == track and m["seq"] == i + 1
+    rig.show()
+    assert conn.next(kind="measurement")["visible"] is False
+    play(conn, state("L1", "tracking"))
+    wait_for(lambda: rig.link.status()["node"]["state"] == "tracking" if "node" in rig.link.status() else False)
+    play(conn, released())
+    wait_for(lambda: rig.counter("released:task-ended") == 1)
+    assert conn.next(timeout_s=3, kind="ping")["type"] == "ping"
+
+
+def test_unconfirmed_gimbal_and_failed_detection_send_nothing(server: FakeWsServer, rig: Rig) -> None:
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    rig.guard.ok = False
+    rig.show(pad())
+    rig.guard.ok = True
+    rig.link.show(frame(), [], False, 0, 0)  # the detector raised: it did not look
+    rig.show(pad())
+    assert conn.next(kind="measurement")["seq"] == 1
+    assert rig.counter("dropped:gimbal-unconfirmed") == 1 and conn.messages("measurement")[1:] == []
+
+
+def test_stale_frames_never_reach_the_wire_and_readiness_says_why(server: FakeWsServer, rig: Rig) -> None:
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    for _ in range(10):
+        rig.show(pad(), age_ms=128)
+        time.sleep(0.02)
+    wait_for(lambda: rig.health.has("guidance:frame-age"))
+    assert conn.messages("measurement") == [] and rig.counter("dropped:stale") >= 5
+    assert rig.counter("camera-unfit:frame-age") == 1
+    conn.close(1012, "node-restart")
+    wait_for(lambda: not rig.health.has("guidance:frame-age"))  # those limits were that session's
+
+
+def test_after_a_restart_a_new_session_starts_without_the_old_lock(server: FakeWsServer, rig: Rig) -> None:
+    conn = open_stream(server, rig)
+    track = lock(conn, rig)
+    conn.close(1012, "node-restart")
+    wait_for(lambda: rig.health.has("guidance:node-restarting"))
+    rig.show(pad())  # nobody to send it to
+    again = open_stream(server, rig, 2)
+    assert not rig.health.has("guidance:node-restarting")
+    rig.show(pad())
+    time.sleep(0.1)
+    assert [m["type"] for m in again.messages()] == ["hello"]
+    assert lock(again, rig, "L2") != track
+    rig.show(pad())
+    m = again.next(kind="measurement")
+    assert (m["lock_id"], m["seq"]) == ("L2", 1)
+
+
+def test_a_version_mismatch_is_a_reason_and_is_retried(server: FakeWsServer, rig: Rig) -> None:
+    conn = server.wait_conn()
+    conn.next(kind="hello")
+    play(conn, welcome(version="2.0"))
+    wait_for(lambda: rig.health.has("guidance:unsupported-version"))
+    assert conn.closed.wait(2) and conn.close_code == 1000
+    open_stream(server, rig, 2)
+    assert rig.health.snapshot()["ready"]
+
+
+def test_a_refused_hello_names_the_nodes_code(server: FakeWsServer, rig: Rig) -> None:
+    conn = server.wait_conn()
+    conn.next(kind="hello")
+    play(conn, {"type": "error", "code": "unknown-camera", "detail": "not declared"})
+    conn.close(1008, "unknown-camera")
+    wait_for(lambda: rig.health.has("guidance:unknown-camera"))
+
+
+def drive(rig: Rig, clock: FakeClock, server: FakeWsServer, until: int, step_s: float = 0.1) -> list[float]:
+    """Step the worker on the controlled clock; the times (s) at which each attempt reached the server."""
+    times: list[float] = []
+    while len(times) < until:
+        before = len(server.attempts)
+        rig.link.step()
+        if len(server.attempts) > before:
+            times.append(clock.seconds())
+        clock.advance(step_s)
+    return times
+
+
+def test_backoff_doubles_to_five_seconds_and_honours_retry_after() -> None:
+    refusals = [Refusal(503, "node-restarting")] * 5 + [Refusal(429, "too-many-streams", retry_after_s=9)] * 2
+    server = FakeWsServer(decide=lambda headers: refusals[min(len(server.attempts), 6)])
+    clock = FakeClock()
+    rig = Rig(server, clock)
+    times = drive(rig, clock, server, 7)
+    gaps = [b - a for a, b in itertools.pairwise(times)]
+    assert gaps == pytest.approx([0.5, 1.0, 2.0, 4.0, 5.0, 9.0], abs=0.11)
+    assert rig.health.has("guidance:too-many-streams") and not rig.health.has("guidance:node-restarting")
+    rig.link.close()
+    server.close()
+
+
+def test_a_401_reads_the_token_file_again(tmp_path: Path) -> None:
+    refused = Refusal(401, "unauthenticated")
+    server = FakeWsServer(decide=lambda h: None if h["authorization"] == "Bearer tok-2" else refused)
+    token = tmp_path / "token"
+    token.write_text("tok-2")
+    token.chmod(0o600)
+    rig = Rig(server, token_file=token).run()
+    server.wait_conn().next(kind="hello")
+    assert [status for _, _, status in server.attempts] == [401, 101]
+    rig.end()
+    server.close()
+
+
+def test_nothing_is_opened_without_the_declared_camera(server: FakeWsServer) -> None:
+    rig = Rig(server, camera=False).run()
+    wait_for(lambda: rig.health.has("guidance:no-camera-model"))
+    assert server.attempts == []
+    rig.context.set(CameraModel.from_api(CAMERA), None)
+    open_stream(server, rig)
+    rig.end()
+
+
+def test_a_node_that_stops_reading_never_holds_up_the_detector(server: FakeWsServer, rig: Rig) -> None:
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    blocked = threading.Event()
+
+    def stuck(text: str) -> int:
+        blocked.set()
+        time.sleep(1.0)  # the send a full socket would be
+        return len(text)
+
+    assert rig.link.conn is not None
+    rig.link.conn.send_text = stuck  # type: ignore[method-assign]
+    rig.show(pad())
+    assert blocked.wait(2)
+    started = time.monotonic()
+    for _ in range(200):
+        rig.show(pad())
+    assert time.monotonic() - started < 0.5
+    assert rig.counter("dropped:superseded") >= 199  # one slot: only the newest waits
+
+
+def test_a_full_socket_drops_measurements_instead_of_queueing_them(server: FakeWsServer) -> None:
+    server.listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    rig = Rig(server).run()
+    conn = open_stream(server, rig, limits={**LIMITS, "max_rate_hz": 100_000})
+    lock(conn, rig)
+    over = threading.Event()
+
+    def not_reading(n: int) -> bytes:
+        over.wait(10)
+        raise ConnectionError
+
+    conn._recv_exact = not_reading  # type: ignore[method-assign]
+    for _ in range(1000):
+        rig.show(pad())
+        time.sleep(0.001)
+    # The two kernel buffers take a few (both are small here); every later frame is dropped, not kept.
+    assert rig.counter("sent:measurement") < 150
+    assert rig.counter("dropped:socket-busy") > 500
+    over.set()
+    rig.end()
+
+
+def test_shutdown_releases_the_lock_and_closes_normally(server: FakeWsServer) -> None:
+    rig = Rig(server).run()
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    rig.end()
+    assert conn.messages()[-1] == {"type": "release", "lock_id": "L1", "reason": "app-stopping"}
+    assert conn.close_code == 1000
+
+
+def test_config_is_off_by_default_and_checked_whole() -> None:
+    assert make_config().guidance.enabled is False
+    for bad, message in (({"enable": True}, "unknown key"), ({"association_gate": 0}, "within"),
+                         ({"max_missed_frames": 1.5}, "integer"), ({"enabled": "yes"}, "true or false")):
+        with pytest.raises(ConfigError, match=message):
+            make_config(guidance=bad)
+    many = {f"l{i}": f"s{i}" for i in range(33)}
+    with pytest.raises(ConfigError, match="at most 32"):
+        make_config(guidance={"enabled": True}, reports={"subjects": many})
+
+
+def test_the_service_runs_it_only_when_configured() -> None:
+    off = App(make_config(), token="tok")
+    assert off.guidance is None and off.status()["guidance"] is None
+
+
+def test_the_service_feeds_it_from_the_detector() -> None:
+    # The service's other clients share the address: this node answers only the stream's upgrade.
+    server = FakeWsServer(decide=lambda h: None if "sec-websocket-key" in h else Refusal(503, "node-restarting"))
+    app = App(make_config(node={"url": server.url}, guidance={"enabled": True}), token="tok")
+    app.context.set(CameraModel.from_api(CAMERA), None)
+    app.start()
+    try:
+        conn = server.wait_conn()
+        assert conn.next(kind="hello")["labels"] == ["red"]
+        play(conn, welcome(limits={**LIMITS, "max_frame_age_ms": 1000}))
+        play(conn, acquire())
+        track = conn.next(kind="candidate")["track_id"]
+        play(conn, granted(track))
+        seen = [conn.next(kind="measurement") for _ in range(10)]
+        assert all(m["visible"] and m["track_id"] == track for m in seen)
+        assert app.status()["guidance"]["connected"]
+    finally:
+        app.shutdown()
+        server.close()
+    assert conn.messages()[-1]["type"] == "release"

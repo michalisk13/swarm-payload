@@ -1,0 +1,165 @@
+"""Drawing the detections on the frame they were detected in (plan §4, H1): box, class, confidence, and a
+header line that says how old the picture is and whether a detector looked at it.
+
+Pure functions: a B,G,R uint8 numpy image in, one out. The caller's image is copied unless `in_place` is
+set. Nothing here decides anything and nothing drawn is fed back into detection.
+
+The header is what keeps a picture from being taken for live when it is not: it carries the frame's
+sequence number and age, and its bar turns red with "NO DETECTOR" (no detector ran on this frame) or
+"STALE" (the frame is older than the limit). A picture frozen after it was drawn (a dead encoder or
+link) cannot be marked by this code; there the sequence number stops counting, which is the sign.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from .model import Detection
+
+Colour = tuple[int, int, int]  # B, G, R
+
+# The classes of targets_rgb_640 (models/MODELS.md: 0 red, 1 blue, 2 yellow), each drawn in its own colour.
+# The blue is lightened: pure (255, 0, 0) is hard to see on grass and on the blue target pad itself.
+CLASS_COLOURS: dict[str, Colour] = {"red": (0, 0, 255), "blue": (255, 128, 0), "yellow": (0, 255, 255)}
+OTHER_COLOUR: Colour = (0, 255, 0)  # a class this table does not know
+TEXT_COLOUR: Colour = (255, 255, 255)
+SHADE_COLOUR: Colour = (0, 0, 0)
+HEADER_OK_COLOUR: Colour = (40, 40, 40)
+HEADER_ALERT_COLOUR: Colour = (0, 0, 200)
+MAX_LABEL_CHARS = 24
+MAX_HEADER_CHARS = 96
+MAX_BOXES = 100  # drawn per frame, the most confident first; the header counts every detection
+DEFAULT_STALE_MS = 500.0
+
+DetectorState = Literal["live", "none"]
+
+
+@dataclass(frozen=True, slots=True)
+class Header:
+    """What the header line says about one frame."""
+
+    seq: int
+    age_ms: float | None  # capture (or receipt) to drawing; None: unknown
+    detector: DetectorState = "live"  # "none": no detector ran on this frame (off, closed, or it failed)
+    stale_after_ms: float = DEFAULT_STALE_MS
+    note: str = ""  # free text at the end (e.g. the detector's frame rate)
+
+    @property
+    def stale(self) -> bool:
+        return self.age_ms is None or not math.isfinite(self.age_ms) or self.age_ms > self.stale_after_ms
+
+    @property
+    def alert(self) -> bool:
+        return self.stale or self.detector == "none"
+
+
+def ascii_text(text: str, limit: int) -> str:
+    """OpenCV's built-in fonts draw ASCII only: anything else becomes "?", and the length is bounded."""
+    return "".join(c if " " <= c <= "~" else "?" for c in text[:limit])
+
+
+def header_text(header: Header, detections: int) -> str:
+    age = "age ?" if header.age_ms is None or not math.isfinite(header.age_ms) else f"age {header.age_ms:.0f} ms"
+    parts = []
+    if header.stale:
+        parts.append("STALE")
+    parts.append("NO DETECTOR" if header.detector == "none" else f"AI {detections} det")
+    parts += [f"#{header.seq}", age]
+    if header.note:
+        parts.append(header.note)
+    return ascii_text("  ".join(parts), MAX_HEADER_CHARS)
+
+
+def colour_for(label: str) -> Colour:
+    return CLASS_COLOURS.get(label, OTHER_COLOUR)
+
+
+def _fit(cv2: Any, text: str, scale: float, thickness: int, max_width: int) -> tuple[str, int, int, int]:
+    """`text` cut to fit `max_width` pixels, with its width, height and baseline."""
+    while True:
+        (width, height), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
+        if width <= max_width or not text:
+            return text, int(width), int(height), int(baseline)
+        text = text[:-1]
+
+
+def _label(cv2: Any, image: Any, text: str, x: int, y_top: int, colour: Colour, scale: float,
+           thickness: int) -> None:
+    """A filled tag with `text`, its top-left at (x, y_top), moved to stay inside the image."""
+    frame_h, frame_w = image.shape[:2]
+    text, width, height, baseline = _fit(cv2, text, scale, thickness, frame_w - 4)
+    if not text:
+        return
+    box_h = height + baseline + 4
+    x = min(max(0, x), max(0, frame_w - width - 4))
+    y_top = min(max(0, y_top), max(0, frame_h - box_h))
+    cv2.rectangle(image, (x, y_top), (x + width + 4, y_top + box_h), colour, -1)
+    # Dark text on the light tags (yellow), white on the others.
+    dark = 0.114 * colour[0] + 0.587 * colour[1] + 0.299 * colour[2] > 150
+    cv2.putText(image, text, (x + 2, y_top + height + 2), cv2.FONT_HERSHEY_SIMPLEX, scale,
+                SHADE_COLOUR if dark else TEXT_COLOUR, thickness, cv2.LINE_AA)
+
+
+def header_height(frame_height: int) -> int:
+    """The header bar's height in pixels for a frame this tall (box labels are kept below it)."""
+    return max(10, round(frame_height * 0.05))
+
+
+def draw(image: Any, detections: Sequence[Detection], header: Header | None = None, *,
+         in_place: bool = False) -> Any:
+    """`image` (H x W x 3 uint8, B,G,R) with each detection's box, class and confidence, and the header.
+
+    Boxes are in this image's pixels. A box partly off the frame is drawn where it is visible; one with a
+    coordinate that is not a number, or wholly off the frame, is skipped. Raises ValueError for an image
+    of another shape or type (the caller owns that fault)."""
+    import cv2  # noqa: PLC0415  (Raspberry Pi OS python3-opencv; only drawing needs it)
+    import numpy as np  # noqa: PLC0415
+
+    if not isinstance(image, np.ndarray) or image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
+        raise ValueError("overlay: the image must be H x W x 3 uint8 (B, G, R)")
+    frame_h, frame_w = int(image.shape[0]), int(image.shape[1])
+    if frame_h < 1 or frame_w < 1:
+        raise ValueError("overlay: the image is empty")
+    # cv2 draws only into a contiguous array it can write: a view or a read-only frame is copied either way.
+    out = image if in_place and image.flags.c_contiguous and image.flags.writeable else image.copy(order="C")
+    scale = max(0.35, frame_h / 720 * 0.6)
+    thickness = max(1, round(frame_h / 360))
+    top = header_height(frame_h) if header is not None else 0
+    # Beyond the frame by more than the line width an edge is not drawn at all; the clamp only keeps the
+    # integers small for OpenCV.
+    margin = 4 * thickness
+    finite = [d for d in detections
+              if all(math.isfinite(v) for v in (d.confidence, d.x_min, d.y_min, d.x_max, d.y_max))]
+    for d in sorted(finite, key=lambda d: d.confidence, reverse=True)[:MAX_BOXES][::-1]:  # the surest on top
+        if d.x_max <= 0 or d.y_max <= 0 or d.x_min >= frame_w or d.y_min >= frame_h or d.x_min >= d.x_max or (
+                d.y_min >= d.y_max):
+            continue
+        x0 = round(min(max(d.x_min, -margin), frame_w + margin))
+        y0 = round(min(max(d.y_min, -margin), frame_h + margin))
+        x1 = round(min(max(d.x_max, -margin), frame_w + margin))
+        y1 = round(min(max(d.y_max, -margin), frame_h + margin))
+        colour = colour_for(d.label)
+        cv2.rectangle(out, (x0, y0), (x1, y1), SHADE_COLOUR, thickness + 2)  # an outline, for any background
+        cv2.rectangle(out, (x0, y0), (x1, y1), colour, thickness)
+        text = f"{ascii_text(d.label, MAX_LABEL_CHARS)} {min(max(d.confidence, 0.0), 1.0) * 100:.0f}%"
+        tag_h = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][1] + 6 + thickness
+        # Above the box; inside its top edge when there is no room above (the header or the frame's top).
+        y_tag = y0 - tag_h if y0 - tag_h >= top else max(y0, top)
+        _label(cv2, out, text, x0, y_tag, colour, scale, thickness)
+    if header is not None:
+        cv2.rectangle(out, (0, 0), (frame_w - 1, top - 1), HEADER_ALERT_COLOUR if header.alert else HEADER_OK_COLOUR,
+                      -1)
+        head_scale = scale
+        text, _width, height, _base = _fit(cv2, header_text(header, len(detections)), head_scale, thickness,
+                                           frame_w - 4)
+        while text and height > top - 2 and head_scale > 0.2:  # a very small frame: a smaller font
+            head_scale *= 0.8
+            text, _width, height, _base = _fit(cv2, text, head_scale, 1, frame_w - 4)
+        if text:
+            # Into the bar's own rows: OpenCV 4.10 lets a letter reach a pixel or two under its baseline.
+            cv2.putText(out[:top], text, (2, min(top - 2, (top + height) // 2)), cv2.FONT_HERSHEY_SIMPLEX, head_scale,
+                        TEXT_COLOUR, thickness if head_scale == scale else 1, cv2.LINE_AA)
+    return out

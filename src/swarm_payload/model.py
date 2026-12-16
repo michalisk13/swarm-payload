@@ -13,7 +13,9 @@ from typing import Literal, Protocol
 # What the capture time marks (API v2 CaptureBasis, swarm/apps/reports.py CAPTURE_BASES): the sighting's
 # own instant, the mid-exposure of its rows ("mid_exposure_row", the node assumes 1 ms); the frame start
 # ("frame_start", 20 ms: half a rolling-shutter readout off); or the frame's arrival in the app
-# ("arrival", 50 ms). A source with no sensor stamp says "arrival".
+# ("arrival", 50 ms). A source with no sensor stamp says "arrival"; so does the RTSP source, whose
+# capture time is the arrival minus its declared latency, with that latency's sigma in `sigma_us` (the
+# API has these three names only, and the node reads the basis only for its default sigma).
 CaptureBasis = Literal["mid_exposure_row", "frame_start", "arrival"]
 
 
@@ -29,7 +31,9 @@ class Frame:
     # Rolling-shutter row term: with basis mid_exposure_row and readout_ns > 0, `capture_mono_ns` is the
     # mid-exposure of the first row and row y is exposed readout_ns * y / height later.
     readout_ns: int = 0
-    sigma_us: int | None = None  # the capture time's 1-sigma when the basis' API default would overstate it
+    # The capture time's own 1-sigma, sent in place of the API's default for the basis: a mid-exposure
+    # stamp whose row is unknown, or an RTSP frame's declared latency sigma.
+    sigma_us: int | None = None
 
     def capture_at_row(self, y: float) -> int:
         """The capture time of the pixels at row `y` (clamped to the frame): the sighting's own instant."""

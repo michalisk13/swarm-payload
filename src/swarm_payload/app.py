@@ -1,7 +1,19 @@
-"""Wiring and supervision: four worker threads, readiness, the status file, systemd, clean shutdown.
+"""Wiring and supervision: the worker threads, readiness, the status file, systemd, clean shutdown.
 
-    camera ──> FrameQueue (bounded, drop-oldest) ──> detector ──> Publisher ──> node API v2
-                                                    watcher (picture, cameras, events) ──┘
+    camera ──> FrameQueue (bounded, drop-oldest) ──> detector ──> [gate] ──> Publisher ──> node API v2
+                                                        │         watcher (picture, cameras, events) ──┘
+                                                        └──> video out (one slot; only when enabled)
+    gimbal keeper (only with a `gimbal:` section) ── opens and closes the gate
+
+Optional parts, all off unless configured:
+
+- `gimbal:` the keeper (gimbal.py) sets and confirms the SIYI gimbal's mode and pitch; until it has, and
+  whenever it no longer can, readiness is degraded (`starting:gimbal`, `gimbal`) and the gate drops every
+  sighting (counted `dropped:gimbal-unconfirmed`): a camera at another angle gives wrong bearings.
+- `video_out:` the picture with the detections drawn goes to video out (videofeed.py, videoout.py). It
+  never slows detection and never changes readiness; its counters are in the status under `video_out`.
+- `guidance:` every detected frame also goes to the node's local target stream, which a standoff is steered
+  on (guidance_link.py): one slot, its own worker, readiness reasons `guidance:*`.
 
 Each worker runs `step()` in a loop that catches every exception (logged, counted, backed off), so a
 fault degrades readiness instead of ending the thread. The supervisor (the main thread) writes the
@@ -25,25 +37,36 @@ from .cameras import make_source
 from .config import Config
 from .detectors import make_detector
 from .framequeue import FrameQueue
+from .gimbal import GimbalKeeper, SightingGate
+from .guidance_link import GuidanceLink
 from .health import Health, sd_notify, write_status
 from .logs import log
 from .metrics import Metrics
-from .model import Detector, FrameSource
+from .model import Detection, Detector, Frame, FrameSource
 from .node import NodeApi, TokenSource, load_token
-from .pipeline import CameraStage, DetectorStage
+from .pipeline import CameraStage, DetectorStage, SightingSink
 from .publisher import NodeContext, Publisher
+from .siyi import SiyiClient
+from .videofeed import DetectorTap, FrameSink, VideoFeed
+from .videoout import VideoOut
 from .watcher import Watcher
 
 LOG = logging.getLogger("swarm_payload")
 JOIN_TIMEOUT_S = 5.0
 IDLE_S = 0.05
 HANG_WATCHED = ("camera", "detector", "publisher")
+# Workers that may sit in a bounded network wait longer than the join: daemons, so that a silent socket
+# never holds shutdown. They hold no device (the camera and the accelerator are the joined workers').
+DAEMON_WORKERS = ("watcher", "gimbal", "guidance")
+# The camera stage's counters that tick whenever the stream had to be opened again.
+CAMERA_REOPEN_COUNTERS = ("camera-open-failed", "camera-read-failed", "camera-stall-reopen")
 
 
 class App:
     def __init__(self, cfg: Config, *, token: str | None = None, source: FrameSource | None = None,
                  detector: Detector | None = None, now_ns: Callable[[], int] = time.monotonic_ns,
-                 sys_root: Path = thermal.SYS) -> None:
+                 sys_root: Path = thermal.SYS, video: FrameSink | None = None,
+                 gimbal_connect: Callable[[], SiyiClient] | None = None) -> None:
         self.cfg = cfg
         self.sys_root = sys_root
         self.thermal = thermal.Thermal(None, None)
@@ -70,9 +93,44 @@ class App:
                                cfg.camera, self.context, self.health, self.stop)
         self.camera = CameraStage(source or make_source(cfg.camera), self.queue, self.health, self.stop, now_ns,
                                   cfg.camera.fps, self.metrics)
-        self.detector = DetectorStage(detector or make_detector(cfg.detector), cfg, self.queue, self.publisher,
-                                      self.health, self.stop, now_ns, self.metrics)
+        sink: SightingSink = self.publisher
+        self.gimbal: GimbalKeeper | None = None
+        if cfg.gimbal is not None:
+            self.gimbal = GimbalKeeper(cfg.gimbal, self.health, self.stop, now_ns, connect=gimbal_connect,
+                                       disturbed=self._camera_reopens)
+            sink = SightingGate(self.publisher, self.gimbal, self.health)
+        if video is None and cfg.video_out.enabled:
+            video = VideoOut(cfg.video_out, cfg.camera.width, cfg.camera.height, now_ns=now_ns)
+        self.video = video
+        self.feed = VideoFeed(cfg, video, self.health, now_ns) if video is not None else None
+        backend = detector or make_detector(cfg.detector)
+        self.guidance: GuidanceLink | None = None
+        if cfg.guidance.enabled:
+            self.guidance = GuidanceLink(cfg, self.tokens, self.context, self.health, self.metrics, now_ns, self.gimbal)
+            backend = DetectorTap(backend, self.guidance.show, now_ns)  # inside the video's tap: it goes first
+        if self.feed is not None:
+            backend = DetectorTap(backend, self._show, now_ns)
+        self.detector = DetectorStage(backend, cfg, self.queue, sink, self.health, self.stop, now_ns, self.metrics)
         self.threads: dict[str, threading.Thread] = {}
+
+    def _camera_reopens(self) -> int:
+        return sum(self.health.counters[name] for name in CAMERA_REOPEN_COUNTERS)
+
+    def _show(self, frame: Frame, detections: list[Detection], looked: bool, start_ns: int, done_ns: int) -> None:
+        """On the detector's thread, per detected frame, only with video out on."""
+        assert self.feed is not None
+        shown = self.feed.show(frame, detections, looked)
+        self.metrics.observe("video_overlay_ms", shown.overlay_ms)
+        self.metrics.observe("video_handoff_ms", shown.handoff_ms)
+
+    def _detector_step(self) -> None:
+        self.detector.step()
+        if self.feed is not None and not self.detector.is_open:
+            # No detector (it will not open, or is waiting to be reopened): the picture still goes out,
+            # marked NO DETECTOR, so the viewer sees the camera and the fault instead of a frozen frame.
+            frame = self.queue.get(0.0)
+            if frame is not None:
+                self.feed.show(frame, [], False)
 
     def _loop(self, name: str, step: Callable[[], Any], close: Callable[[], None] | None) -> None:
         wait = 0.0
@@ -98,19 +156,34 @@ class App:
     def start(self) -> None:
         workers: dict[str, tuple[Callable[[], Any], Callable[[], None] | None]] = {
             "camera": (self.camera.step, self.camera.close),
-            "detector": (self.detector.step, self.detector.close),
+            "detector": (self._detector_step, self.detector.close),
             "publisher": (self.publisher.step, None),
             "watcher": (self.watcher.run_once, None),
         }
+        if self.gimbal is not None:
+            workers["gimbal"] = (self.gimbal.step, self.gimbal.close)
+        if self.guidance is not None:
+            workers["guidance"] = (self.guidance.step, self.guidance.close)
+        if self.video is not None:
+            self.video.start()
         for name, (step, close) in workers.items():
-            # The watcher may sit in a blocking read for up to its stream timeout; it is a daemon so a
-            # stuck socket can never hold shutdown hostage. The device workers are joined.
+            # The watcher may sit in a blocking read for up to its stream timeout, the gimbal keeper in its
+            # bounded waits for the camera: daemons, so a silent socket can never hold shutdown hostage.
+            # The device workers are joined.
             thread = threading.Thread(target=self._loop, args=(name, step, close), name=name,
-                                      daemon=name == "watcher")
+                                      daemon=name in DAEMON_WORKERS)
             self.threads[name] = thread
             thread.start()
+        gimbal, video = self.cfg.gimbal, self.cfg.video_out
         log(LOG, logging.INFO, "started", camera=self.cfg.camera.backend, detector=self.cfg.detector.backend,
-            node=self.cfg.node.url, kind=self.cfg.reports.kind)
+            node=self.cfg.node.url, kind=self.cfg.reports.kind,
+            gimbal=None if gimbal is None else f"{gimbal.mode} {gimbal.pitch_deg:g} deg",
+            video_out=(video.udp_target if video.sink == "udp" else video.sink) if self.video is not None else None)
+        if gimbal is not None and gimbal.mode != "fpv":
+            # lock and follow hold the camera against the horizon, while the node turns every bearing with a
+            # mount fixed to the airframe: the bearing is then off by the drone's own pitch and roll.
+            log(LOG, logging.WARNING, "gimbal-mode-not-airframe-fixed", mode=gimbal.mode,
+                detail="bearings assume a camera fixed to the airframe (fpv)")
         sd_notify("READY=1")
 
     def status(self) -> dict[str, Any]:
@@ -122,6 +195,12 @@ class App:
             # What is actually running: the model's identity (HEF sha256, HailoRT version, labels, threshold)
             # as the detector found it at its last open.
             "detector": getattr(self.detector.detector, "info", None),
+            # The camera source's own counters, where it keeps any (rtsp: overwritten and stale frames).
+            "camera": getattr(self.camera.source, "stats", None),
+            # None: not configured (the service never talks to the gimbal) / video out is off.
+            "gimbal": self.gimbal.status() if self.gimbal is not None else None,
+            "video_out": self.video.stats() if self.video is not None else None,
+            "guidance": self.guidance.status() if self.guidance is not None else None,
             "metrics": self.metrics.snapshot(),
             "thermal": self.thermal.as_dict(),
         })
@@ -134,6 +213,8 @@ class App:
         for name in dead:
             self.health.degrade(f"dead:{name}", "worker thread ended")
         self._watch_thermal()
+        if self.feed is not None:
+            self.feed.repeat_if_quiet()
         snap = self.status()
         if self.cfg.status.path is not None:
             write_status(self.cfg.status.path, snap, self.cfg.status.min_free_mb)
@@ -179,10 +260,13 @@ class App:
         sd_notify("STOPPING=1")
         clean = True
         for name, thread in self.threads.items():
-            thread.join(timeout=JOIN_TIMEOUT_S if name != "watcher" else 0.5)
-            if thread.is_alive() and name != "watcher":
+            thread.join(timeout=JOIN_TIMEOUT_S if name not in DAEMON_WORKERS else 0.5)
+            if thread.is_alive() and name not in DAEMON_WORKERS:
                 clean = False
                 log(LOG, logging.ERROR, "worker-did-not-stop", worker=name)
+        if self.video is not None and not self.video.close():  # bounded (videoout.CLOSE_BUDGET_S)
+            clean = False
+            log(LOG, logging.ERROR, "worker-did-not-stop", worker="video-out")
         if self.camera.wedged:
             clean = False
         if self.cfg.status.path is not None:

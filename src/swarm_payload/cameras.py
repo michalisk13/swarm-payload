@@ -1,22 +1,26 @@
-"""Frame sources: picamera2 (the Pi's cameras), a video file, and synthetic frames.
+"""Frame sources: picamera2 (the Pi's cameras), an RTSP stream (an Ethernet camera), a video file, and
+synthetic frames.
 
 Pixels are H x W x 3 uint8 in B, G, R order on every real source: picamera2's "RGB888" is B,G,R in
-memory, as OpenCV's frames are. Getting the order wrong does not raise; it swaps red and blue, which on
-a colour-target model swaps classes, so it is fixed here once and the detector converts.
+memory, as OpenCV's frames are (the video file and the RTSP stream). Getting the order wrong does not
+raise; it swaps red and blue, which on a colour-target model swaps classes, so it is fixed here once and
+the detector converts.
 """
 
 from __future__ import annotations
 
 import itertools
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
 from typing import Any
 
-from .config import CameraConfig
+from .config import CameraConfig, RtspConfig
 from .logs import log
 from .model import CaptureBasis, Frame, FrameSource
+from .streamclock import StreamClock
 
 LOG = logging.getLogger("swarm_payload.camera")
 # A sensor stamp further than this from the arrival time is not trusted as CLOCK_MONOTONIC.
@@ -412,9 +416,328 @@ class Picamera2Source:
             log(LOG, logging.INFO, "camera-late-request-released", **opened)
 
 
+# --- RTSP (an Ethernet camera: the SIYI A8 mini) ----------------------------------------------------
+
+FFMPEG_OPTIONS_ENV = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
+# How long close() waits for the reader thread. A reader inside a blocking cv2 call cannot be interrupted
+# from Python; it is then abandoned (a daemon thread that releases its own capture when the call returns)
+# so that close() stays inside app.JOIN_TIMEOUT_S (5 s) and the unit's TimeoutStopSec.
+RTSP_CLOSE_TIMEOUT_S = 2.0
+# Abandoned readers still alive at one time. Each holds a thread, a socket and a decoder: past this the
+# stream is not reopened again in this process (CameraCloseTimeout: the app exits 1 and systemd restarts it).
+MAX_ABANDONED_READERS = 2
+# Consecutive failed reads that end a stream. One failed read is not yet a lost stream, but a capture that
+# keeps failing must be reopened, not polled for ever.
+READ_FAILURE_LIMIT = 5
+READ_RETRY_S = 0.02  # the pause after a failed read, so a dead capture is never spun on
+# Decoder threads for the FFmpeg backend. OpenCV's default is one per core, and FFmpeg then decodes
+# frame-threaded: a picture is returned only when `threads - 1` later ones have been handed in. On the Pi 5
+# (4 cores) that was 3 pictures: measured on drone 1 on 2026-12-15, the same picture arrived 112 ms later
+# (p5 105, p95 120; 426 of 426 pictures matched) than with one thread. One thread decodes 1280x720 H.265
+# in about a quarter of a core, so nothing is lost. Only an open parameter sets it: a `threads` entry in
+# OPENCV_FFMPEG_CAPTURE_OPTIONS goes to the demuxer and is ignored.
+DECODER_THREADS = 1
+CAP_PROP_POS_MSEC = 0  # cv2's number: the stream timestamp of the frame last read, on both backends
+
+
+class RtspStalled(TimeoutError):
+    """The stream is open but no frame was decoded for `stall_timeout_s`."""
+
+
+def ffmpeg_capture_options(cfg: RtspConfig) -> str:
+    """The value of OPENCV_FFMPEG_CAPTURE_OPTIONS for a low-delay RTSP read: `key;value` pairs joined by
+    `|` (OpenCV's syntax), handed to FFmpeg's demuxer when the capture opens.
+
+    `timeout` is the RTSP demuxer's socket I/O timeout in microseconds in FFmpeg 5 and later (it replaced
+    `stimeout`; in FFmpeg 4 `timeout` meant something else). It bounds a connect and a read on a camera
+    that went away."""
+    return "|".join((
+        f"rtsp_transport;{cfg.transport}",
+        "fflags;nobuffer",  # no demuxer-side buffering of packets before decode
+        # Kept for FFmpeg builds that read it, but OpenCV 4.10 hands these options to the demuxer only, so
+        # this one never reaches the decoder: the decoder's delay is set in open_cv_capture (DECODER_THREADS).
+        "flags;low_delay",
+        f"timeout;{round(cfg.open_timeout_s * 1e6)}",
+    ))
+
+
+def gstreamer_pipeline(cfg: RtspConfig) -> str:
+    """The GStreamer description OpenCV opens for `transport_api: gstreamer`: software decode, no jitter
+    buffer (latency=0), and an appsink that keeps one buffer and drops the rest, in BGR.
+
+    `gstreamer_pipeline` in the config replaces all of it (the hook for hardware decode, which is not
+    built here because it has not been tried on the Pi)."""
+    if cfg.gstreamer_pipeline is not None:
+        return cfg.gstreamer_pipeline
+    depay, parse, decode = {"h264": ("rtph264depay", "h264parse", "avdec_h264"),
+                            "h265": ("rtph265depay", "h265parse", "avdec_h265")}[cfg.codec]
+    # buffer-mode=none: picture times straight from the camera's RTP timestamps. The default mode also corrects
+    # them for clock skew, in steps of 2-5 ms that restart the stream clock (A8, 2026-12-16, side by side for
+    # 270 s: 6 steps and 1 picture lost, against none and none). streamclock.py follows the skew itself.
+    return (f"rtspsrc location={cfg.url} protocols={cfg.transport} latency=0 buffer-mode=none ! "
+            f"{depay} ! {parse} ! {decode} ! videoconvert ! "
+            "video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false")
+
+
+def open_cv_capture(target: str, api: str, timeout_ms: int) -> Any:
+    """`cv2.VideoCapture` on the chosen OpenCV backend. With FFmpeg, OpenCV's own open and read timeouts
+    are set too where this OpenCV has them (its interrupt callback: independent of FFmpeg's option names)."""
+    import cv2  # noqa: PLC0415  (Raspberry Pi OS python3-opencv; only the video and rtsp backends need it)
+
+    if api == "gstreamer":
+        return cv2.VideoCapture(target, cv2.CAP_GSTREAMER)
+    params: list[int] = []
+    threads_prop = getattr(cv2, "CAP_PROP_N_THREADS", None)
+    if threads_prop is not None:
+        params += [threads_prop, DECODER_THREADS]
+    open_prop = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
+    read_prop = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
+    if open_prop is not None and read_prop is not None:
+        params += [open_prop, timeout_ms, read_prop, timeout_ms]
+    return cv2.VideoCapture(target, cv2.CAP_FFMPEG, params) if params else cv2.VideoCapture(target, cv2.CAP_FFMPEG)
+
+
+class _RtspSession:
+    """One open of the stream: its reader thread and that thread's stop flag. A reader only ever writes
+    into the source while its own session is the current one, so an abandoned reader that wakes up late
+    cannot hand an old frame to a newer open."""
+
+    def __init__(self) -> None:
+        self.stop = threading.Event()
+        self.opened = threading.Event()  # the open attempt finished (see open_error)
+        self.open_error: Exception | None = None
+        self.thread: threading.Thread | None = None
+
+
+class RtspSource:
+    """An RTSP camera through `cv2.VideoCapture` (FFmpeg or GStreamer), one frame in flight.
+
+    - **Newest frame only.** cv2.VideoCapture queues decoded frames internally, so a consumer slower than
+      the stream falls seconds behind. A reader thread therefore reads as fast as frames come and keeps
+      only the newest in a one-frame slot (an unread frame is overwritten and counted); `read` hands on
+      the newest frame not yet returned, and drops (and counts) one older than `max_frame_age_ms`.
+    - **Capture time.** The arrival time (the monotonic clock, when the decoded frame came out of cv2)
+      minus the declared, measured `latency_ms`. With `stream_clock_sigma_ms` set, the arrival is first
+      freed of its jitter with the stream's own timestamps (streamclock.StreamClock) and that sigma is
+      sent; a frame whose timestamp cannot be used falls back to its own arrival and the wider sigma,
+      and is counted. It is sent with basis "arrival" (API v2's name for a time taken from the arrival; the
+      node uses the basis only for its default sigma) and the declared `latency_sigma_ms` as an explicit
+      sigma, so no API change is needed.
+    - **Faults use the camera stage's one mechanism** (pipeline.CameraStage): `open` raises when the
+      stream does not open within `open_timeout_s`; `read` raises when the reader ended (read errors, a
+      frame of the wrong size) or no frame was decoded for `stall_timeout_s` (RtspStalled). The stage
+      then closes the source, degrades readiness and reopens it after 1, 2, 4 ... 30 s. Nothing here
+      retries on its own.
+    - **Bounded close.** Every cv2 call is made on the reader thread, which may block inside one. `close`
+      waits RTSP_CLOSE_TIMEOUT_S and then abandons the thread (see MAX_ABANDONED_READERS).
+    - Frames must be `height` x `width` x 3 uint8, as configured: another size is refused, never resized
+      (the declared intrinsics are for the configured size) and never guessed.
+    """
+
+    name = "rtsp"
+
+    def __init__(self, cfg: CameraConfig, now_ns: Callable[[], int] = time.monotonic_ns,
+                 sleep: Callable[[float], None] = time.sleep,
+                 capture_factory: Callable[[str, str, int], Any] = open_cv_capture) -> None:
+        if cfg.rtsp is None:
+            raise ValueError("the rtsp backend needs camera.rtsp")
+        self.cfg, self.rtsp, self.now_ns, self.sleep = cfg, cfg.rtsp, now_ns, sleep
+        self._factory = capture_factory
+        self._latency_ns = round(self.rtsp.latency_ms * 1e6)
+        self._sigma_us = round(self.rtsp.latency_sigma_ms * 1e3)
+        self._max_age_ns = round(self.rtsp.max_frame_age_ms * 1e6)
+        self._stall_ns = round(self.rtsp.stall_timeout_s * 1e9)
+        self._seq = itertools.count(1)
+        self._cond = threading.Condition()  # guards everything below
+        self._session: _RtspSession | None = None
+        # The newest decoded frame not yet handed on, its arrival, and its capture time from the stream's clock
+        self._slot: tuple[Any, int, int | None] | None = None
+        self._error: Exception | None = None  # why the current session's reader ended
+        self._last_arrival_ns = 0
+        self._abandoned: list[threading.Thread] = []
+        self.decoded = 0  # frames the reader decoded
+        self.overwritten = 0  # decoded frames replaced by a newer one before the consumer took them
+        self.stale_dropped = 0  # frames older than max_frame_age_ms when handed on
+        self.read_failures = 0  # reads that returned no frame
+        self.readers_abandoned = 0  # reader threads close() could not wait for
+        self.stream_clock_fallbacks = 0  # frames stamped from their arrival although the stream clock is on
+        self.stream_clock_steps = 0  # times the stream's timestamps stepped and the offset was started again
+
+    @property
+    def stats(self) -> dict[str, int]:
+        """The source's counters, for the status file."""
+        with self._cond:
+            stats = {"decoded": self.decoded, "overwritten": self.overwritten, "stale_dropped": self.stale_dropped,
+                     "read_failures": self.read_failures, "readers_abandoned": self.readers_abandoned}
+            if self.rtsp.stream_clock_sigma_ms is not None:
+                stats |= {"stream_clock_fallbacks": self.stream_clock_fallbacks,
+                          "stream_clock_steps": self.stream_clock_steps}
+            return stats
+
+    def _scrub(self, error: BaseException) -> str:
+        """An error's text with the URL's credentials removed."""
+        return f"{type(error).__name__}: {error}".replace(self.rtsp.url, self.rtsp.safe_url)
+
+    def open(self) -> None:
+        self.close()  # an open on an open source starts again; a no-op when closed
+        session = _RtspSession()
+        session.thread = threading.Thread(target=self._run, args=(session,), name="rtsp-reader", daemon=True)
+        with self._cond:
+            self._session, self._slot, self._error = session, None, None
+        session.thread.start()
+        if not session.opened.wait(self.rtsp.open_timeout_s):
+            self.close()  # abandons the reader stuck in the open
+            raise TimeoutError(f"{self.rtsp.safe_url} did not open within {self.rtsp.open_timeout_s:g} s")
+        if session.open_error is not None:
+            self.close()
+            raise RuntimeError(f"cannot open {self.rtsp.safe_url}: {self._scrub(session.open_error)}")
+        with self._cond:
+            self._last_arrival_ns = self.now_ns()  # the stall time counts from the open
+        log(LOG, logging.INFO, "camera-open", backend="rtsp", url=self.rtsp.safe_url, api=self.rtsp.transport_api,
+            transport=self.rtsp.transport, codec=self.rtsp.codec, size=[self.cfg.width, self.cfg.height],
+            latency_ms=self.rtsp.latency_ms, latency_sigma_ms=self.rtsp.latency_sigma_ms)
+
+    def _open_capture(self) -> Any:
+        timeout_ms = round(self.rtsp.open_timeout_s * 1000)
+        if self.rtsp.transport_api == "gstreamer":
+            return self._factory(gstreamer_pipeline(self.rtsp), "gstreamer", timeout_ms)
+        # OpenCV reads this variable when a capture opens, and it is process-wide: it is set (never
+        # setdefault: a value left by anything else would silently replace the configured transport and
+        # timeout) immediately before the open, on the thread that opens. This process opens one RTSP
+        # stream; a second FFmpeg capture opened elsewhere in the process would inherit these options.
+        os.environ[FFMPEG_OPTIONS_ENV] = ffmpeg_capture_options(self.rtsp)
+        return self._factory(self.rtsp.url, "ffmpeg", timeout_ms)
+
+    def _run(self, session: _RtspSession) -> None:
+        """The reader thread: open, then read until stopped or failed, then release (all cv2 calls here)."""
+        cap: Any = None
+        try:
+            try:
+                cap = self._open_capture()
+                if not cap.isOpened():
+                    raise RuntimeError("the stream did not open")
+            except Exception as error:
+                session.open_error = error
+                return
+            finally:
+                session.opened.set()
+            self._read_loop(cap, session)
+        except Exception as error:
+            with self._cond:
+                if self._session is session:
+                    self._error = error
+                    self._cond.notify_all()
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception as error:
+                    log(LOG, logging.WARNING, "camera-close-error", step="release", error=self._scrub(error))
+
+    def _read_loop(self, cap: Any, session: _RtspSession) -> None:
+        expected = (self.cfg.height, self.cfg.width, 3)
+        failures = 0
+        clock = StreamClock(self.cfg.fps) if self.rtsp.stream_clock_sigma_ms is not None else None  # new for each open
+        while not session.stop.is_set():
+            ok, image = cap.read()
+            arrival = self.now_ns()
+            if session.stop.is_set():
+                return
+            if not ok or image is None:
+                failures += 1
+                with self._cond:
+                    self.read_failures += 1
+                if failures >= READ_FAILURE_LIMIT:
+                    raise RuntimeError(f"{failures} reads in a row returned no frame")
+                self.sleep(READ_RETRY_S)
+                continue
+            failures = 0
+            shape, dtype = getattr(image, "shape", None), str(getattr(image, "dtype", ""))
+            if shape != expected or dtype != "uint8":
+                raise ValueError(f"the stream decodes to {shape} {dtype or 'unknown type'}, the configuration says "
+                                 f"{expected} uint8 (camera.width, camera.height): refused, not resized")
+            capture: int | None = None
+            steps = 0
+            if clock is not None:
+                before = clock.steps
+                typical = clock.typical_arrival(float(cap.get(CAP_PROP_POS_MSEC)), arrival)
+                steps = clock.steps - before
+                if typical is not None:
+                    capture = typical - self._latency_ns
+            with self._cond:
+                if self._session is not session:
+                    return
+                if self._slot is not None:
+                    self.overwritten += 1
+                self._slot = (image, arrival, capture)
+                self.decoded += 1
+                self.stream_clock_steps += steps
+                if clock is not None and capture is None:
+                    self.stream_clock_fallbacks += 1
+                self._last_arrival_ns = arrival
+                self._cond.notify_all()
+
+    def read(self, timeout_s: float) -> Frame | None:
+        with self._cond:
+            if self._session is None:
+                raise RuntimeError("rtsp source is closed")
+            if self._slot is None and self._error is None:
+                self._cond.wait(timeout_s)
+            slot, self._slot = self._slot, None
+            error, last_arrival = self._error, self._last_arrival_ns
+        now = self.now_ns()
+        if slot is None:
+            if error is not None:
+                raise RuntimeError(f"the rtsp reader stopped: {self._scrub(error)}") from error
+            if now - last_arrival > self._stall_ns:
+                raise RtspStalled(f"no frame from {self.rtsp.safe_url} for {(now - last_arrival) / 1e9:.1f} s "
+                                  f"(stall_timeout_s {self.rtsp.stall_timeout_s:g})")
+            return None
+        image, arrival, capture = slot
+        if now - arrival > self._max_age_ns:
+            with self._cond:
+                self.stale_dropped += 1
+            return None
+        sigma_us = self._sigma_us
+        if capture is None:
+            capture = arrival - self._latency_ns
+        else:
+            assert self.rtsp.stream_clock_sigma_ms is not None
+            sigma_us = round(self.rtsp.stream_clock_sigma_ms * 1e3)
+        return Frame(next(self._seq), capture, arrival, "arrival", self.cfg.width, self.cfg.height, image, 0,
+                     sigma_us)
+
+    def close(self) -> None:
+        """Stop the reader and release the stream, within RTSP_CLOSE_TIMEOUT_S. A reader stuck in a cv2
+        call is abandoned (logged, counted); with more than MAX_ABANDONED_READERS still alive,
+        CameraCloseTimeout is raised so that the app stops and systemd restarts the process."""
+        with self._cond:
+            session, self._session = self._session, None
+            self._slot = None
+            self._cond.notify_all()
+        if session is None or session.thread is None:
+            return
+        session.stop.set()
+        session.thread.join(RTSP_CLOSE_TIMEOUT_S)
+        if not session.thread.is_alive():
+            return
+        with self._cond:
+            self.readers_abandoned += 1
+            self._abandoned = [t for t in self._abandoned if t.is_alive()] + [session.thread]
+            alive = len(self._abandoned)
+        log(LOG, logging.WARNING, "camera-close-timeout", backend="rtsp", url=self.rtsp.safe_url,
+            timeout_s=RTSP_CLOSE_TIMEOUT_S, readers_still_alive=alive,
+            action="the reader is abandoned; it releases the stream when its cv2 call returns")
+        if alive > MAX_ABANDONED_READERS:
+            raise CameraCloseTimeout(f"{alive} rtsp readers are stuck in OpenCV calls "
+                                     f"(more than {MAX_ABANDONED_READERS}): not reopening in this process")
+
+
 def make_source(cfg: CameraConfig) -> FrameSource:
     if cfg.backend == "picamera2":
         return Picamera2Source(cfg)
+    if cfg.backend == "rtsp":
+        return RtspSource(cfg)
     if cfg.backend == "video":
         return VideoFileSource(cfg)
     return SyntheticSource(cfg)

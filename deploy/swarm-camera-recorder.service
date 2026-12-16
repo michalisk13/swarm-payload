@@ -1,0 +1,49 @@
+# Records the front camera's stream as it comes (deploy/record-camera.sh). Installed by deploy/install-recorder.sh.
+# Nothing depends on it and it depends on nothing: if it fails, the flight and the AI app go on.
+[Unit]
+Description=Front camera recorder (raw stream, no boxes)
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+User=swarm-payload
+Group=swarm-payload
+ExecStart=/opt/swarm-camera-recorder/record-camera.sh
+# Again and again until it has ended: a loaded bash can lose one signal (reproduced 2026-12-16).
+ExecStop=/bin/sh -c 'while kill -TERM $MAINPID 2>/dev/null; do sleep 0.3; done'
+Restart=always
+RestartSec=5
+# A tick (5 s), the node asked three times (4 s) and ffmpeg closing its file (5 s) at the very most.
+TimeoutStopSec=20
+KillMode=mixed
+StateDirectory=swarm-camera
+StateDirectoryMode=0755
+UMask=0022
+# The last in line for every resource (README "CPU budget").
+Slice=swarm-apps.slice
+Nice=15
+CPUQuota=30%
+CPUWeight=10
+IOSchedulingClass=idle
+MemoryMax=200M
+TasksMax=32
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+RestrictNamespaces=yes
+LockPersonality=yes
+# The camera, and the node's health page on this Pi (is the drone armed: read only, no token). Nothing else.
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=192.168.144.25
+
+[Install]
+WantedBy=multi-user.target

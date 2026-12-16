@@ -1,0 +1,77 @@
+"""When was this picture taken, on the Pi's monotonic clock: from the camera's own frame timestamps.
+
+A decoded frame's arrival time carries the jitter of the network, the decoder and the scheduler. The
+stream's timestamp (PTS) does not: the SIYI A8 mini's tick at 40.000 ms, 7 ppm from the Pi's clock (drone 1,
+2026-12-15, 1501 frames). Only the offset between the two clocks is unknown, and it is the same for every
+frame, so it is estimated over many of them: the median of `arrival - PTS`. A frame's typical arrival is
+then its PTS plus that offset, and its capture time is that minus the measured latency, as before.
+
+The median, because `latency_ms` is measured as a median: the same statistic on both sides, so the mean
+error is zero. What this cannot see is a constant: exposure to timestamp inside the camera is part of
+`latency_ms`, and its uncertainty belongs in the declared sigma.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from statistics import median
+
+NS_PER_MS = 1_000_000
+WINDOW = 250  # frames the offset is taken over (10 s at 25 fps): 7 ppm of drift moves it 0.04 ms in half of that
+MIN_FRAMES = 25  # fewer than this and the offset is not trusted yet
+# The timestamps tick evenly, so one that is not a whole number of frames after the last is a clock being
+# re-set, not a frame: GStreamer does it once, 19 to 36 ms, 1 to 3 s after it opens the A8 (2026-12-16). The
+# offset is void from that frame on. A camera whose timestamps do not tick evenly never gets past this, and
+# its frames keep their arrival times: counted, and no worse than without this clock.
+GRID_MS = 2.0
+# A step of whole frames shows only against the arrivals: a run of frames that all miss the offset on one
+# side. Ordinary late frames come alone or in short bursts.
+STEP_MS = 8.0
+STEP_FRAMES = 12
+
+
+class StreamClock:
+    """One per open of the stream, fed by its reader thread only (no lock)."""
+
+    def __init__(self, fps: float) -> None:
+        self._period_ms = 1000.0 / fps
+        self._offsets: deque[float] = deque(maxlen=WINDOW)  # arrival - PTS, ms, relative to the first frame's
+        self._base_ns = 0  # the first frame's arrival - PTS: keeps the floats small and exact
+        self._last_pts: float | None = None
+        self.steps = 0  # times the offset was started again
+        self.bad_timestamps = 0  # missing, not finite or not increasing
+
+    def typical_arrival(self, pts_ms: float, arrival_ns: int) -> int | None:
+        """When a frame with this timestamp typically arrives, or None while that is not known well enough
+        (the caller then uses the arrival itself, with its wider sigma)."""
+        last = self._last_pts
+        if not math.isfinite(pts_ms) or pts_ms < 0 or (last is not None and pts_ms == last):
+            self.bad_timestamps += 1
+            return None
+        if last is not None:
+            frames = (pts_ms - last) / self._period_ms
+            if pts_ms < last:
+                self.bad_timestamps += 1
+                self._restart()
+            elif abs(frames - round(frames)) * self._period_ms > GRID_MS:
+                self._restart()
+        self._last_pts = pts_ms
+        raw_ns = arrival_ns - round(pts_ms * NS_PER_MS)
+        if not self._offsets:
+            self._base_ns = raw_ns
+        self._offsets.append((raw_ns - self._base_ns) / NS_PER_MS)
+        if len(self._offsets) < MIN_FRAMES:
+            return None
+        offset = median(self._offsets)
+        recent = [o - offset for o in list(self._offsets)[-STEP_FRAMES:]]
+        if min(recent) > STEP_MS or max(recent) < -STEP_MS:
+            kept = list(self._offsets)[-STEP_FRAMES:]
+            self._restart()
+            self._offsets.extend(kept)
+            return None
+        return raw_ns - round((self._offsets[-1] - offset) * NS_PER_MS) + round(pts_ms * NS_PER_MS)
+
+    def _restart(self) -> None:
+        self._offsets.clear()
+        self.steps += 1

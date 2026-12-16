@@ -6,6 +6,7 @@ There are no environment-variable overrides; the file is the configuration.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -62,9 +63,49 @@ class IntrinsicsConfig:
     distortion: tuple[float, ...] = ()
 
 
+# What an RTSP URL may contain: no whitespace, quotes or "!" (the URL is placed in a GStreamer pipeline
+# description, where those would end the value or start another element).
+RTSP_URL_RE = re.compile(r"^rtsp://[A-Za-z0-9._~:/?#\[\]@%&=+,;*-]{1,500}$")
+MAX_GSTREAMER_PIPELINE_CHARS = 2000
+
+
+@dataclass(frozen=True)
+class RtspConfig:
+    """An Ethernet camera's RTSP stream (camera.backend: rtsp; the SIYI A8 mini), read through OpenCV.
+
+    Such a camera gives no capture clock this app can trust, so the capture time is the frame's arrival
+    on the monotonic clock minus `latency_ms`, with `latency_sigma_ms` as its 1-sigma. Both are measured
+    on the bench (docs/camera-integration-2026-12-16.md W4) and have no default: a guessed latency would
+    pair every sighting with the wrong pose without any error."""
+
+    url: str  # may carry credentials: never logged (use `safe_url`)
+    latency_ms: float  # capture -> decoded frame in this process, the measured mean
+    latency_sigma_ms: float  # its measured 1-sigma, sent as the capture time's sigma
+    transport: Literal["udp", "tcp"] = "udp"
+    transport_api: Literal["ffmpeg", "gstreamer"] = "ffmpeg"  # which OpenCV VideoCapture backend opens it
+    codec: Literal["h264", "h265"] = "h265"  # builds the GStreamer pipeline; FFmpeg reads it from the SDP
+    stall_timeout_s: float = 3.0  # no decoded frame for this long: the stream is closed and reopened
+    max_frame_age_ms: float = 200.0  # a decoded frame older than this when handed on is dropped, counted
+    open_timeout_s: float = 5.0  # the bound on connecting (and on one network read, FFmpeg)
+    # The hook for a pipeline this code does not build (hardware H.265 decode on the Pi 5, not attempted
+    # yet): a complete GStreamer description ending in an appsink that delivers BGR. Used as given.
+    gstreamer_pipeline: str | None = None
+    # Set: the capture time comes from the stream's own timestamps (streamclock.py) and this is its 1-sigma,
+    # latency_ms's own uncertainty included. Unset: from each frame's arrival, with latency_sigma_ms.
+    stream_clock_sigma_ms: float | None = None
+
+    @property
+    def safe_url(self) -> str:
+        """The URL without its credentials, for logs and error messages."""
+        parts = urlsplit(self.url)
+        if parts.username is None and parts.password is None:
+            return self.url
+        return parts._replace(netloc="***@" + parts.netloc.rpartition("@")[2]).geturl()
+
+
 @dataclass(frozen=True)
 class CameraConfig:
-    backend: Literal["picamera2", "video", "synthetic"] = "synthetic"
+    backend: Literal["picamera2", "video", "rtsp", "synthetic"] = "synthetic"
     camera_id: str = "front"  # the API v2 camera (GET /api/v2/self/cameras) these frames come from
     # Which physical camera, by a stable identifier, never by enumeration order (which changes with
     # cabling and probe order): libcamera's camera Id, or else the sensor model (it must then be unique).
@@ -86,6 +127,7 @@ class CameraConfig:
     # assumes 1 ms); not given, at the mid-exposure of the first row with the frame-start sigma (20 ms),
     # because the row term is then unknown (docs/design: "Capture time").
     readout_us: int | None = None
+    rtsp: RtspConfig | None = None  # required for the rtsp backend; checked, then unused, by the others
 
 
 @dataclass(frozen=True)
@@ -150,6 +192,68 @@ class StatusConfig:
 
 
 @dataclass(frozen=True)
+class VideoOutConfig:
+    """The picture with the detections drawn on it, encoded by an `ffmpeg` child process (videoout.py).
+    Off by default: only the demo drone has a video link (the SIYI HM30). Used by the service and by
+    `python -m swarm_payload.preview` alike (videofeed.py)."""
+
+    enabled: bool = False
+    sink: Literal["rtsp", "file", "udp"] = "rtsp"
+    # rtsp: published to an RTSP server on this Pi (MediaMTX, deploy/mediamtx.swarm-payload.yml). Loopback
+    # only: the server, not this app, is what the ground side reaches.
+    url: str = "rtsp://127.0.0.1:8554/ai"
+    path: Path | None = None  # file: an absolute .ts (MPEG-TS) or .mp4 path, for the bench
+    # udp: MPEG-TS sent straight to one ground station, "<IPv4>:<port>". No server on this Pi and nothing
+    # listens here: the viewer opens the port on its side. One viewer; the address is the ground station's.
+    udp_target: str | None = None
+    width: int = 1280
+    height: int = 720
+    fps: int = 15
+    bitrate_kbps: int = 2000
+    overlay: bool = True  # false: the camera's picture as it came, no boxes and no header line
+    max_file_mb: int = 512  # file: the encoder stops a file at this size (and the disk keeps this much free)
+
+
+GIMBAL_MODES = ("lock", "follow", "fpv")  # siyi.GIMBAL_MODE_FUNCTION (tests/test_config.py keeps them equal)
+# How far camera.mount.pitch_deg may be from gimbal.pitch_deg in fpv: the mount is the calibrated angle
+# (plan W6), the gimbal's the nominal one, so they differ by the calibration's correction, not by more.
+GIMBAL_MOUNT_MARGIN_DEG = 5.0
+
+
+@dataclass(frozen=True)
+class GimbalConfig:
+    """The SIYI gimbal as the service keeps it (gimbal.py): the mode and the pitch it sets at start and
+    vouches for afterwards. No `gimbal:` section: the service never talks to the gimbal.
+
+    `pitch_deg` is the camera SDK's and the mount's sign: negative is down (-40 looks 40 degrees down).
+    In fpv it is against the airframe, which is what a fixed `camera.mount` describes."""
+
+    mode: Literal["lock", "follow", "fpv"]
+    pitch_deg: float
+    host: str = "192.168.144.25"  # the camera's SDK address (an IPv4 literal: no resolver in flight)
+    port: int = 37260
+    bind: str | None = None  # the local source address; None: the route's
+    timeout_s: float = 1.0  # per try of one request
+    retries: int = 2  # resends after a silent wait
+    settle_s: float = 5.0  # the bound on each wait for a read-back or for the gimbal to stop moving
+    tolerance_deg: float = 2.0  # lock and follow: how near the read-back must be (fpv is not judged)
+    recheck_s: float = 30.0  # the mode is read back this often; 0: only at start and after a stream reopen
+
+
+@dataclass(frozen=True)
+class GuidanceConfig:
+    """The node's local target stream (guidance.py, guidance_link.py), which a standoff is steered on. Off by
+    default. The address and the token are `node.url` and `node.token_file`; every limit is the node's."""
+
+    enabled: bool = False
+    # How far, in frame widths, the locked target may be from where it was last seen to be the same one.
+    association_gate: float = 0.15
+    # Frames in a row without it after which the track is over (25: one second at 25 fps). It is then reported
+    # not visible until the node ends the lock (3 s without a usable measurement), and proposed under a new id.
+    max_missed_frames: int = 25
+
+
+@dataclass(frozen=True)
 class Config:
     node: NodeConfig = field(default_factory=NodeConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
@@ -157,6 +261,9 @@ class Config:
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
     reports: ReportsConfig = field(default_factory=ReportsConfig)
     status: StatusConfig = field(default_factory=StatusConfig)
+    video_out: VideoOutConfig = field(default_factory=VideoOutConfig)
+    gimbal: GimbalConfig | None = None
+    guidance: GuidanceConfig = field(default_factory=GuidanceConfig)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
 
@@ -241,7 +348,7 @@ def _node(s: _Section) -> NodeConfig:
 
 
 def _camera(s: _Section) -> CameraConfig:
-    backend = s.text("backend", "synthetic", ("picamera2", "video", "synthetic"))
+    backend = s.text("backend", "synthetic", ("picamera2", "video", "rtsp", "synthetic"))
     out = CameraConfig(
         backend=cast(Any, backend),
         camera_id=s.text("camera_id", "front", pattern=SUBJECT_RE),
@@ -258,21 +365,80 @@ def _camera(s: _Section) -> CameraConfig:
         loop=s.flag("loop", True),
         capture_sigma_us=s.opt_int("capture_sigma_us", 0, 1_000_000),
         readout_us=s.opt_int("readout_us", 1, 200_000),
+        # Like the detector's blocks, checked whenever it is written, whichever backend is selected.
+        rtsp=_rtsp(s.section("rtsp")) if s.data.get("rtsp") is not None else None,
     )
+    s.used.add("rtsp")
     if out.sensor_id is None and out.sensor_model is None:
         out = replace(out, sensor_model=CameraConfig.sensor_model)
     if out.sensor_id is not None and "sensor_model" in s.data:
         raise ConfigError(f"{s.where}: give sensor_id or sensor_model, not both")
     if out.sensor_id is not None:
         out = replace(out, sensor_model=None)
-    if (out.sensor_model or "").lower() in {m.lower() for m in out.forbidden_models} or (
-            out.sensor_id is not None and out.sensor_id in out.forbidden_ids):
+    # sensor_id, sensor_model and the forbidden lists name libcamera cameras: an RTSP camera is named by
+    # its URL, so they neither select nor refuse it.
+    if out.backend != "rtsp" and ((out.sensor_model or "").lower() in {m.lower() for m in out.forbidden_models} or (
+            out.sensor_id is not None and out.sensor_id in out.forbidden_ids)):
         raise ConfigError(f"{s.where}: the configured camera is one the detector must never open")
     if out.width % 2 or out.height % 2:
         # picamera2 aligns sizes to even numbers (align_stream); an odd size would silently become another.
         raise ConfigError(f"{s.where}: width and height must be even")
     if out.backend == "video" and out.video_path is None:
         raise ConfigError(f"{s.where}.video_path: required for the video backend")
+    if out.backend == "rtsp" and out.rtsp is None:
+        raise ConfigError(f"{s.where}.rtsp: required for the rtsp backend (url, latency_ms, latency_sigma_ms)")
+    if out.backend == "rtsp" and out.capture_sigma_us is not None:
+        # The configured sigma replaces a source's own in every report: two declared sigmas for one
+        # capture time would leave the measured one silently unused.
+        raise ConfigError(f"{s.where}.capture_sigma_us: not with the rtsp backend "
+                          "(rtsp.latency_sigma_ms is the capture time's sigma)")
+    s.done()
+    return out
+
+
+def _rtsp(s: _Section) -> RtspConfig:
+    for key in ("url", "latency_ms", "latency_sigma_ms"):
+        if s.data.get(key) is None:
+            hint = "" if key == "url" else " (measured on the bench, W4: there is no default)"
+            raise ConfigError(f"{s.where}.{key}: required{hint}")
+    url = s.text("url", "")
+    # The messages never repeat the URL: it may carry credentials.
+    if not RTSP_URL_RE.match(url):
+        raise ConfigError(f"{s.where}.url: must be rtsp://<host>[:port]/<path> without spaces, quotes or '!'")
+    try:
+        parts = urlsplit(url)
+        host, _port = parts.hostname, parts.port  # .port raises on a port that is not 0..65535
+    except ValueError:
+        raise ConfigError(f"{s.where}.url: not a valid URL (host or port)") from None
+    if not host:
+        raise ConfigError(f"{s.where}.url: must name the camera's host")
+    api = s.text("transport_api", "ffmpeg", ("ffmpeg", "gstreamer"))
+    pipeline = s.text("gstreamer_pipeline", "") or None
+    if pipeline is not None:
+        if api != "gstreamer":
+            raise ConfigError(f"{s.where}.gstreamer_pipeline: only with transport_api: gstreamer")
+        if len(pipeline) > MAX_GSTREAMER_PIPELINE_CHARS or "appsink" not in pipeline or not pipeline.isprintable():
+            raise ConfigError(f"{s.where}.gstreamer_pipeline: one line of at most {MAX_GSTREAMER_PIPELINE_CHARS} "
+                              "characters that ends in an appsink")
+    out = RtspConfig(
+        url=url,
+        latency_ms=float(s.num("latency_ms", 0.0, 0.0, 2000.0)),
+        # The API's bound on a capture sigma is 1 s (swarm/apps/reports.py MAX_CAPTURE_SIGMA_US); zero
+        # would claim a network camera's time is exact.
+        latency_sigma_ms=float(s.num("latency_sigma_ms", 0.0, 1.0, 1000.0)),
+        transport=cast(Any, s.text("transport", "udp", ("udp", "tcp"))),
+        transport_api=cast(Any, api),
+        codec=cast(Any, s.text("codec", "h265", ("h264", "h265"))),
+        stall_timeout_s=float(s.num("stall_timeout_s", 3.0, 0.5, 30.0)),
+        max_frame_age_ms=float(s.num("max_frame_age_ms", 200.0, 10.0, 5000.0)),
+        open_timeout_s=float(s.num("open_timeout_s", 5.0, 1.0, 30.0)),
+        gstreamer_pipeline=pipeline,
+        stream_clock_sigma_ms=(None if s.data.get("stream_clock_sigma_ms") is None
+                               else float(s.num("stream_clock_sigma_ms", 0.0, 1.0, 1000.0))),
+    )
+    if out.stream_clock_sigma_ms is not None and out.stream_clock_sigma_ms > out.latency_sigma_ms:
+        raise ConfigError(f"{s.where}.stream_clock_sigma_ms: must not be above latency_sigma_ms "
+                          "(the arrival's sigma is this one plus the arrival jitter)")
     s.done()
     return out
 
@@ -361,6 +527,131 @@ def _reports(s: _Section) -> ReportsConfig:
     return out
 
 
+VIDEO_FILE_SUFFIXES = (".ts", ".mp4")
+
+
+def _udp_target(s: _Section) -> str | None:
+    """`<IPv4>:<port>` of the one ground station, or None. A unicast address only: a broadcast or multicast
+    target would put the video on every port of the link, and a name would need a resolver in flight."""
+    value = s.text("udp_target", "")
+    if not value:
+        return None
+    host, sep, port_text = value.rpartition(":")
+    try:
+        address = ipaddress.IPv4Address(host)
+        port = int(port_text) if sep and port_text.isdecimal() else -1
+    except ValueError:
+        raise ConfigError(f"{s.where}.udp_target: must be <IPv4 address>:<port>") from None
+    if not 1024 <= port <= 65535:
+        raise ConfigError(f"{s.where}.udp_target: must be <IPv4 address>:<port>, port 1024..65535")
+    if address.is_multicast or address.is_unspecified or address.is_reserved or value.endswith(".255:" + port_text):
+        raise ConfigError(f"{s.where}.udp_target: must be one station's unicast address")
+    return f"{address}:{port}"
+
+
+def _video_out(s: _Section) -> VideoOutConfig:
+    """Checked whole whenever the block is written, enabled or not (a typo must not wait for the demo)."""
+    sink = s.text("sink", "rtsp", ("rtsp", "file", "udp"))
+    url = s.text("url", VideoOutConfig.url)
+    try:
+        parts = urlsplit(url)
+        host, _port = parts.hostname, parts.port  # .port raises on a port that is not 0..65535
+    except ValueError:
+        raise ConfigError(f"{s.where}.url: not a valid URL (host or port)") from None
+    # Loopback only, and no credentials (the URL is on the encoder's command line, which `ps` shows): the
+    # RTSP server on this Pi is what the video link reaches, and it decides who may read.
+    if (not RTSP_URL_RE.match(url) or host not in ("127.0.0.1", "localhost", "::1") or parts.username is not None
+            or parts.password is not None or parts.path in ("", "/")):
+        raise ConfigError(f"{s.where}.url: must be rtsp://127.0.0.1:<port>/<path> (the RTSP server on this Pi), "
+                          "without credentials")
+    path = s.path("path", None)
+    if path is not None and (path.suffix not in VIDEO_FILE_SUFFIXES or not str(path).isprintable()):
+        raise ConfigError(f"{s.where}.path: must end in {' or '.join(VIDEO_FILE_SUFFIXES)}")
+    if sink == "file" and path is None:
+        raise ConfigError(f"{s.where}.path: required for the file sink")
+    udp_target = _udp_target(s)
+    if sink == "udp" and udp_target is None:
+        raise ConfigError(f"{s.where}.udp_target: required for the udp sink")
+    out = VideoOutConfig(
+        enabled=s.flag("enabled", False),
+        sink=cast(Any, sink),
+        url=url,
+        path=path,
+        udp_target=udp_target,
+        width=s.num("width", 1280, 64, 1920, integer=True),
+        height=s.num("height", 720, 64, 1080, integer=True),
+        fps=s.num("fps", 15, 5, 30, integer=True),
+        bitrate_kbps=s.num("bitrate_kbps", 2000, 300, 6000, integer=True),
+        overlay=s.flag("overlay", True),
+        max_file_mb=s.num("max_file_mb", 512, 1, 4096, integer=True),
+    )
+    if out.width % 2 or out.height % 2:
+        raise ConfigError(f"{s.where}: width and height must be even (H.264 4:2:0)")
+    s.done()
+    return out
+
+
+def _ipv4(s: _Section, key: str, default: str | None) -> str | None:
+    """One station's IPv4 address as a literal, or the default."""
+    value = s.text(key, "")
+    if not value:
+        return default
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ValueError:
+        raise ConfigError(f"{s.where}.{key}: must be an IPv4 address") from None
+    if address.is_multicast or address.is_unspecified or address.is_reserved:
+        raise ConfigError(f"{s.where}.{key}: must be one station's unicast address")
+    return str(address)
+
+
+def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
+    for key in ("mode", "pitch_deg"):
+        if s.data.get(key) is None:
+            raise ConfigError(f"{s.where}.{key}: required (remove the gimbal section to leave the gimbal alone)")
+    recheck = float(s.num("recheck_s", GimbalConfig.recheck_s, 0.0, 600.0))
+    if 0.0 < recheck < 5.0:
+        raise ConfigError(f"{s.where}.recheck_s: 0 (off) or 5..600")
+    out = GimbalConfig(
+        mode=cast(Any, s.text("mode", "", GIMBAL_MODES)),
+        # The A8 mini's mechanical range (siyi.PITCH_MIN_DEG..PITCH_MAX_DEG).
+        pitch_deg=float(s.num("pitch_deg", 0.0, -90.0, 25.0)),
+        host=cast(str, _ipv4(s, "host", GimbalConfig.host)),
+        port=s.num("port", GimbalConfig.port, 1, 65535, integer=True),
+        bind=_ipv4(s, "bind", None),
+        timeout_s=float(s.num("timeout_s", GimbalConfig.timeout_s, 0.1, 5.0)),
+        retries=s.num("retries", GimbalConfig.retries, 0, 5, integer=True),
+        settle_s=float(s.num("settle_s", GimbalConfig.settle_s, 1.0, 15.0)),
+        tolerance_deg=float(s.num("tolerance_deg", GimbalConfig.tolerance_deg, 0.5, 10.0)),
+        recheck_s=recheck,
+    )
+    s.done()
+    mount = camera.mount
+    if out.mode == "fpv" and abs(mount.pitch_deg - out.pitch_deg) > GIMBAL_MOUNT_MARGIN_DEG:
+        # In fpv the camera is fixed to the airframe at the gimbal's pitch, and the mount is what the node
+        # turns every bearing with: the two describing different angles is a wrong bearing without an error.
+        raise ConfigError(f"{s.where}.pitch_deg: {out.pitch_deg:g} but camera.mount.pitch_deg is "
+                          f"{mount.pitch_deg:g}: in fpv the gimbal's pitch is the camera's mount pitch (within "
+                          f"{GIMBAL_MOUNT_MARGIN_DEG:g} deg)")
+    return out
+
+
+MAX_GUIDANCE_LABELS = 32  # the stream's bound on hello.labels
+
+
+def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
+    out = GuidanceConfig(
+        enabled=s.flag("enabled", False),
+        association_gate=float(s.num("association_gate", GuidanceConfig.association_gate, 0.01, 1.0)),
+        max_missed_frames=s.num("max_missed_frames", GuidanceConfig.max_missed_frames, 0, 300, integer=True),
+    )
+    s.done()
+    if out.enabled and len(set(reports.subjects.values())) > MAX_GUIDANCE_LABELS:
+        raise ConfigError(f"{s.where}.enabled: the stream takes at most {MAX_GUIDANCE_LABELS} different subjects "
+                          "(reports.subjects)")
+    return out
+
+
 def parse(data: object) -> Config:
     root = _Section(data, "config")
     camera = _camera(root.section("camera"))
@@ -376,15 +667,20 @@ def parse(data: object) -> Config:
         st.num("hang_timeout_s", 30.0, 5.0, 600.0),
     )
     st.done()
+    reports = _reports(root.section("reports"))
     config = Config(
         node=_node(root.section("node")),
         camera=camera,
         detector=_detector(root.section("detector")),
         pipeline=pipeline,
-        reports=_reports(root.section("reports")),
+        reports=reports,
         status=status,
+        video_out=_video_out(root.section("video_out")),
+        gimbal=_gimbal(root.section("gimbal"), camera) if root.data.get("gimbal") is not None else None,
+        guidance=_guidance(root.section("guidance"), reports),
         log_level=cast(Any, root.text("log_level", "INFO", ("DEBUG", "INFO", "WARNING", "ERROR"))),
     )
+    root.used.add("gimbal")
     root.done()
     _refuse_stock_model(config)
     return config

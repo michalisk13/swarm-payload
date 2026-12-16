@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -105,3 +106,62 @@ def test_model_derived_hailo_settings_default_to_none() -> None:
 def test_the_example_declares_the_front_camera_the_node_profile_must_match() -> None:
     text = EXAMPLE.read_text()
     assert "camera_id: front" in text and "cameras:" in text and "pitch_deg" in text
+
+
+# -- the gimbal section ----------------------------------------------------------------------------------
+
+
+def test_without_a_gimbal_section_the_gimbal_is_left_alone() -> None:
+    assert make_config().gimbal is None
+    assert load(EXAMPLE).gimbal is None
+
+
+def test_the_a8_configuration_keeps_the_gimbal_in_fpv_40_degrees_down_as_the_mount_says() -> None:
+    cfg = load(EXAMPLE.parent / "config.siyi_a8.yaml")
+    assert cfg.gimbal is not None
+    assert (cfg.gimbal.mode, cfg.gimbal.pitch_deg) == ("fpv", -40)  # owner, 2026-12-15
+    assert (cfg.gimbal.host, cfg.gimbal.port) == ("192.168.144.25", 37260)
+    assert cfg.camera.mount.pitch_deg == cfg.gimbal.pitch_deg  # the angle the node must declare too
+    assert cfg.gimbal.recheck_s == 30 and cfg.gimbal.settle_s == 5
+
+
+def test_the_gimbal_modes_are_the_cameras_own() -> None:
+    from swarm_payload import config, siyi  # noqa: PLC0415
+
+    assert set(config.GIMBAL_MODES) == set(siyi.GIMBAL_MODE_FUNCTION)
+    assert (siyi.PITCH_MIN_DEG, siyi.PITCH_MAX_DEG) == (-90.0, 25.0)  # the range config.py checks pitch_deg against
+
+
+GIMBAL = {"mode": "fpv", "pitch_deg": 0}
+
+
+@pytest.mark.parametrize("values, message", [
+    ({"pitch_deg": 0}, "gimbal.mode: required"),
+    ({"mode": "fpv"}, "gimbal.pitch_deg: required"),
+    ({**GIMBAL, "mode": "spin"}, "one of lock, follow, fpv"),
+    ({**GIMBAL, "pitch_deg": -91}, "-90..25"),
+    ({**GIMBAL, "pitch_deg": 26}, "-90..25"),
+    ({**GIMBAL, "pitch_deg": "down"}, "must be a number"),
+    ({**GIMBAL, "host": "camera.local"}, "IPv4 address"),
+    ({**GIMBAL, "host": "239.1.1.1"}, "unicast"),
+    ({**GIMBAL, "bind": "eth0"}, "IPv4 address"),
+    ({**GIMBAL, "port": 0}, "1..65535"),
+    ({**GIMBAL, "timeout_s": 0}, "0.1..5"),
+    ({**GIMBAL, "retries": 6}, "0..5"),
+    ({**GIMBAL, "settle_s": 60}, "1..15"),
+    ({**GIMBAL, "recheck_s": 2}, "0 (off) or 5..600"),
+    ({**GIMBAL, "yaw_deg": 10}, "unknown key"),
+])
+def test_the_gimbal_section_is_checked_whole(values: dict[str, object], message: str) -> None:
+    with pytest.raises(ConfigError, match=re.escape(message)):
+        make_config(gimbal=values)
+
+
+def test_in_fpv_the_gimbals_pitch_must_be_the_mounts() -> None:
+    """In fpv the camera is fixed to the airframe at the gimbal's pitch; the node turns bearings with the mount."""
+    with pytest.raises(ConfigError, match="in fpv the gimbal's pitch is the camera's mount pitch"):
+        make_config(gimbal={"mode": "fpv", "pitch_deg": -40})  # the mount still says 0
+    assert make_config(gimbal={"mode": "fpv", "pitch_deg": -40}, camera={"mount": {"pitch_deg": -42.5}}).gimbal
+    # lock and follow hold the camera against the horizon: no fixed mount describes them, none is compared.
+    assert make_config(gimbal={"mode": "follow", "pitch_deg": -40}).gimbal
+    assert make_config(gimbal={"mode": "fpv", "pitch_deg": 0, "recheck_s": 0}).gimbal

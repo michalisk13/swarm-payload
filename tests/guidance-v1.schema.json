@@ -1,0 +1,382 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://swarm-orchestrator.invalid/api/guidance-v1.schema.json",
+  "title": "API v2 local target stream (guidance stream 1.1, contract draft 0.6)",
+  "description": "Every message on the loopback WebSocket /api/v2/local/target (subprotocol swarm-guidance.v1), discriminated by `type`. App-to-node messages are strict: an unknown field is refused (invalid-field / unknown-field), never dropped, as API v2 request bodies are. Node-to-app messages may gain optional fields within a major version: apps ignore fields they do not know. Semantic rules (sequence, freshness, field of view, rates, lock ownership) cannot be expressed here; they are listed with ids in guidance-stream.md. The `x-swarm-contract` block holds the transport constants and limits; the conformance harness reads them from this file. Stream 1.1 adds the task `target_servo` (x-swarm-contract.task_since); nothing else changed from 1.0, and the node never names a task the app's hello did not declare.",
+  "x-swarm-contract": {
+    "contract_draft": "0.6",
+    "stream": "guidance",
+    "version": "1.1",
+    "task_since": {"follow": "1.0", "precision_land": "1.0", "target_servo": "1.1"},
+    "api_version": "2.0.0-beta.2",
+    "subprotocol": "swarm-guidance.v1",
+    "path": "/api/v2/local/target",
+    "cameras_path": "/api/v2/self/cameras",
+    "max_message_bytes": 4096,
+    "limits": {
+      "min_rate_hz": 10,
+      "max_rate_hz": 30,
+      "stale_after_ms": 500,
+      "lost_after_ms": 3000,
+      "max_frame_age_ms": 100,
+      "max_capture_sigma_us": 2000
+    },
+    "capture_basis_default": "frame_start",
+    "capture_sigma_default_us": {"mid_exposure_row": 1000, "frame_start": 20000, "arrival": 50000},
+    "ping_interval_ms": 2000,
+    "idle_timeout_ms": 10000,
+    "rate_window_ms": 2000,
+    "guidance_state_interval_ms": 500,
+    "angle_margin_rad": 0.02,
+    "max_future_frame_ms": 100,
+    "max_latency_p99_ms": 100,
+    "reconnect_backoff_ms": {"initial": 500, "factor": 2, "max": 5000},
+    "app_to_node": ["hello", "ping", "candidate", "measurement", "release"],
+    "node_to_app": ["welcome", "pong", "acquire", "lock_granted", "lock_refused", "guidance_state", "lock_released", "error"],
+    "states": ["idle", "candidate", "locked", "tracking", "holding", "released"],
+    "holding_reasons": ["stale", "not-visible", "low-rate", "capture-uncertain", "low-confidence"],
+    "release_reasons": [
+      "operator-released", "app-released", "lost", "stale-stream", "geofence", "low-battery",
+      "pilot-takeover", "fc-failsafe", "landed", "landing-hold", "mode-changed", "task-ended"
+    ],
+    "drop_codes": ["out-of-order", "rate-limited", "stale", "wrong-track", "out-of-view"],
+    "close_codes": {"normal": 1000, "policy": 1008, "too_big": 1009, "restart": 1012, "idle_timeout": 4000},
+    "http_refusals": {
+      "subprotocol-required": 400,
+      "unauthenticated": 401,
+      "forbidden": 403,
+      "not-found": 404,
+      "too-many-streams": 429,
+      "node-restarting": 503
+    }
+  },
+  "type": "object",
+  "required": ["type"],
+  "properties": {
+    "type": {
+      "enum": [
+        "hello", "ping", "candidate", "measurement", "release",
+        "welcome", "pong", "acquire", "lock_granted", "lock_refused", "guidance_state", "lock_released", "error"
+      ]
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"type": {"const": "hello"}}}, "then": {"$ref": "#/$defs/hello"}},
+    {"if": {"properties": {"type": {"const": "ping"}}}, "then": {"$ref": "#/$defs/ping"}},
+    {"if": {"properties": {"type": {"const": "candidate"}}}, "then": {"$ref": "#/$defs/candidate"}},
+    {"if": {"properties": {"type": {"const": "measurement"}}}, "then": {"$ref": "#/$defs/measurement"}},
+    {"if": {"properties": {"type": {"const": "release"}}}, "then": {"$ref": "#/$defs/release"}},
+    {"if": {"properties": {"type": {"const": "welcome"}}}, "then": {"$ref": "#/$defs/welcome"}},
+    {"if": {"properties": {"type": {"const": "pong"}}}, "then": {"$ref": "#/$defs/pong"}},
+    {"if": {"properties": {"type": {"const": "acquire"}}}, "then": {"$ref": "#/$defs/acquire"}},
+    {"if": {"properties": {"type": {"const": "lock_granted"}}}, "then": {"$ref": "#/$defs/lock_granted"}},
+    {"if": {"properties": {"type": {"const": "lock_refused"}}}, "then": {"$ref": "#/$defs/lock_refused"}},
+    {"if": {"properties": {"type": {"const": "guidance_state"}}}, "then": {"$ref": "#/$defs/guidance_state"}},
+    {"if": {"properties": {"type": {"const": "lock_released"}}}, "then": {"$ref": "#/$defs/lock_released"}},
+    {"if": {"properties": {"type": {"const": "error"}}}, "then": {"$ref": "#/$defs/error"}}
+  ],
+  "$defs": {
+    "id": {"description": "Session, lock, track, request and snapshot ids: strings, never numbers.", "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$"},
+    "camera_id": {"description": "A camera the node declares (GET /api/v2/self/cameras); apps never assert a mount.", "type": "string", "pattern": "^[a-z0-9_-]{1,16}$"},
+    "client_id": {"type": "string", "minLength": 1, "maxLength": 64},
+    "label": {"type": "string", "minLength": 1, "maxLength": 64},
+    "code": {"description": "A machine-readable reason: lower-case, kebab-case, as API v2's problem codes.", "type": "string", "pattern": "^[a-z0-9][a-z0-9_.:-]{0,63}$"},
+    "u32": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "captured_at": {
+      "description": "When the frame was taken, as API v2 §4.2 captured_at with mono_ns only: this host's CLOCK_MONOTONIC (libcamera SensorTimestamp), never stepped. basis and sigma_us as in API v2; sigma_us defaults by basis (x-swarm-contract.capture_sigma_default_us).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mono_ns"],
+      "properties": {
+        "mono_ns": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "basis": {"enum": ["mid_exposure_row", "frame_start", "arrival"]},
+        "sigma_us": {"type": "integer", "minimum": 0, "maximum": 1000000}
+      }
+    },
+    "angle_rad": {
+      "description": "Undistorted angle from the optical axis, atan(x/z) or atan(y/z); camera frame x right, y down, z out of the lens (API v2 §4.4, MAVLink LANDING_TARGET). The field-of-view bound is a semantic rule (M3/L1).",
+      "type": "number", "minimum": -1.5707963267948966, "maximum": 1.5707963267948966
+    },
+    "size_rad": {"type": "number", "minimum": 0, "maximum": 3.141592653589793},
+    "confidence_pct": {"description": "A percent, 0-100, as everywhere in API v2.", "type": "integer", "minimum": 0, "maximum": 100},
+    "distance_m": {"description": "Line-of-sight range to the target when the app knows it (e.g. from a marker's size).", "type": "number", "exclusiveMinimum": 0, "maximum": 10000},
+    "task": {"description": "What a lock is for. target_servo (since stream 1.1): the drone holds a standoff from the target while the app keeps it measured; it is never a landing. The node sends acquire and lock_granted only for a task the hello declared.", "enum": ["follow", "precision_land", "target_servo"]},
+    "subject": {
+      "description": "A mission subject (API v2 §2, the shape of tasks/me subject): what the lock is about, when it is a named object such as a landing pad.",
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}\\.v[0-9]+$"},
+        "id": {"type": "string", "pattern": "^[a-z0-9_-]{1,16}$"}
+      }
+    },
+    "hello": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "version", "app_version", "camera_id", "frame_rate_hz", "tasks", "labels"],
+      "properties": {
+        "type": {"const": "hello"},
+        "version": {"description": "The stream version the app implements, major.minor; the major must be the node's. The minor is informative: what the app can do is what tasks declares.", "type": "string", "pattern": "^[0-9]{1,3}\\.[0-9]{1,3}$"},
+        "app_version": {"type": "string", "minLength": 1, "maxLength": 64},
+        "camera_id": {"$ref": "#/$defs/camera_id"},
+        "frame_rate_hz": {"description": "Frames per second the app processes from this camera.", "type": "number", "exclusiveMinimum": 0, "maximum": 1000},
+        "tasks": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true, "items": {"$ref": "#/$defs/task"}},
+        "labels": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/label"}}
+      }
+    },
+    "ping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {"type": {"const": "ping"}, "id": {"$ref": "#/$defs/u32"}}
+    },
+    "pong": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {"id": {"$ref": "#/$defs/u32"}}
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type", "track_id", "label", "confidence_pct", "captured_at",
+        "angle_x_rad", "angle_y_rad", "size_x_rad", "size_y_rad"
+      ],
+      "properties": {
+        "type": {"const": "candidate"},
+        "track_id": {"$ref": "#/$defs/id"},
+        "label": {"$ref": "#/$defs/label"},
+        "confidence_pct": {"$ref": "#/$defs/confidence_pct"},
+        "captured_at": {"$ref": "#/$defs/captured_at"},
+        "angle_x_rad": {"$ref": "#/$defs/angle_rad"},
+        "angle_y_rad": {"$ref": "#/$defs/angle_rad"},
+        "size_x_rad": {"$ref": "#/$defs/size_rad"},
+        "size_y_rad": {"$ref": "#/$defs/size_rad"},
+        "distance_m": {"$ref": "#/$defs/distance_m"},
+        "snapshot_id": {"$ref": "#/$defs/id"}
+      }
+    },
+    "marker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "size_m", "pos_cam_m"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 0, "maximum": 65535},
+        "size_m": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+        "pos_cam_m": {"description": "The marker centre in the camera frame (x right, y down, z out of the lens), metres.", "type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": -1000, "maximum": 1000}}
+      }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "lock_id", "seq", "captured_at", "visible"],
+      "properties": {
+        "type": {"const": "measurement"},
+        "lock_id": {"$ref": "#/$defs/id"},
+        "seq": {"$ref": "#/$defs/u32"},
+        "captured_at": {"$ref": "#/$defs/captured_at"},
+        "visible": {"type": "boolean"},
+        "track_id": {"$ref": "#/$defs/id"},
+        "confidence_pct": {"$ref": "#/$defs/confidence_pct"},
+        "angle_x_rad": {"$ref": "#/$defs/angle_rad"},
+        "angle_y_rad": {"$ref": "#/$defs/angle_rad"},
+        "size_x_rad": {"$ref": "#/$defs/size_rad"},
+        "size_y_rad": {"$ref": "#/$defs/size_rad"},
+        "distance_m": {"$ref": "#/$defs/distance_m"},
+        "marker": {"$ref": "#/$defs/marker"}
+      },
+      "if": {"properties": {"visible": {"const": true}}, "required": ["visible"]},
+      "then": {"required": ["track_id", "confidence_pct", "angle_x_rad", "angle_y_rad", "size_x_rad", "size_y_rad"]}
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "lock_id", "reason"],
+      "properties": {"type": {"const": "release"}, "lock_id": {"$ref": "#/$defs/id"}, "reason": {"$ref": "#/$defs/code"}}
+    },
+    "camera": {
+      "description": "One declared camera, the shape GET /api/v2/self/cameras lists.",
+      "type": "object",
+      "required": ["id", "mount", "intrinsics"],
+      "properties": {
+        "id": {"$ref": "#/$defs/camera_id"},
+        "mount": {
+          "type": "object",
+          "required": ["pitch_deg"],
+          "properties": {
+            "pitch_deg": {"type": "number", "minimum": -90, "maximum": 90},
+            "yaw_deg": {"type": "number", "minimum": -180, "maximum": 180},
+            "roll_deg": {"type": "number", "minimum": -180, "maximum": 180},
+            "offset_m": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
+          }
+        },
+        "intrinsics": {
+          "type": "object",
+          "required": ["hfov_deg", "vfov_deg"],
+          "properties": {
+            "hfov_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 180},
+            "vfov_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 180},
+            "width_px": {"type": "integer", "minimum": 1},
+            "height_px": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    },
+    "welcome": {
+      "type": "object",
+      "required": ["type", "session_id", "client_id", "sysid", "state", "version", "api_version", "camera", "limits"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/id"},
+        "client_id": {"description": "The app's identity: the client its bearer token belongs to.", "$ref": "#/$defs/client_id"},
+        "sysid": {"type": "integer", "minimum": 1, "maximum": 255},
+        "state": {"const": "idle"},
+        "version": {"type": "string", "pattern": "^[0-9]{1,3}\\.[0-9]{1,3}$"},
+        "api_version": {"type": "string", "minLength": 1, "maxLength": 32},
+        "camera": {"$ref": "#/$defs/camera"},
+        "limits": {
+          "type": "object",
+          "required": ["min_rate_hz", "max_rate_hz", "stale_after_ms", "lost_after_ms", "max_frame_age_ms", "max_capture_sigma_us"],
+          "properties": {
+            "min_rate_hz": {"type": "number", "exclusiveMinimum": 0},
+            "max_rate_hz": {"type": "number", "exclusiveMinimum": 0},
+            "stale_after_ms": {"type": "integer", "minimum": 1},
+            "lost_after_ms": {"type": "integer", "minimum": 1},
+            "max_frame_age_ms": {"type": "integer", "minimum": 1},
+            "max_capture_sigma_us": {"type": "integer", "minimum": 0}
+          }
+        },
+        "harness": {
+          "description": "Conformance harness only (never sent by a flying node): the running scenario and the scene the app is asked to simulate. Apps may ignore it.",
+          "type": "object"
+        }
+      }
+    },
+    "acquire": {
+      "type": "object",
+      "required": ["type", "request_id", "task", "labels", "expires_ms"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/id"},
+        "task": {"$ref": "#/$defs/task"},
+        "labels": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/label"}},
+        "subject": {"$ref": "#/$defs/subject"},
+        "marker_id": {"type": "integer", "minimum": 0, "maximum": 65535},
+        "expires_ms": {"type": "integer", "minimum": 1}
+      },
+      "if": {"properties": {"task": {"const": "target_servo"}}, "required": ["task"]},
+      "then": {"description": "A target_servo acquire names the assigned target by labels (and subject); it never carries a landing marker.", "not": {"required": ["marker_id"]}}
+    },
+    "lock_granted": {
+      "type": "object",
+      "required": ["type", "lock_id", "track_id", "task", "subject", "params"],
+      "properties": {
+        "lock_id": {"$ref": "#/$defs/id"},
+        "track_id": {"$ref": "#/$defs/id"},
+        "task": {"$ref": "#/$defs/task"},
+        "subject": {"oneOf": [{"$ref": "#/$defs/subject"}, {"type": "null"}]},
+        "params": {"type": "object"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"task": {"const": "follow"}}, "required": ["task"]},
+          "then": {
+            "properties": {
+              "params": {
+                "required": ["standoff_m", "max_speed_mps", "layer_m"],
+                "properties": {
+                  "standoff_m": {"type": "number", "exclusiveMinimum": 0},
+                  "max_speed_mps": {"type": "number", "exclusiveMinimum": 0},
+                  "layer_m": {"type": "number"}
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {"properties": {"task": {"const": "precision_land"}}, "required": ["task"]},
+          "then": {
+            "properties": {
+              "params": {
+                "required": ["abort_below_confidence_pct"],
+                "properties": {"abort_below_confidence_pct": {"$ref": "#/$defs/confidence_pct"}},
+                "not": {"anyOf": [{"required": ["descent_mps"]}]}
+              }
+            }
+          }
+        },
+        {
+          "if": {"properties": {"task": {"const": "target_servo"}}, "required": ["task"]},
+          "then": {
+            "properties": {
+              "params": {
+                "description": "Empty in stream 1.1: a target_servo lock has no landing parameters.",
+                "not": {"anyOf": [{"required": ["abort_below_confidence_pct"]}, {"required": ["descent_mps"]}]}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "lock_refused": {
+      "type": "object",
+      "required": ["type", "reason"],
+      "properties": {"reason": {"$ref": "#/$defs/code"}, "track_id": {"$ref": "#/$defs/id"}}
+    },
+    "guidance_state": {
+      "type": "object",
+      "description": "Sent from welcome on at 2 Hz and on every change. lock_id and task are null without an active lock (idle, candidate, released). gate is open only while tracking: only then may the node pass a measurement on. accepted and dropped count this lock's measurements since lock_granted (cumulative, so a lost state message loses nothing); zero without a lock.",
+      "required": ["type", "lock_id", "state", "task", "gate", "offset_m", "height_m", "rate_hz", "accepted", "dropped", "reason"],
+      "properties": {
+        "lock_id": {"oneOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+        "state": {"enum": ["idle", "candidate", "locked", "tracking", "holding", "released"]},
+        "task": {"oneOf": [{"$ref": "#/$defs/task"}, {"type": "null"}]},
+        "gate": {"enum": ["open", "closed"]},
+        "phase": {"enum": ["approach", "handover", "descent"]},
+        "offset_m": {"type": ["number", "null"]},
+        "height_m": {"type": ["number", "null"]},
+        "rate_hz": {"type": "number", "minimum": 0},
+        "accepted": {"type": "integer", "minimum": 0},
+        "dropped": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/code"},
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
+        "yaw_rate_dps": {"type": "number"},
+        "reason": {"oneOf": [{"$ref": "#/$defs/code"}, {"type": "null"}]}
+      }
+    },
+    "lock_released": {
+      "type": "object",
+      "required": ["type", "lock_id", "reason"],
+      "properties": {"lock_id": {"$ref": "#/$defs/id"}, "reason": {"$ref": "#/$defs/code"}}
+    },
+    "error": {
+      "description": "One refused app message, in API v2's problem vocabulary: code (stable), detail (for people), errors (field errors with JSON Pointers into the refused message), seq (echoed when the message had one).",
+      "type": "object",
+      "required": ["type", "code", "detail"],
+      "properties": {
+        "code": {
+          "enum": [
+            "invalid-json", "invalid-field", "unknown-field", "hello-required", "hello-repeated", "unsupported-version",
+            "unknown-camera", "camera-too-slow", "unknown-label", "not-locked", "wrong-track", "out-of-order",
+            "stale", "rate-limited", "out-of-view"
+          ]
+        },
+        "detail": {"type": "string", "maxLength": 512},
+        "seq": {"$ref": "#/$defs/u32"},
+        "errors": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "required": ["pointer", "code", "detail"],
+            "properties": {
+              "pointer": {"type": "string", "maxLength": 128},
+              "code": {"enum": ["invalid-field", "unknown-field"]},
+              "detail": {"type": "string", "maxLength": 200}
+            }
+          }
+        }
+      }
+    }
+  }
+}

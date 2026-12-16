@@ -5,9 +5,14 @@ Hailo-8). Phase 1 is a target detector: it finds targets in the front camera's f
 to the swarm through the node's local **API v2 for onboard apps** (2.0.0-beta.2) as
 `bearing_sighting.v1` reports.
 
-**The app measures and reports; the swarm decides; the drone's own gateway flies.** It talks only to
+**The app measures and reports; the swarm decides; the drone's own gateway flies.** It publishes only to
 the node's loopback API with an `app`-scope token. It never opens the flight controller's port or any
-serial device, never sends a command, and opens no listening socket.
+serial device, never sends a flight command, and opens no listening socket.
+
+Beyond loopback it reaches two things, each only when the configuration names it, and the installed unit
+allows exactly those addresses: an Ethernet camera (the SIYI A8 mini: its RTSP stream, and its SDK port to
+keep the gimbal's mode and angle), and on the demo drone one ground station that receives the processed
+video. Start at [Running as a service with the SIYI A8 mini](#running-as-a-service-with-the-siyi-a8-mini).
 
 ## How the pieces fit
 
@@ -57,6 +62,11 @@ flowchart LR
 | `metrics.py` | per-stage latency histograms (fixed buckets) in the status file |
 | `bench.py` | `python -m swarm_payload.bench`: the real pipeline measured stage by stage (laptop and Pi) |
 | `app.py`, `health.py` | supervision, readiness reasons and counters, status file, sd_notify |
+| `gimbal.py`, `siyi_pointing.py` | the service's keeper of the SIYI gimbal (mode and pitch set at start, confirmed, re-checked) and the gate that drops sightings while it is not confirmed; the measured pointing procedure, shared with the operator tool |
+| `videofeed.py`, `overlay.py`, `videoout.py` | video out (off by default): the detections drawn on their frame, a one-slot hand-off, an `ffmpeg` child process; shared by the service and the preview |
+| `provision.py`, `doctor.py` | for the installer: the addresses the unit must allow, read from the configuration, and the `--video` edit; the read-only checks behind `install.sh status` |
+| `guidance.py`, `guidance_link.py`, `wsclient.py` | the node's local target stream, off by default: the mapping, the one-target association and the protocol (no I/O); the worker with its one slot and reconnects; a minimal WebSocket client on the standard library |
+| `siyi.py`, `siyi_cli.py` | the SIYI SDK client (UDP) and the operator tool |
 | `_vendor/swarm_apps_v2.py` | the generated API v2 client, byte for byte from the swarm repo (`VENDORED.md`) |
 
 ### Times
@@ -140,12 +150,120 @@ drone profile's `cameras`), so the app compares the two at every refresh and pub
 they differ by more than `tolerance_deg` (`camera-mount-mismatch` in the status). `camera.intrinsics.source`
 is `node` (the declared intrinsics, as API v2 asks) or `config` (a calibration given in the file).
 
+### SIYI A8 mini over RTSP (camera.backend: rtsp)
+
+An Ethernet camera's RTSP stream as the frame source (`RtspSource` in `cameras.py`; plan row T5 in
+[docs/camera-integration-2026-12-16.md](docs/camera-integration-2026-12-16.md)).
+
+**Measured on the real camera and Pi (drone 1, 2026-12-15):**
+
+- The stream is `rtsp://192.168.144.25:8554/main.264`; the path `/video1` answers 404. Server: LIVE555
+  2019.08.12. Codec **H.265** (rtpmap `96 H265/90000`), 1280x720, 30 fps, about 1570 kbit/s. The address
+  can be changed on the camera, so the URL is configuration.
+- The Pi's OpenCV is 4.10.0, built with FFmpeg and with GStreamer 1.26.0. The `ffmpeg` and `gst-launch`
+  command-line tools are not installed; the stream is read through `cv2.VideoCapture` only.
+
+**Configuration** (under `camera:`; with it set `width`, `height` and `fps` to the stream's own):
+
+```yaml
+camera:
+  backend: rtsp
+  width: 1280
+  height: 720
+  fps: 30
+  rtsp:
+    url: rtsp://192.168.144.25:8554/main.264
+    transport: udp              # udp | tcp
+    transport_api: ffmpeg       # ffmpeg | gstreamer: which OpenCV VideoCapture backend opens it
+    codec: h265                 # h264 | h265 (builds the GStreamer pipeline; FFmpeg reads it from the SDP)
+    latency_ms: 200             # PLACEHOLDER, not measured: bench step W4 measures it. Required, no default
+    latency_sigma_ms: 50        # PLACEHOLDER, not measured: W4. Required, no default
+    # stream_clock_sigma_ms: 15 # set: the capture time comes from the stream's own timestamps (below)
+    stall_timeout_s: 3          # 0.5..30
+    max_frame_age_ms: 200       # 10..5000
+    open_timeout_s: 5           # 1..30
+    # gstreamer_pipeline: "..." # only with transport_api: gstreamer; replaces the built pipeline
+```
+
+Every key is checked (an unknown key, a URL that is not `rtsp://`, or a value out of range is exit 2), and
+the block is checked whenever it is written, whichever backend is selected. `sensor_id`, `sensor_model` and
+the forbidden lists are libcamera's: this backend does not use them and the start-up camera selection is
+skipped. `capture_sigma_us` is refused with this backend (`latency_sigma_ms` is the sigma). Credentials in
+the URL are never logged.
+
+**How it works.**
+
+- **One frame in flight.** `cv2.VideoCapture` queues frames internally, so a reader thread reads as fast as
+  frames come and keeps only the newest (`overwritten` counts the rest); the pipeline is handed the newest
+  frame not yet returned, and one older than `max_frame_age_ms` at hand-off is dropped (`stale_dropped`).
+  The counters are in the status file under `camera`.
+- **Capture time = arrival - `latency_ms`.** The camera gives no capture clock the app can trust. The
+  arrival is taken on the monotonic clock when the decoded frame comes out of OpenCV; the report carries
+  `basis: arrival` (API v2 has three basis names and the node uses the basis only for its default sigma)
+  with `sigma_us` = `latency_sigma_ms`. API v2 payloads are unchanged.
+- **The stream's own clock (`stream_clock_sigma_ms`, `streamclock.py`).** An arrival carries the jitter of
+  the network, the decoder and the scheduler; the camera's frame timestamps do not. With this key set, the
+  offset between the two clocks is the median over the last 250 frames, the arrival is replaced by
+  `timestamp + offset`, and this sigma is sent. `latency_ms` is still subtracted, so the sigma must include
+  that number's own uncertainty: no timestamp can reveal it. The first 25 frames after an open, and after
+  any shift of the timestamps (GStreamer's default buffer mode makes one of 19 to 36 ms, 1 to 3 s after opening the A8; the shipped
+  `buffer-mode=none` made none in 270 s), keep
+  their arrival and `latency_sigma_ms`. Counted in the status file as `stream_clock_fallbacks` and
+  `stream_clock_steps`.
+- **FFmpeg (default):** `OPENCV_FFMPEG_CAPTURE_OPTIONS` is set to
+  `rtsp_transport;<udp|tcp>|fflags;nobuffer|flags;low_delay|timeout;<open_timeout_s in µs>` immediately
+  before each open (the variable is process-wide and read at open; the app opens one stream), and OpenCV's
+  own open and read timeouts are set where it has them.
+  **GStreamer:** `rtspsrc location=<url> protocols=<udp|tcp> latency=0 buffer-mode=none ! rtph265depay ! h265parse !
+  avdec_h265 ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false` (the
+  h264 elements for `codec: h264`). Hardware H.265 decode on the Pi 5 is not built: `gstreamer_pipeline`
+  is the hook for it once a pipeline has been tried on the Pi.
+- **Faults** go through the camera stage's existing mechanism (above): a failed or timed-out open, failed
+  reads (5 in a row), a frame that is not `height` x `width` x 3 uint8 (refused, never resized) or no frame
+  for `stall_timeout_s` degrade readiness (`camera`, with the reason) and the stream is closed and reopened
+  after 1, 2, 4 ... 30 s. Closing waits 2 s for the reader; a reader stuck inside an OpenCV call is
+  abandoned (`camera-close-timeout` in the log, `readers_abandoned`) and releases the stream when its call
+  returns. With more than 2 stuck at once the app stops and exits 1 for systemd to restart it.
+
+**The unit's network sandbox.** `deploy/swarm-payload.service` allows no address but localhost
+(`IPAddressDeny=any`, `IPAddressAllow=localhost`) and stays that way. `deploy/install.sh` writes the drop-in
+`/etc/systemd/system/swarm-payload.service.d/20-network.conf` from the configuration file (it asks
+`python -m swarm_payload.provision allow`, and `deploy/net-allow.sh` writes the answer): one
+`IPAddressAllow=` line per host the configuration names, each a single IPv4 address, never a network.
+For `deploy/config.siyi_a8.yaml`:
+
+```
+[Service]
+# camera
+IPAddressAllow=192.168.144.25
+# gimbal
+```
+
+- The camera's URL (and `gimbal.host`) must be an IPv4 address: a name is refused, because the unit allows
+  addresses and a name resolved at install time is not the name resolved in flight.
+- **Ports are not limited.** systemd filters by address, for every process of the unit; it has no per-port
+  filter. The service uses RTSP on 8554/TCP and the SDK on 37260/UDP, but nothing in the unit stops another
+  port of the same host. With `transport: tcp` (the shipped setting) the video travels inside the RTSP
+  connection; with `transport: udp` the camera sends RTP to ports the reader opens, which the same address
+  line lets in.
+- Change an address in the configuration, then run the installer again: the drop-in follows.
+  `sudo deploy/install.sh status` fails its `sandbox` check while the two differ.
+
+**Not verified.** The source was built against a fake capture and, opt-in, a local video file through
+OpenCV 5.1's FFmpeg on a laptop (`SWARM_PAYLOAD_TEST_CV2=1 python -m pytest tests/test_rtsp_source.py`).
+On drone 1 the real stream has since been read through it by the standalone preview and the delay tool, over
+TCP with OpenCV's FFmpeg (the two sections below say what was measured). Still not verified: `transport: udp`,
+the GStreamer reader when the stream stalls or the camera restarts, hardware decode (not attempted),
+and **the service itself reading this camera inside the unit's sandbox with the drop-in** (it has run only on
+a laptop, with fakes).
+
 ### Readiness
 
 `/run/swarm-payload/status.json` (rewritten every `interval_s`, only above the `min_free_mb` floor):
 `ready`, `reasons` (`starting:*`, `camera`, `camera-stalled`, `detector`, `node-unreachable`,
-`node:<code>`, `not-permitted:<code>`, `camera-mount-mismatch`, `hung:<worker>`, ...), counters, queue
-depth. systemd gets `READY=1`, a `STATUS=` line, and `WATCHDOG=1` only while the camera, detector and
+`node:<code>`, `not-permitted:<code>`, `camera-mount-mismatch`, `gimbal`, `guidance:<code>`, `hung:<worker>`, ...), counters,
+queue depth, and with those parts configured `gimbal` (its state, the mode, the pitch wanted and read) and
+`video_out` (the encoder's counters). Video out is never a readiness reason. systemd gets `READY=1`, a `STATUS=` line, and `WATCHDOG=1` only while the camera, detector and
 publisher workers make progress (a call stuck in a driver gets the service restarted).
 
 **Restart behaviour.** Nothing is persisted. A restarted app gets a new run id (so its Idempotency-Keys
@@ -155,9 +273,14 @@ stream; sightings in flight are lost, and the next frames replace them. A node r
 
 ## Running on a Pi
 
-1. System packages: `sudo apt install python3-venv python3-setuptools python3-numpy python3-picamera2
-   python3-opencv python3-hailort hailo-models` (the Hailo driver as per Raspberry Pi's AI Kit docs).
-2. Install from a checkout: `sudo deploy/install.sh` (idempotent; `--enable`, `--start`). It creates
+With the SIYI A8 mini as the camera, follow [the next section](#running-as-a-service-with-the-siyi-a8-mini)
+instead: it is the same installer with the camera's options.
+
+1. System packages: `deploy/host-setup.sh` lists what is missing and `sudo deploy/host-setup.sh --apply`
+   installs it (`python3-venv python3-setuptools python3-numpy python3-picamera2 python3-opencv`, and
+   `python3-hailort` 4.23.0-1, held). The Hailo kernel driver is Raspberry Pi's AI Kit instructions'.
+2. Install from a checkout: `sudo deploy/install.sh` (idempotent; `--enable`, `--start`; every option is in
+   the script's header and `--help`). It creates
    the `swarm-payload` user (groups `video`, and the Hailo device's group if needed; never `dialout`),
    `/opt/swarm-payload/venv` with hash-pinned dependencies, `/etc/swarm-payload/config.yaml` from the
    example (never overwritten), and the systemd unit.
@@ -186,9 +309,244 @@ stream; sightings in flight are lost, and the next frames replace them. A node r
 7. `sudo systemctl start swarm-payload`; `journalctl -u swarm-payload -f` (JSON lines);
    `cat /run/swarm-payload/status.json`. `python -m swarm_payload --config ... --check` validates only.
 
-The unit runs on cores 2-3 (`CPUAffinity`, `CPUQuota=180%`, `MemoryMax=768M`, `Nice=5`) so the node keeps
-cores 0-1 and priority; `ProtectSystem=strict`, `NoNewPrivileges`, loopback-only networking,
-`DevicePolicy=closed` with only V4L2/media/DMA-heap devices and `/dev/hailo0`.
+The unit: `CPUQuota=180%`, `MemoryMax=768M`, `Nice=5`, no core pinning (CPU budget, below);
+`ProtectSystem=strict`, `NoNewPrivileges`, loopback-only networking plus the installer's drop-in for the
+addresses the configuration names, `DevicePolicy=closed` with only V4L2/media/DMA-heap devices and
+`/dev/hailo0`.
+
+## Running as a service with the SIYI A8 mini
+
+For a drone whose front camera is the SIYI A8 mini on the Pi's Ethernet port. Built and tested on a laptop
+on 2026-12-15 and installed on drone 1 on 2026-12-16; the installed service has run there since then, on the bench only (what is and is not verified:
+the end of this section). The address plan is under [Standalone preview and video out](#standalone-preview-and-video-out).
+
+### 1. Install
+
+On the drone's Pi, from a checkout of this repository:
+
+```
+deploy/host-setup.sh                 # lists what is missing; changes nothing   (drone 1: add --video)
+sudo deploy/host-setup.sh --apply    # installs it and holds the Hailo packages (drone 1: add --video)
+sudo deploy/install.sh --camera siyi-a8 --model /path/to/targets_rgb_640    # drone 1: add --video 192.168.144.30:5600
+```
+
+- `host-setup.sh` looks after the host packages: `python3-hailort` exactly 4.23.0-1 (installed when missing,
+  never replaced when another version is there, every installed Hailo package held), the Raspberry Pi OS
+  Python packages, `ffmpeg` only with `--video`, and it reports `/dev/hailo0` and whether OpenCV has FFmpeg.
+  `--apply` needs the package archive reachable and refreshes the package lists first (old lists made apt
+  refuse a package on drone 1 on 2026-12-16).
+- `install.sh` points `node.url` at this drone's node: the port is `api.port` of the one
+  `/opt/swarm-orchestrator/config/node-*.yaml` on the Pi (5000 + the drone's number). With none, or more than
+  one, it leaves the value and says so.
+- `install.sh --camera siyi-a8` writes `/etc/swarm-payload/config.yaml` from `deploy/config.siyi_a8.yaml`
+  when the Pi has none. An existing configuration is kept; `--replace-config` replaces it and keeps the old
+  one beside it as `config.yaml.before-<UTC time>`. It installs the unit and the drop-ins (ordering after the
+  node, the apps slice, the network sandbox) and prints a summary. Running it again changes nothing.
+- `--model DIR` copies the model (`best.hef`, `metadata.yaml`, `nms_config.json`;
+  [models/MODELS.md](models/MODELS.md)) to `/opt/swarm-payload/models/<DIR's name>/`. The configuration pins
+  `best.hef` by sha256 and another file is refused before anything is changed.
+
+### 2. Configure
+
+`/etc/swarm-payload/config.yaml`, as shipped for this camera:
+
+| Block | What it says | Change it when |
+|---|---|---|
+| `node.url` | this Pi's node; set by the installer from the node's own configuration | never by hand, unless the installer says it could not |
+| `camera.rtsp` | `rtsp://192.168.144.25:8554/main.264`, TCP, H.265 1280x720 at 25 fps, GStreamer, `latency_ms: 132`, `latency_sigma_ms: 25`, `stream_clock_sigma_ms: 15` (157 measured with the light on 2026-12-16, less about 25 for the monitor) | another camera address, or a new delay measurement |
+| `camera.mount` | pitch -40 (negative is down): **nominal, not calibrated** | after the mount calibration (plan W6); within 5 degrees of `gimbal.pitch_deg` |
+| `gimbal` | `mode: fpv`, `pitch_deg: -40` (owner, 2026-12-15), the SDK at `192.168.144.25:37260` | another angle: change it here **and** in `camera.mount` **and** in the node's camera declaration |
+| `detector.hailo` | `targets_rgb_640/best.hef` and its sha256 | another model |
+| `reports.subjects` | `red`, `blue`, `yellow` to the mission's subject ids | the mission names them differently |
+| `video_out` | **off**; `sink: udp`, `udp_target: 192.168.144.30:5600` | never by hand: `install.sh --video` / `--no-video` |
+
+**Identity with the node.** The app sends no name: the node knows it by its token. An API client is one
+entry of the node's clients file (`security.api_clients_file`; the node's installer puts it at
+`/opt/swarm-orchestrator/secrets/api-clients.yaml`, mode 600, the node's user) with an id, its scopes and
+the SHA-256 of its token. The id is chosen when the client is added, and this repository's installer and
+documents use **`payload`**:
+
+```
+# on the Pi, as the node's user; prints the token once (it is not stored anywhere else)
+python -m swarm.api.clients --file /opt/swarm-orchestrator/secrets/api-clients.yaml add --id payload --scope app
+# list shows ids and scopes only, never a token
+python -m swarm.api.clients --file /opt/swarm-orchestrator/secrets/api-clients.yaml list
+```
+
+Restart the node (it reads the file at start; never with the flight controller armed), put the token in
+`/etc/swarm-payload/token` (root:swarm-payload, mode 640: the installer sets owner and mode and never
+writes the content; a token readable by others is refused), and run the installer again. To rotate: replace
+the file; the app re-reads it on the next 401. This is not the node's own app hosting
+(`deployment/install.sh app-add`, client id `app-<id>`, a unit the node renders that reaches the node's
+API and nothing else): that sandbox has no way to reach an Ethernet camera, so swarm-payload keeps its own
+unit, and the node's `/healthz` does not list it under `app_processes`.
+
+**What the node and the mission must say** (swarm-orchestrator, release 2026-12-14):
+
+- The node's configuration declares the camera, top-level `cameras`: `id: front`, `pitch_deg: -40`,
+  `yaw_deg: 0`, `roll_deg: 0` (the same mount as `camera.mount`, within `tolerance_deg`), `width_px: 1280`,
+  `height_px: 720`, and the lens (`hfov_deg`/`vfov_deg`, or a calibration). Drone 1's A8 was calibrated
+  on 2026-12-16 (35 views, rms 0.49 px, 83.9 x 53.6 degrees; with swarm-vio's calibration page) and the result is in
+  that drone's node configuration; every other A8 needs its own (plan W5). Without the declaration bearing reports answer 409
+  and the status shows `camera-not-declared`; with another mount, `camera-mount-mismatch`.
+- The signed mission's `apps` section grants the client and names the subjects. When a mission has an
+  `apps` section, a client it does not list publishes nothing (403 `publish-not-granted`); a subject it
+  does not list is refused (422 `unknown-subject`):
+
+  ```json
+  "apps": {
+    "clients": {"payload": {"publish_kinds": ["bearing_sighting.v1"], "read_kinds": ["landing_pad.v1"]}},
+    "subjects": [{"kind": "landing_pad.v1", "id": "red"}, {"kind": "landing_pad.v1", "id": "blue"},
+                 {"kind": "landing_pad.v1", "id": "yellow"}]
+  }
+  ```
+
+  `publish_kinds` is what this app needs. It reads the mission's subjects from the picture and never calls
+  the facts route, so `read_kinds` is not needed by it today; the fragment carries it because the swarm's
+  own scenario mission grants it (`swarm/simulation/scenario_a.py`, to the simulation's client `sim-app`).
+- For the swarm to act on the sightings the mission also carries the scenario's `policies` (one per role:
+  `fusion`, `allocation`, `sequencing`, `behaviour`, each `{name, version, params}`), as that file builds
+  them: `landing_pads.ray_triangulation` (`params.labels`: the subject ids), `landing_pads.capacity`,
+  `landing_pads.clear_evidence`, `landing_pads.standoff`, all version 1. Their parameters are the mission
+  planner's, not this app's.
+
+### 3. Check
+
+```
+sudo deploy/install.sh status
+```
+
+Read-only. One line per check, `ok`, `FAIL`, `warn` or `off`; exit status 0 when none failed:
+
+| Check | Passes when |
+|---|---|
+| `hailort`, `hold` | `python3-hailort` is 4.23.0-1, and held |
+| `unit` | the unit is installed; says whether it is enabled and active |
+| `config`, `token` | the configuration loads; the token file is there and private (its content is not read) |
+| `camera` | the camera answers an RTSP `DESCRIBE` for the configured path (no stream is started) |
+| `gimbal` | the SDK answers and the mode is the configured one; prints the attitude as read |
+| `hailo`, `model` | `/dev/hailo0` is there; the `.hef` has the pinned sha256 |
+| `node` | the node's loopback API answers HTTP (its token check is the service's own) |
+| `video` | `off`, or on with its target and `ffmpeg` installed |
+| `sandbox` | the unit's network drop-in allows exactly the addresses the configuration names |
+| `service` | the running service's status file says ready (or its reasons), and is fresh |
+
+Before the first start `gimbal` fails if the camera is in another mode (the service sets it at start) and
+`service` warns that nothing is running.
+
+### 4. Run
+
+```
+sudo deploy/install.sh --start          # enable at boot and (re)start; refused while the check fails
+journalctl -u swarm-payload -f          # JSON lines
+sudo cat /run/swarm-payload/status.json
+```
+
+### Gimbal ownership
+
+With a `gimbal:` section the service owns the gimbal's mode and pitch (`gimbal.py`); without one it never
+talks to the gimbal.
+
+- **At start** it selects the mode (the camera gives no reply to that command), reads the mode back, waits
+  until the gimbal has stopped moving (a mode change recentres it, and an angle sent meanwhile is
+  overridden), then sends the pitch at yaw 0. It is the procedure `siyi_cli set-mode --pitch` uses, one
+  piece of code (`siyi_pointing.py`). Already in the mode: no mode command is sent, the angle is.
+- **Until the gimbal is confirmed the service is not ready and publishes nothing**: readiness carries
+  `starting:gimbal` (never confirmed yet) and `gimbal` (the last failure, in words), and every sighting whose
+  frame was captured while the gimbal was not confirmed is dropped and counted
+  (`dropped:gimbal-unconfirmed`). A camera at another angle than the mount says gives wrong bearings with no
+  error anywhere, so no bearing is better. Detection and video carry on.
+- **Not confirmed** means: the camera does not answer (bounded: `timeout_s` x (`retries` + 1) per request),
+  the mode does not read back within `settle_s`, the gimbal is still moving after `settle_s`, or, in lock and
+  follow, the pitch does not read back within `tolerance_deg`. The attempt is repeated after 1, 2, 4 ... 30 s
+  for as long as the service runs; the camera coming up later needs no restart.
+- **In fpv the angle cannot be confirmed by reading it back**: the command is against the airframe, the
+  camera's reading against the horizon (the drone on its gear read -44.5 for -40). The status then says
+  `pitch_judged: false` and carries `pitch_read_deg` as it came. What is confirmed in fpv is the mode, that
+  the angle command was answered, and that the gimbal stopped.
+- **Afterwards** (chosen: a periodic re-check, read-only): every `recheck_s` (30 s; 0 turns it off) the mode
+  is read back. Another mode, or no answer, closes the gate at once and the gimbal is pointed again. The
+  angle is not re-sent on a timer (whether a repeated identical angle command disturbs the gimbal is not
+  measured). And whenever the camera's stream had to be reopened, the gimbal is pointed again before the
+  service vouches for it: a camera that lost power may have lost its mode and angle (not known either way).
+- `lock` and `follow` are accepted with a warning in the log (`gimbal-mode-not-airframe-fixed`): they hold
+  the camera against the horizon, while the node turns every bearing with a mount fixed to the airframe.
+  Bearings are right in fpv only.
+- At shutdown the gimbal is left as it is. `deploy/gimbal.sh` and `siyi_cli` still work beside the service;
+  a mode set by hand is put back at the next re-check.
+
+### Drone 1 (the demo drone) and the others
+
+Only drone 1 carries the SIYI HM30 air unit, so only drone 1 sends video. Everything else is the same.
+
+| | Drones 2-6 | Drone 1 |
+|---|---|---|
+| Host packages | `sudo deploy/host-setup.sh --apply` | `sudo deploy/host-setup.sh --apply --video` (adds `ffmpeg`) |
+| Install | `sudo deploy/install.sh --camera siyi-a8` | `sudo deploy/install.sh --camera siyi-a8 --video 192.168.144.30:5600` |
+| `video_out` | off: no encoder process, no per-frame cost | on: `sink: udp` to the ground laptop |
+| The unit may reach | loopback, `192.168.144.25` | loopback, `192.168.144.25`, `192.168.144.30` |
+| Start | `sudo deploy/install.sh --start` | `sudo deploy/install.sh --start` |
+
+`--video IP[:PORT]` (port 5600 unless given) sets `video_out.enabled`, `sink: udp` and `udp_target` in the
+installed configuration and nothing else, adds the ground station's address to the unit's drop-in (and
+`TasksMax=128` for the encoder's threads), and wants `ffmpeg` installed. `--no-video` turns it off again and
+takes the address out. On the ground laptop: `python3 tools/demo_video.py` (below).
+
+In the service video is made exactly as in the preview (`videofeed.py`): each detected frame with the boxes
+the service reports, a header line, `NO DETECTOR` when the detector is down, the last picture repeated as
+`STALE` when frames stop. It cannot slow or stop detection (a one-slot hand-off; every fault is counted as
+`overlay-errors` or in the status under `video_out`) and it is never a readiness reason.
+
+### Verified and not verified (2026-12-15)
+
+**Verified on a laptop** (the tests; no hardware): the gimbal keeper and the gate against a scripted A8 over
+a real UDP socket and the real frame codec; video out in the service with a fake sink; the configuration
+checks; `install.sh`, `host-setup.sh` and `net-allow.sh` run under bash with stubbed system commands and a
+scratch root; the doctor's checks against loopback servers. `systemd-analyze verify` on the unit (systemd
+249 on the laptop) reports only the missing interpreter.
+
+**Verified on drone 1 earlier the same day, outside the service**: the camera read through the same source
+by the preview (10 minutes, 25 fps, detector 12.5 ms) with video to the laptop; the pointing procedure
+through `siyi_cli set-mode fpv --pitch -40`; the delay (240 ms, sigma 25, with the
+four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Camera delay](#camera-delay-led-or-laptop-screen)).
+
+**Not verified on a drone** (each with the command that would show it):
+
+| What | How to see it on the drone |
+|---|---|
+| The installer and `host-setup.sh` on a real Pi (trixie, real `apt`, `useradd`, `systemctl`) | `deploy/host-setup.sh`; `sudo deploy/install.sh --camera siyi-a8`; `sudo deploy/install.sh status` |
+| The service reading the camera **inside the unit's sandbox** with the drop-in | `sudo deploy/install.sh --start`, then `sudo cat /run/swarm-payload/status.json`: `frames` counting, no `camera` reason |
+| That the sandbox still denies other hosts | `systemctl show -p IPAddressAllow -p IPAddressDeny swarm-payload` |
+| The keeper on the real gimbal, from the unit | status `gimbal.state: confirmed`; `deploy/gimbal.sh status` shows fpv; put it in follow by hand and watch the log for `gimbal-unconfirmed`, then `gimbal-confirmed` within 30 s |
+| Whether the camera keeps its mode and angle over its own power cycle, and that a power cycle is seen (the stream reopens) | power-cycle the camera with the service running; `journalctl -u swarm-payload` |
+| Video out from the service (the `ffmpeg` child inside the unit: `ProtectSystem`, the syscall filter, `nice`) | drone 1: `python3 tools/demo_video.py` on the laptop; status `video_out.written` counting, `restarts` 0 |
+| The unit's limits with everything on: `TasksMax` (64; 128 with video), `MemoryMax=768M`, `CPUQuota=180%` | `systemctl show -p TasksCurrent -p MemoryCurrent swarm-payload`; `systemd-cgtop` |
+| Sightings accepted by the real node (token, camera declaration, mission grant) | status counters `accepted`, no `not-permitted:*` or `camera-*` reason |
+| The doctor's RTSP `DESCRIBE` against the A8 (LIVE555), and that it does not disturb a running stream | `sudo deploy/install.sh status` while the service runs |
+| `python3-hailort=4.23.0-1` installable from the Pi's archive by `host-setup.sh --apply` | on a Pi without it |
+| The shipped `latency_ms: 132` (measured with the light on a monitor, whose own 10..40 ms is estimated) | `python -m swarm_payload.latency --screen` (section "Camera delay") |
+| Bearings with the nominal -40 mount (not calibrated), the lens on drones other than 1 (not calibrated), fpv in flight | plan W5, W6, then a shadow flight |
+
+### Recording the camera (raw, no boxes)
+
+`sudo deploy/install-recorder.sh` installs `swarm-camera-recorder.service`: it saves the front camera's own stream on
+the Pi as it comes (copied, not re-encoded, no boxes), starting at every power-up. It is separate from the AI app:
+either runs without the other, and neither the node nor the flight depends on it.
+
+- **Files:** `/var/lib/swarm-camera/<UTC start>-<n>/`: `video-*.mkv` (one a minute), `pictures-*.txt` (each picture's
+  arrival on the Pi: third column / 90000 = unix seconds; capture is earlier by `camera.latency_ms`), `clock.log`.
+- **Space:** about 12 MB a minute, whenever the Pi is on. Under 3000 MB free it deletes, oldest first and only until
+  there is room: bench recordings (the newest three stay), then flights that have a checked copy on a laptop. **A flight
+  without a checked copy is never deleted.** Bench means the node read "disarmed" throughout, with no gap over 20 s; anything not sure (the
+  node or the flight controller not heard, the drone's FC without power) counts as a flight. Under 2000 MB it stops and
+  says so in its log. For a long time on the bench stop it (`sudo systemctl stop swarm-camera-recorder`; the next
+  power-up starts it again).
+- **Check before a flight:** `sudo deploy/install-recorder.sh status` must say `RECORDING`.
+- **Copy to the laptop:** `deploy/pull-recordings.sh pi@drone-1.local` copies, compares every file and then marks the
+  recording as copied on the drone (into `~/flight-videos/drone-1.local/`).
+- **Measured on drone 1 (2026-12-16, on the bench):** 25 pictures a second, 1.4 % of one core; the AI app beside it kept
+  its 25 pictures a second and 144-149 ms (142 ms without); copied to a laptop and compared. **Not tried:** in flight, a power cut, a full disk on the
+  real Pi (the last is tested with a fake one), the A8's own memory card.
 
 ### CPU budget
 
@@ -230,6 +588,370 @@ its template name. `install.sh` writes `swarm-payload.service.d/10-after-node.co
 `After=swarm-orchestrator@<sysid>.service` for the instance(s) enabled on the Pi (`deploy/node-order.sh`;
 re-run the installer if the drone's sysid changes). It is ordering only: the app never requires the
 node, runs degraded without it, and recovers when it comes up.
+
+## Guidance stream (the standoff's measurements)
+
+The node flies the Scenario A standoff only on a live measurement stream from this app: its loopback WebSocket
+`/api/v2/local/target` (subprotocol `swarm-guidance.v1`, task `target_servo`; contract: swarm-orchestrator
+`docs/api/guidance-stream.md`, stream 1.1, read at `release/2026-12-14`). Without it a standoff fails at once
+with `no-stream`. With `guidance.enabled: true` the service opens the stream at start and keeps it open. The
+app measures; the node grants the lock, decides and flies.
+
+```yaml
+guidance:
+  enabled: false          # off by default
+  association_gate: 0.15  # frame widths (0.01..1): further from its last position, it is another target pad
+  max_missed_frames: 25   # 0..300: frames in a row without it, after which the track is over
+```
+
+The address is `node.url`, the token `node.token_file`: the node takes the client that the token belongs to as
+the app's identity and refuses a client without the `app` scope (403). The stream's label of a target pad is its
+mission subject (the values of `reports.subjects`), which is what the node asks for.
+
+- **What is sent.** Nothing is proposed unasked. The node's `acquire` is answered with a candidate from the next
+  frame that shows one of its labels (two of that colour: the more confident one, counted `ambiguous-target`).
+  Under the lock every detected frame is one measurement, `visible: false` included, from the same detections
+  the reports use and with the same angles. Capture time, basis and sigma are the frame's own.
+- **The same target pad across frames** is the nearest detection of its colour within `association_gate` of where
+  it was last seen; there is no motion model. Missed frames are `visible: false`, and the target pad is taken up
+  again if it comes back within the gate. After `max_missed_frames` the track is over: this lock gets only
+  `visible: false` until the node ends it (`lost`, 3 s), and what is seen then is proposed under a new track id.
+- **Never late.** One slot holds the newest frame; a frame too old at send time, or one the socket does not take
+  at once, is dropped and counted, not queued. Detection never waits for the stream.
+- **Limits** (frame age, capture sigma, rates) are taken from the node's `welcome`, with `task_limits.target_servo`
+  over the general ones if the node sends it (proposed for stream 1.2, not released). When the camera does not
+  meet them, readiness carries `guidance:frame-age`, `guidance:capture-sigma` or `guidance:low-rate` with the
+  numbers, from the first second and without a lock; the log says `guidance-camera-unfit` and the status has
+  `guidance.camera_fit`. A frame over the age limit is not sent. One over the sigma limit is sent with its true
+  sigma, and the node holds (`capture-uncertain`).
+- **No stream** is readiness `guidance:<code>` (`unreachable`, `forbidden`, `unknown-camera`, `too-many-streams`,
+  `unsupported-version`, `node-restarting`, ...). Reconnect: 0.5 s doubling to 5 s, never sooner than the node's
+  `Retry-After`. Nothing survives a reconnect. Counters are `guidance:*`.
+- **`distance_m` is not sent**: the app has no range yet (camera plan T2). The node falls back to flat ground.
+
+**The SIYI A8 mini and the limits.** A node with stream 1.2 allows a `target_servo` lock 200 ms and 25 ms
+(`task_limits`), and this camera meets them: measured on drone 1 on 2026-12-16 with the detector and the video running,
+frames 145 ms old at the stream, sigma 15 ms, 25.5 frames/s. The node of `release/2026-12-14` without that change takes
+at most 100 ms and 2 ms: with it the app reports both and no standoff can track.
+
+**On drone 1 since 2026-12-16:** the service connects to the real node (stream 1.2), idle: no lock has been held there,
+on the bench or in flight. The node's camera declaration is provisional (the maker's 81 degrees, no calibration).
+
+**Tested on the laptop only:** the protocol on a controlled clock and the worker over a real loopback socket,
+every message of both sides checked against the contract's schema (`tests/test_guidance.py`,
+`tests/test_guidance_link.py`); and the node's conformance harness with a simulated camera (20 ms old frames,
+sigma 500 us; `tools/guidance_harness_app.py` says how). As the service runs, `target_servo`, `idle_keepalive`
+and `concurrent_session` pass, and `handshake` is marked failed because its rule H3 needs a candidate nobody
+asked for. Most other scenarios need a `follow` lock on such a candidate: with the driver's `--all-tasks` the
+same client passes 19 of 20, `precision_land` skipped. **Not proven:** a lock on a real target pad
+with the real node, camera and detector; flight.
+
+## SIYI camera tool
+
+`python -m swarm_payload.siyi_cli <command>` talks to a SIYI A8 mini over its UDP SDK (port 37260).
+It is a bench and operator tool (`src/swarm_payload/siyi.py`: frame codec, payload codecs, one UDP
+socket, standard library only). It sends gimbal and camera commands to the camera and nothing to the flight
+controller or the node. The service never imports the tool; with a `gimbal:` section it uses the same client
+and the same pointing procedure (`siyi_pointing.py`) to keep the gimbal's mode and pitch
+([Gimbal ownership](#gimbal-ownership)), and nothing else of the SDK.
+
+| Command | What it does | Changes the camera |
+|---|---|---|
+| `probe [--json]` | Firmware versions, hardware id and model, attitude, gimbal mode, main and sub stream configuration, whether 0x81 (get IP) answers. Exit 0 when the firmware and hardware id were answered, else 1 with a one-line reason | no |
+| `attitude [--watch N] [--interval S]` | Reads yaw, pitch, roll and their rates, N times | no |
+| `set-pitch DEG [--yaw DEG] [--tolerance DEG] [--settle S]` | Commands absolute pitch and yaw (yaw defaults to 0: the command always sets both axes), prints the attitude before and after, exit 0 only when the read-back is within the tolerance (2°) inside the bounded wait (5 s). Outside yaw ±135° or pitch -90°..+25°: refused, nothing sent, exit 2 | yes |
+| `set-mode lock\|follow\|fpv [--pitch DEG] [--tolerance DEG] [--settle S]` | Selects the gimbal mode and reads it back (0x19); already in that mode: nothing is sent. With `--pitch` it then points the gimbal as `set-pitch` does, after waiting for the gimbal to stop moving. A mode or pitch that is not valid: refused, nothing sent, exit 2 | yes |
+| `centre` | Centres the gimbal, prints before and after, checks yaw and pitch read back near 0 | yes |
+| `set-stream --width W --height H --bitrate-kbps K --codec h264\|h265 [--stream main\|sub]` | Sets a video stream, prints before and after, exit 0 only when codec and resolution read back as requested (a differing bitrate is printed as a note) | yes |
+| `set-ip --ip A --mask M --gateway G` | Refused (exit 2, nothing sent) unless 0x81 answers and its reply decodes to the address in `--host` | yes |
+
+Common options: `--host` (default `192.168.144.25`), `--port` (37260), `--bind ADDR` (the local source
+address: the Pi has several interfaces), `--timeout` (seconds per try, default 1), `--retries` (default
+2). Exit status: 0 done, 1 the camera did not answer, answered badly, or the read-back differs, 2 bad
+arguments or a refused change.
+
+Every wait is bounded (timeout × tries, on the monotonic clock). A reply is matched by its command id;
+other valid frames (for example attitude frames the camera pushes) are counted and passed over, and
+datagrams left over from an earlier request are dropped before a new one is sent. "No reply (command not
+supported by this firmware, or camera unreachable)" is reported apart from a CRC or format error.
+
+**Measured on 2026-12-15 (drone 1, A8 mini firmware 0.3.7 / gimbal 0.4.10)**, used as the test vectors:
+
+- Frame: `55 66`, CTRL, payload length (uint16 LE), sequence (uint16 LE), CMD_ID, payload, CRC16/XMODEM
+  (uint16 LE) over everything before it.
+- 0x01 firmware version: two uint32 LE, the low three bytes are major.minor.patch (the top byte is a
+  board marker).
+- 0x02 hardware id: ASCII `7302254020`, NUL padded; the prefix `73` is the A8 mini.
+- 0x0D gimbal attitude: six int16 LE, yaw, pitch, roll in tenths of a degree, then their rates.
+- 0x19 gimbal mode: one byte (0 lock, 1 follow, 2 FPV); the unit answered 1.
+- 0x20 stream configuration (request: 1 main, 2 sub): the main stream answered H.265, 1280×720,
+  1570 kbit/s, and a last byte of 30 that is taken as the frame rate (inferred, not confirmed).
+- 0x81 (get IP) and 0x40: no reply at all in 4 tries. An unsupported command is silence, not an error frame.
+
+**Run on drone 1's camera on 2026-12-15** (the tool itself, from the Pi): `probe`, `attitude`, `set-pitch`
+and `set-mode`.
+
+- 0x0E set angles: pitch -40 was reached and read back as -39.9..-40.0 within 5 s; pitch is **negative
+  down**. The reply carries the angles at that moment, not the target.
+- 0x0C with one byte 3, 4 or 5 selects lock, follow or FPV. **The camera sends no reply to it**; 0x19 then
+  reports the new mode (0, 1, 2).
+- A mode change usually recentres the gimbal (pitch back to 0; follow to FPV and FPV to follow did, lock to
+  follow once did not). An angle sent while the gimbal is still recentring is overridden: the gimbal ends at
+  0. So `set-mode --pitch` waits until yaw and pitch rates stay under 2 deg/s for three reads, then sends
+  the angle, then reads it back. Without that wait the first version ended at 0 with exit 1.
+- The modes, as SIYI names them: **follow** holds pitch and roll against the horizon and turns in yaw with
+  the drone (the unit's mode when first read); **lock** also keeps its compass direction when the drone
+  turns; **FPV** holds the camera fixed to the airframe, so it tilts and rolls with the drone.
+- **The default is FPV at 40 degrees down** (owner, 2026-12-15: the camera must look where the drone looks
+  and not move against the airframe). In FPV the commanded pitch is against the airframe: with the drone on
+  its gear, -40 was commanded and the camera reported -44.5 (taken to be the drone's own 4 degrees
+  nose-down plus a report against the horizon; not verified). Not flown: how much the picture shakes
+  without stabilisation, and what that does to detection.
+- Not known: whether the camera keeps the mode and the angle over its own power cycle (it kept them over a
+  power cycle of the Pi, with the camera still powered).
+
+**`deploy/gimbal.sh`** wraps the two commands for bench and field tests. The number is degrees **down**:
+
+```
+deploy/gimbal.sh status      # mode and angles, changes nothing
+deploy/gimbal.sh 40          # FPV mode, 40 degrees down (the default set-up; owner, 2026-12-15)
+deploy/gimbal.sh follow 30   # follow mode, 30 degrees down (also: lock, fpv)
+deploy/gimbal.sh up 10       # 10 degrees above level
+deploy/gimbal.sh watch       # the angles twice a second
+```
+
+It finds the code beside itself (also through a symlink; `SWARM_PAYLOAD_SRC` overrides) and passes the
+tool's exit status on.
+
+**Not verified on hardware** (encoded from SIYI's SDK document, exercised only against the tests' fake
+camera): 0x08 centre, 0x25 attitude push stream, 0x21 set stream configuration, 0x82 set IP, and the layout
+of a 0x81 reply. So `centre`, `set-stream` and `set-ip` have not run against a camera. The service sets the
+mode and the angle at start when its configuration has a `gimbal:` section
+([Gimbal ownership](#gimbal-ownership)); that has run against the tests' scripted camera only.
+
+## Camera delay (LED or laptop screen)
+
+`python -m swarm_payload.latency` measures `camera.rtsp.latency_ms` and its sigma (plan row W4): a light in
+the camera's view is switched at random moments and the arrival of the first frame that shows each switch
+is timed, on this Pi's monotonic clock, through the configured camera source.
+
+```
+python -m swarm_payload.latency --config deploy/config.siyi_a8.yaml --gpio 17               # an LED on GPIO 17
+python -m swarm_payload.latency --config deploy/config.siyi_a8.yaml --screen 192.168.144.30:5700   # no LED
+```
+
+- `latency = median(switch -> arrival) - half a frame interval`: the switch falls at a random point between
+  two exposures. The loop that waits between switches ends on a frame's arrival, so the tool adds a random
+  wait of up to two frame intervals before each switch; without it every reading carried the same error of
+  up to one interval (found by the test with a simulated camera).
+- The LED is found by itself (the 24-pixel block that changes most between on and off); under 12 grey
+  levels of change it is refused ("the LED is not visible"). Fewer than 80 % of the switches seen within
+  1.5 s: refused. `--switches` (default 200, about 1 s each), `--json` (carries `roi` and `contrast`).
+- **Live aim view:** with `--screen ... --aim-view 120` the laptop's window shows the camera's live picture in its
+  lower half and flashes the upper half. The line on the picture says `NOT SEEN`, or `SEEN 2/3, contrast 95 good,
+  fills 30 %`; the green box is the light. Turn the camera or the screen until `AIM GOOD`; the whole window then
+  becomes the light and the measurement starts by itself. Any screen will do, the laptop's own or an external
+  one; place the window with `tools/latency_screen.py --size 1900x1000+1920+0`.
+- **Aim check (see what the camera sees before the run).** Every run starts by finding the light and
+  printing one line: `light found at 600,340 24x24, contrast 95: good` ("weak" under 36 grey levels), or
+  `no light found: ...` and exit status 1. To check the aim without measuring (about 5 s a try):
+
+  ```
+  python -m swarm_payload.latency --config deploy/config.siyi_a8.yaml --screen 192.168.144.30:5700 \
+      --aim-only --snapshot /tmp/aim.jpg
+  scp pi@drone-1.local:/tmp/aim.jpg .        # on the laptop: look at the picture
+  ```
+
+  - `--snapshot PATH` (`.jpg`, `.jpeg` or `.png`, in a directory that exists): one frame taken with the
+    light on, the block found drawn as a green box, the status line written along the top. **It is written
+    when no light is found too** (no box, or a box around the bright patch that did not follow). A bad path
+    is refused (exit 2) before the light is switched. Works with or without `--aim-only`.
+  - `--aim-only`: find the light, prove it follows, exit: 0 when found, 1 when not. Nothing is measured.
+  - **The blink proof.** The light is switched on and off three times while it is being found, and the
+    block found must be bright at every "on" and dark at every "off". A block that changed only once (a
+    lamp switched, a hand through the picture) is refused: "the camera sees a bright patch, but it does
+    not follow the light: point the camera at the white window (or the LED)". The same message is given
+    when nothing follows the light and the picture has a bright patch (40 grey levels above its median).
+  - Built and tested on the simulated camera only: **not run on the real camera yet**.
+- `--gpio N`: an LED and a 220..1000 ohm resistor between the pin and ground; python3-libgpiod 2.x (on the
+  Pi's image). On drone 1, GPIO 17 (pin 11, ground on pin 9) was free on 2026-12-15.
+- `--screen IP:PORT`: `python3 tools/latency_screen.py --bind IP --port PORT` on a laptop shows a window that
+  turns white or black on one datagram per switch. The datagram's travel, the laptop's drawing and its panel
+  are counted as camera delay: **the figure reads high by typically 10..40 ms, not measured**.
+- Stop the service or the preview first: they hold the camera's stream.
+- Against a simulated camera, known delays of 95, 180 and 320 ms come back within 4 ms (the tests).
+- **Measured on drone 1 on 2026-12-15, `--screen`** (the A8 at 1280x720 H.265 25 fps, TCP, OpenCV's FFmpeg
+  decoder, the laptop on the HM30 ground unit, link round trip 2.7 ms): 200 of 200 switches seen, switch to
+  arrival median 283 ms (5 % 260, 95 % 304), **latency 263 ms, 1-sigma 16 ms** before the laptop's display
+  delay is taken off: about 240 ms, sigma 25 ms. `--gpio` has not been run (no LED wired yet).
+- **Where 112 ms of that went (found and removed on 2026-12-15).** OpenCV opened the decoder with one
+  thread per core, and FFmpeg's frame-threaded H.265 decoder returns a picture only after three later ones
+  have been handed in. Two readers on the same stream, the same pictures matched by hash (426 of 426): the
+  four-thread reader got each picture 112 ms later (5 % 105, 95 % 120) than a one-thread reader. The capture
+  now asks for one thread (`cameras.DECODER_THREADS`); the `flags;low_delay` capture option never reached
+  the decoder, because OpenCV 4.10 gives those options to the demuxer only. That left
+  240 - 112 = 128 ms.
+- **Another 37 ms (2026-12-16).** FFmpeg's H.265 parser holds each picture until the next one starts;
+  GStreamer passes it on at the last packet of the picture. Side by side on drone 1, the same pictures
+  matched by their picture-to-picture changes (619): GStreamer 37.2 ms earlier (5 % 38.6, 95 % 34.2).
+  `deploy/config.siyi_a8.yaml` therefore uses GStreamer. The sums give 128 - 37 = 91 ms, which the next
+  measurement showed to be too low. What is left is mostly the camera's own delay. The stream has no B
+  pictures (`has_b_frames=0`, I and P only), and the Pi 5's hardware H.265 decoder opens this stream (`ffmpeg -hwaccel drm`, 0.3 s of CPU for
+  6 s of video against 1.9 s in software), but decode time is not where the delay is.
+- **Measured with the light in the shipped configuration on 2026-12-16** (GStreamer, `buffer-mode=none`,
+  `--screen --aim-view`, an external 60 Hz monitor, commands over Wi-Fi with about 5 % packet loss and some
+  slow packets; no detector running): 300 of 300 switches seen, switch to arrival median 177 ms (5 % 136,
+  95 % 218), **157 ms, 1-sigma 27 ms** with the monitor's delay in it. Less 10..40 ms for the monitor (an
+  estimate, not measured) that is 117..147 ms, and the configuration carries the middle, **132 ms**. Why the
+  sums gave 91 is not known: the two measurements disagree by about 40 ms, so 132 ms is an
+  estimate, not a settled figure. An LED (`--gpio`) removes the monitor and the Wi-Fi from the figure.
+
+## Standalone preview and video out
+
+For testing the AI app **without the swarm node**: the camera, the detector, the detections drawn on the
+picture, and the picture sent out as video. Plan rows H1-H4 of
+[docs/camera-integration-2026-12-16.md](docs/camera-integration-2026-12-16.md) §4. Built on the laptop with
+fakes, then **run on drone 1 on 2026-12-15** (what was measured and what was not: the lists at the end).
+
+```
+python -m swarm_payload.preview --config deploy/config.siyi_a8.yaml               # until Ctrl-C
+python -m swarm_payload.preview --config deploy/config.siyi_a8.yaml --seconds 60
+python -m swarm_payload.preview --config deploy/config.siyi_a8.yaml --no-detector  # the camera's picture only
+```
+
+It needs no token and no node, publishes nothing, writes no status file and opens no listener. It prints one
+line a second and a JSON summary at the end:
+
+```
+preview t=   3s cam 24.9 fps det 24.9 fps detections 13 drops 32 enc-restarts 0 | ms capture>det-in 0.1 detector 0.0 overlay 0.55 hand-off 0.052
+```
+
+- `cam` and `det`: frames read and frames the detector finished, per second. `detections`: boxes drawn in
+  that second. `drops`: frames video out did not encode, in total (see below; with a camera faster than
+  `video_out.fps` most of these are the rate cap, not a fault). `enc-restarts`: encoder processes replaced.
+- Latency per frame, mean over the second, in ms: capture to the detector's input, the detector, the
+  overlay, the hand-off to video out. **With an RTSP camera the capture time is the arrival minus the
+  declared `latency_ms`, so `capture>det-in` contains that number, which is still a placeholder.** The
+  summary gives `declared_latency_ms` beside it, and `queue_wait_ms` (arrival to detector input) is measured.
+- Exit status: 0 after a run that showed frames; 3 when the camera never delivered a frame (after
+  `--first-frame-timeout`, default 15 s), with one line on stderr saying why; 2 for a bad configuration;
+  1 when a worker did not stop.
+
+**What it reuses.** The service's own frame sources and detectors, `CameraStage` and `DetectorStage` (the
+reopen and backoff rules), the frame queue, health counters and latency histograms. The detector stage runs
+unchanged, with a counter where the Publisher is. Repeated from the service: the worker loop, and the three
+checks that decide which detections are reported (valid box, mapped label, `reports.min_confidence`), so
+the boxes drawn are the ones the service would report; the rest are counted (`detections_not_reported`).
+A detector that is off, cannot open or fails still gives a picture, marked `NO DETECTOR`.
+
+**The overlay** (`overlay.py`): each detection's box, class and confidence on the frame it was detected in;
+red, blue and yellow target pads in their own colours. The header line carries the frame number and age.
+Its bar turns red with `NO DETECTOR` (no detector looked at this frame) or `STALE` (older than 1 s; when no
+new frame comes the last one is sent again each second with its real age). A picture frozen after it left
+the Pi (a dead encoder or link) cannot be marked: there the frame number stops counting.
+
+**Video out** (`videoout.py`, `video_out:` in the config, off by default):
+
+```yaml
+video_out:
+  enabled: true
+  sink: rtsp                     # rtsp | file | udp
+  url: rtsp://127.0.0.1:8554/ai  # loopback only, no credentials
+  # udp_target: 192.168.144.30:5600   # sink: udp: the one ground station (IPv4 unicast, port 1024..65535)
+  # path: /var/tmp/ai.ts         # sink: file: an absolute .ts or .mp4 path (bench)
+  width: 1280                    # 64..1920, even
+  height: 720                    # 64..1080, even
+  fps: 15                        # 5..30
+  bitrate_kbps: 2000             # 300..6000
+  overlay: true                  # false: the camera's picture as it came
+  max_file_mb: 512               # sink: file: a file stops at this size; at most 8 files a run
+```
+
+- The encoder is an `ffmpeg` child process (software x264, `ultrafast`, `zerolatency`, a keyframe every
+  second; the Pi 5 has no hardware H.264 encoder), at `nice 10`, fed raw frames on its stdin.
+- **Video can never slow detection.** The hand-off is one slot: a frame not yet taken when the next comes
+  is replaced and counted (`dropped`). A slow encoder shows fewer frames; a hung one (no byte accepted for
+  5 s) is killed; one that exits or cannot start is restarted after 1, 2, 4 ... 30 s. `close` is bounded
+  (5.5 s). Counters are in the summary under `video_out`.
+- **`sink: udp`** sends MPEG-TS straight to one ground station, with no server on the Pi: the path used on
+  drone 1 over the SIYI HM30. On the laptop: `ffplay -fflags nobuffer -flags low_delay -framedrop
+  udp://192.168.144.30:5600` (about a second of decoder errors until the first key picture is normal).
+  The HM30 loses bursts: 950 datagrams sent evenly at 2 and at 4 Mbit/s all arrived, the same 2 Mbit/s sent
+  in bursts of 60 lost 17.5 %, and a viewer then never decoded a frame. So this sink paces its datagrams at
+  1.5 x the video bitrate (two at most at once), uses a quarter-second rate buffer and repeats the stream
+  headers with every key picture. After that: 2233 datagrams in 12 s, no continuity break.
+- **The viewer for a demo** is `python3 tools/demo_video.py` on the ground laptop (`--fullscreen` for a
+  projector; `--bind`, `--port`, `--stale-seconds`, `--title`). It listens on the port itself and feeds a
+  low-delay ffplay window, so it knows when the stream stops: after 2 s of silence the picture is replaced
+  by a red NO VIDEO card (a bare ffplay keeps the last frame on screen, which looks live), and the picture
+  returns when the stream does. It refuses to start while another viewer holds the port, and closing the
+  window stops it. Checked on 2026-12-15 with a local test stream and the real ffplay: card 1.9 s after the
+  stream stopped, picture 0.15 s after it returned, twice. The player studies only the first 32 kB of
+  the stream: first picture 1.5 s after the stream starts (7.9 s before), then at most about 0.75 s from encoder to
+  screen (measured on the laptop, 2026-12-16, the measuring itself included). The delay over the HM30 is not measured.
+- The block is checked whenever it is written. The **service** (`python -m swarm_payload`) sends video the
+  same way when the block is enabled (`deploy/install.sh --video`, drone 1 only:
+  [Drone 1 and the others](#drone-1-the-demo-drone-and-the-others)); that path has run on a laptop with a
+  fake sink only. The design's two-process shape (`design/video-output` branch) and `LOCKED` are not built.
+- `camera.width` and `camera.height` must be the frames' real size (a frame of another size is counted
+  in `bad_frames` and not sent); `video_out` scales to its own size.
+
+**The RTSP server.** `deploy/mediamtx.swarm-payload.yml` and `deploy/swarm-payload-mediamtx.service` (neither
+installed by `deploy/install.sh`; MediaMTX is not downloaded by anything here). RTSP only, one path `ai`,
+published from loopback only, read from `192.168.144.0/24` only. It listens on every interface, port 8554
+(one marked line in the file says why it is not bound to `192.168.144.50` alone); the unit's
+`IPAddressAllow` lets in only loopback and `192.168.144.0/24`.
+
+**The address plan** (the demo drone, as wired on drone 1 since 2026-12-15): the Pi, the camera and the HM30
+air unit on one small Ethernet switch, everything in `192.168.144.0/24`.
+
+| What | Address | Where |
+|---|---|---|
+| SIYI A8 mini | `192.168.144.25` (factory; this firmware cannot change it) | the switch |
+| The Pi | `192.168.144.50` | built-in Ethernet port, to the switch |
+| HM30 air / ground unit | `192.168.144.11` / `.12` | SIYI's own; the air unit on the switch |
+| Ground laptop | `192.168.144.30` | the HM30 ground unit's Ethernet; receives `udp://192.168.144.30:5600` |
+
+A USB Ethernet adapter for the HM30 (the first wiring) was dropped: with it attached the swarm radio lost
+most of its packets and the Pi's supply dipped. swarm-orchestrator sets the addresses
+(`deployment/pi-network.sh setup --switch`) and records the tests (`docs/operations/network-addresses.md`).
+This repository does not set addresses or routes.
+
+**Measured on drone 1, 2026-12-15** (Pi 5, Hailo-8, `targets_rgb_640`, the A8 at 1280x720 H.265, video out
+1280x720 H.264 15 fps 2000 kbit/s to the laptop over the HM30, the node and the VIO running):
+
+- 10 minutes: camera and detector 25 fps to the end, detector 12.5 ms a frame, overlay 2.4 ms, no encoder
+  restart, clean exit; the swarm radio sent 3344 of 3344 packets.
+- CPU: 26 % of the Pi in all (4 cores); the preview 50 % of one core, `ffmpeg` 19 %. 56..59 degrees C.
+- **Power: the Pi must have a supply that holds 5 V under this load.** On the drone's BEC and cable the
+  Hailo alone gave 6 under-voltage events in 5 minutes and the full chain switched the Pi off 3 times in 5
+  runs; on a 3 A wall supply, none in 10 minutes. Recorded in swarm-orchestrator
+  (`docs/operations/network-addresses.md`, P8). Not fixed on the drone yet.
+- A sudden power loss left a just-copied config file full of NUL bytes: copy, then `sync`.
+- Detection on a red sheet hanging over a chair, seen from the side: boxed in 38 of 672 frames at 51..56 %,
+  and a small yellow label on the airframe boxed as "yellow" at 81..88 % throughout. Not a fair test of the
+  model (not a flat target pad seen from above), but it shows the need for the tracker and the colour
+  check (plan T3, T4).
+
+**Not verified** (owner rule: say what is not proven):
+
+- **MediaMTX and `sink: rtsp` have never run anywhere** (MediaMTX is not installed; the demo uses
+  `sink: udp`). `ffmpeg` and `python3-hailort` 4.23.0-1 were installed on drone 1 by hand (the three Hailo
+  packages are held); `deploy/host-setup.sh` now does this and has not run on a Pi.
+- Only on drone 1, on the bench, with the Pi on a wall supply. Not in flight, not on battery for longer
+  than a few minutes, not on drones 2-6.
+- The Hailo driver logs 24 kernel warnings at each start (`find_vma` from `hailo_vdma_buffer_map`, driver
+  4.23.0 on kernel 6.18.65). Nothing failed with them in these runs; not explained.
+- `deploy/mediamtx.swarm-payload.yml` was written without a MediaMTX to load it (names as of MediaMTX 1.9
+  and later; MediaMTX refuses a name it does not know, at start). The unit passed `systemd-analyze verify`
+  on a laptop except for the missing binary; `/opt/mediamtx/mediamtx` is an assumed place.
+- `deploy/config.siyi_a8.yaml`: the mount is the nominal -40 degrees, not a calibration; the latency and its
+  sigma are the ones measured with `--screen` (above); 25 fps measured while the camera's setting says 30;
+  `transport: udp` is untested. As shipped its `video_out` is off: for a preview with video, run
+  `python -m swarm_payload.provision video --config <a copy> --target 192.168.144.30:5600` on a copy.
+- Not measured: glass-to-glass delay, the HM30 link at range or in flight.
+- The preview is meant to be run by hand, outside the unit. It ignores the `gimbal:` section (it never
+  points the gimbal: use `deploy/gimbal.sh`).
 
 ## Development and tests
 
@@ -273,12 +995,12 @@ run on hardware yet; simulation results count as "not proven".
 
 | # | Next | Depends on | Proof needed | Status |
 |---|---|---|---|---|
-| P1 | Merge `fix/small-gaps-2026-12-09` (= `feat/landing-stream-client`, 41c93ff: bounded camera close, landing stream client, bench T2 tools) into `main` | review | - | merged (70d59f7, pull request #1) |
+| P1 | Merge `fix/small-gaps-2026-12-09` (= `feat/landing-stream-client`, 41c93ff: bounded camera close, landing stream client, bench T2 tools) into `main` | review | - | partly merged (70d59f7, pull request #1): the landing stream client and the T2 tools (51976d5, 41c93ff) are not in `main`, only on `feat/landing-stream-client` and `fix/small-gaps-2026-12-09` (checked 2026-12-16) |
 | P2 | Run on a drone's Pi: bench-pi T1, T3, T5-T9 beside the node and VIO; the 2-minute `camera_timing.source` check | the node's API v2 on that Pi (orchestrator demo base, backlog B179) | the tests' pass criteria; CPU and temperature in budget | not run |
 | P3 | Real pads: `targets_rgb_640` (red, blue, yellow) on real coloured pads from search height and on the glide; per-colour range and false-colour rate; subjects mapped to the mission | P2, real pads | correct colour at the planned search height on recorded real frames, then in flight in shadow | not measured |
-| P4 | LOCKED (`GET /api/v2/tasks/me`) and the overlay in a separate video process, file sink first (design: `docs/design/video-output.md` on branch `design/video-output`) | P2 | bench recording with LOCKED on the assigned pad; report rate and latency unchanged with video on vs off | design only |
+| P4 | LOCKED (`GET /api/v2/tasks/me`) and the overlay in a separate video process, file sink first (design: `docs/design/video-output.md` on branch `design/video-output`) | P2 | bench recording with LOCKED on the assigned target pad; report rate and latency unchanged with video on vs off | overlay and an encoder child process built; run on drone 1 in the standalone preview (2026-12-15); video from the service built the same day (laptop tests only, not run on a drone); LOCKED not built |
 | P5 | SIYI HM30 sink (RTSP on the SIYI interface only) and the C2 video panel | P4, the HM30 fitted (band not verified) | live at the C2; swarm-radio loss unchanged with video on | not started |
-| P6 | (B) Landing stream client on hardware | orchestrator B81 re-port | one landing on a real pad | client built (P1 branch), no hardware |
+| P6 | (B) Landing stream client on hardware | orchestrator B81 re-port | one landing on a real pad | client built (P1 branch, not merged), no hardware. The standoff (A) has its own client since 2026-12-16 ("Guidance stream"); a drone takes one stream, so the two must become one before B |
 | P7 | After the demo: bench T2 (LED readout), frame recorder, `target_sighting.v1` (owner decision) | - | - | later |
 
 ## Plans and backlog
