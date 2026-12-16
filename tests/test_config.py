@@ -132,6 +132,15 @@ def test_the_gimbal_modes_are_the_cameras_own() -> None:
     assert (siyi.PITCH_MIN_DEG, siyi.PITCH_MAX_DEG) == (-90.0, 25.0)  # the range config.py checks pitch_deg against
 
 
+def test_the_gimbal_angle_check_is_warn_unless_set_and_bounded() -> None:
+    section = {"mode": "fpv", "pitch_deg": 0}
+    gimbal = make_config(gimbal=section).gimbal
+    assert gimbal is not None and (gimbal.angle_check, gimbal.angle_tolerance_deg) == ("warn", 5.0)
+    for bad in ({"angle_check": "maybe"}, {"angle_tolerance_deg": 1}, {"angle_tolerance_deg": 45}):
+        with pytest.raises(ConfigError):
+            make_config(gimbal={**section, **bad})
+
+
 GIMBAL = {"mode": "fpv", "pitch_deg": 0}
 
 

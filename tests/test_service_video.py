@@ -142,3 +142,23 @@ def test_a_camera_that_goes_quiet_has_its_last_picture_repeated_by_the_superviso
     app.feed._last_shown_ns -= 2_000_000_000  # two quiet seconds
     app.supervise_once()
     assert len(sink.images) == 2
+
+
+def test_the_header_shows_the_rate_the_detector_works_at(node: ScriptedNode, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = App(config(node, enabled=True), token="t", video=Sink())
+    assert app.feed is not None
+    notes: list[str] = []
+    real = app.feed.show
+
+    def show(frame: Frame, detections: Any, looked: bool, note: str = "") -> Any:
+        notes.append(note)
+        return real(frame, detections, looked, note)
+
+    monkeypatch.setattr(app.feed, "show", show)
+    start = app.now_ns()
+    for i in range(60):
+        step = 40_000_000 if i < 30 else 100_000_000  # 25 a second, then 10 a second
+        start += step
+        image = np.full((H, W, 3), 32, dtype=np.uint8)
+        app._show(Frame(i, start, start, "arrival", W, H, image), [], True, start, start)
+    assert notes[0] == "" and notes[29] == "25 fps" and notes[-1] == "10 fps"

@@ -9,12 +9,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from conftest import ScriptedNode, make_config
+from conftest import ScriptedNode, make_config, problem
 from test_app import wait_for
 from test_siyi import FakeCamera, Gimbal, Handler, camera_factory  # noqa: F401  (camera_factory is a fixture)
 
 from swarm_payload import siyi
-from swarm_payload.app import App
+from swarm_payload.app import App, airframe_reader
+from swarm_payload.node import NodeApi
 from swarm_payload.siyi import Frame
 
 
@@ -43,6 +44,7 @@ def test_the_service_points_the_gimbal_at_start_and_reports_it_ready(
         written = json.loads(status.read_text())["gimbal"]
         assert written["state"] == "confirmed" and written["mode"] == "fpv" and written["pitch_wanted_deg"] == 0
         assert written["pitch_judged"] is False
+        assert written["angle"] == "unjudged"  # this node's pose carries no angles
     finally:
         assert app.shutdown()
     assert "gimbal" in app.threads and not app.threads["gimbal"].is_alive()
@@ -101,3 +103,14 @@ def test_a_reopened_camera_stream_is_what_the_keeper_watches(
         assert len(camera.sent(siyi.CMD_SET_ANGLES)) == 2
     finally:
         assert app.shutdown()
+
+
+def test_the_airframe_reader_takes_the_nodes_attitude_and_nothing_invalid(node: ScriptedNode) -> None:
+    read = airframe_reader(NodeApi.connect(node.url, "t", 1.0, 10.0))
+    good = {"valid": True, "roll_deg": 1.5, "pitch_deg": -4.5}
+    for attitude, expected in ((good, (1.5, -4.5)), ({**good, "valid": False}, None), (None, None),
+                               ({**good, "pitch_deg": None}, None), ({"valid": True}, None)):
+        node.defaults[("GET", "/api/v2/pose")] = (200, {"attitude": attitude}, {})
+        assert read(1_000_000_000) == expected
+    node.defaults[("GET", "/api/v2/pose")] = problem(503, "no-pose")
+    assert read(1_000_000_000) is None

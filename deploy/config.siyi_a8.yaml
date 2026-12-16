@@ -117,6 +117,11 @@ gimbal:
   retries: 2
   settle_s: 5                          # the bound on each wait (mode read-back, gimbal still)
   recheck_s: 30                        # 0: only at start and after a stream reopen
+  # The angle against the drone's own tilt (the node's attitude), which catches another controller moving the
+  # camera. warn: log, and point it again (3 times at most). enforce: no sightings until it is right.
+  # Stays warn until the comparison has been seen right on the drone (README, "Not verified").
+  angle_check: warn
+  angle_tolerance_deg: 5
 
 # The picture with the detections drawn on it, sent as MPEG-TS over UDP to one ground station (README "Video
 # out"). OFF here: only drone 1 carries the SIYI HM30. `deploy/install.sh --video IP[:PORT]` turns it on and

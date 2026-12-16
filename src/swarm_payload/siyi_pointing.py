@@ -16,6 +16,7 @@ lines (the service passes none).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -54,6 +55,14 @@ class Pointing:
     attitude: Attitude  # the last read-back
     pitch_judged: bool  # False in fpv: the reading is against the horizon, the command against the airframe
     settled: bool  # the gimbal was seen still (STILL_READS reads in a row) before the last read-back
+
+
+def expected_pitch_deg(camera_pitch_deg: float, roll_deg: float, pitch_deg: float) -> float:
+    """What a camera fixed to the airframe (fpv, yaw 0) at `camera_pitch_deg` should read against the horizon
+    with the airframe at this roll and pitch (Z-Y-X, nose up positive): the elevation of its optical axis."""
+    camera, roll, pitch = (math.radians(a) for a in (camera_pitch_deg, roll_deg, pitch_deg))
+    up = math.sin(pitch) * math.cos(camera) + math.cos(roll) * math.cos(pitch) * math.sin(camera)
+    return math.degrees(math.asin(max(-1.0, min(1.0, up))))
 
 
 def wait_still(client: SiyiClient, deadline: float, clock: Clock, sleep: Sleep) -> bool:

@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+import pytest
 from conftest import FakeClock, make_config
 from test_siyi import FakeCamera, Gimbal, Handler, camera_factory  # noqa: F401  (camera_factory is a fixture)
 
@@ -17,6 +18,7 @@ from swarm_payload.gimbal import GimbalKeeper, SightingGate
 from swarm_payload.health import Health
 from swarm_payload.model import Detection, Sighting
 from swarm_payload.siyi import Frame
+from swarm_payload.siyi_pointing import expected_pitch_deg
 
 FOLLOW, FPV = 1, 2
 
@@ -34,8 +36,14 @@ class Rig:
         self.health = Health(self.clock.seconds)
         self.stop = threading.Event()
         self.generation = 0
+        self.airframe: tuple[float, float] | None = (0.0, 0.0)  # what the node answers: roll, pitch
+        self.asked: list[float] = []  # how old the instant was when the node was asked for it
         self.keeper = GimbalKeeper(self.cfg, self.health, self.stop, self.clock, sleep=self.clock.advance,
-                                   disturbed=lambda: self.generation)
+                                   disturbed=lambda: self.generation, airframe=self._airframe)
+
+    def _airframe(self, mono_ns: int) -> tuple[float, float] | None:
+        self.asked.append((self.clock() - mono_ns) / 1e9)
+        return self.airframe
 
     def reasons(self) -> dict[str, str]:
         reasons: dict[str, str] = self.health.snapshot()["reasons"]
@@ -215,6 +223,131 @@ def test_a_stop_during_the_procedure_abandons_it_at_the_next_wait(
     assert rig.keeper.step() is False
     assert rig.clock.seconds() - 1000.0 < 1.0 and rig.health.counters["gimbal-failed"] == 0
     rig.keeper.close()
+
+
+# -- the angle against the airframe's own tilt ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("camera", "roll", "pitch", "expected"), [
+    (-40, 0, 0, -40.0), (-40, 0, -4.5, -44.5), (-40, 0, 10, -30.0),  # nose down: the camera reads further down
+    (-40, 10, 0, -39.3), (-40, -10, 0, -39.3), (0, 30, 0, 0.0), (-90, 0, 10, -80.0)])
+def test_the_expected_reading_follows_the_airframe(camera: float, roll: float, pitch: float, expected: float) -> None:
+    assert expected_pitch_deg(camera, roll, pitch) == pytest.approx(expected, abs=0.05)
+
+
+def test_a_tilting_drone_is_no_angle_fault(camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    gimbal = Gimbal()
+    rig = Rig(camera_factory(gimbal), angle_check="enforce")
+    gimbal.tilt, rig.airframe = -4.5, (0.0, -4.5)  # as on its gear
+    rig.keeper.step()
+    for tilt in (-15.0, 12.0, 0.0):
+        gimbal.tilt, rig.airframe = tilt, (0.0, tilt)
+        rig.clock.advance(30.1)
+        rig.keeper.step()
+        status = rig.keeper.status()
+        assert (status["angle"], status["angle_expected_deg"]) == ("ok", -40 + tilt)
+    assert rig.reasons() == {} and rig.health.counters["gimbal-rechecks"] == 3
+    assert min(rig.asked) >= 0.4  # the node interpolates between samples: it is asked about the past only
+
+
+def test_a_camera_moved_without_a_mode_change_is_not_vouched_for_and_is_pointed_again(
+        camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    gimbal = Gimbal()
+    camera = camera_factory(gimbal)
+    rig = Rig(camera, angle_check="enforce")
+    rig.keeper.step()
+    gimbal.pitch = -20.0  # the flight controller's mount driver or the pilot's RC: still fpv
+    rig.clock.advance(30.1)
+    rig.keeper.step()
+    assert "reads pitch -20.0 deg, -40.0 expected" in rig.reasons()["gimbal"]
+    assert not rig.keeper.confirmed_at(rig.clock())
+    rig.keeper.step()
+    assert gimbal.pitch == -40.0 and rig.reasons() == {} and rig.keeper.status()["angle"] == "ok"
+
+
+def test_a_camera_held_away_by_another_controller_stays_unconfirmed(
+        camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    gimbal = Gimbal()
+    rig = Rig(camera_factory(gimbal), angle_check="enforce")
+    gimbal.tilt = 20.0  # whatever is commanded, it ends 20 degrees away, with a level airframe
+    rig.keeper.step()
+    assert set(rig.reasons()) == {"starting:gimbal", "gimbal"} and not rig.keeper.confirmed_at(rig.clock())
+
+
+def test_a_camera_pushed_level_after_power_up_is_pointed_again_within_seconds(
+        camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    """Drone 1, 2026-12-16: the angle was taken and read back, then the camera stood near level (it had been
+    pushed by hand) and `warn` only reported it. With the shipped settings (`warn`, 30 s)."""
+    gimbal = Gimbal()
+    rig = Rig(camera_factory(gimbal), recheck_s=30)
+    rig.keeper.step()
+    assert rig.keeper.status()["state"] == "confirmed"
+    gimbal.pitch = 0.0
+    rig.clock.advance(5.1)
+    rig.keeper.step()
+    assert "reads pitch +0.0 deg, -40.0 expected" in rig.reasons()["gimbal"]
+    assert not rig.keeper.confirmed_at(rig.clock())  # no bearings from a camera at another angle
+    rig.keeper.step()
+    assert gimbal.pitch == -40.0 and rig.reasons() == {} and rig.keeper.status()["angle"] == "ok"
+    assert rig.health.counters["gimbal-angle-repointed"] == 1
+
+
+def test_the_rechecks_slow_down_once_the_angle_has_held(
+        camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    rig = Rig(camera_factory(Gimbal()), recheck_s=30)
+    rig.keeper.step()
+    for _ in range(12):
+        rig.clock.advance(5.1)
+        assert rig.keeper.step() is True
+    rig.clock.advance(5.1)
+    assert rig.keeper.step() is False
+    rig.clock.advance(25)
+    assert rig.keeper.step() is True
+
+
+def test_warn_points_again_a_bounded_number_of_times_then_only_reports(
+        camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    gimbal = Gimbal()
+    camera = camera_factory(gimbal)
+    rig = Rig(camera)  # the default
+    rig.keeper.step()
+    gimbal.tilt = 20.0  # it reads 20 degrees off whatever is commanded: a wrong airframe angle, say
+    for _ in range(20):
+        rig.clock.advance(30.1)
+        rig.keeper.step()
+    status = rig.keeper.status()
+    assert (status["angle"], status["angle_read_deg"], status["angle_expected_deg"]) == ("off", -20.0, -40.0)
+    assert status["state"] == "confirmed" and rig.reasons() == {} and rig.keeper.confirmed_at(rig.clock())
+    assert rig.health.counters["gimbal-angle-repointed"] == 3 and len(camera.sent(siyi.CMD_SET_ANGLES)) == 4
+
+
+def test_one_odd_reading_is_no_verdict(camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    gimbal = Gimbal()
+    rig = Rig(camera_factory(gimbal), angle_check="enforce")
+    rig.keeper.step()
+    gimbal.tilt = 20.0
+    answers = iter([(0.0, 0.0)])
+
+    def airframe(_: int) -> tuple[float, float]:
+        answer = next(answers, (0.0, 20.0))  # the second reading agrees with the airframe again
+        return answer
+
+    rig.keeper._airframe = airframe
+    rig.clock.advance(30.1)
+    rig.keeper.step()
+    assert rig.keeper.status()["angle"] == "ok" and rig.reasons() == {}
+
+
+@pytest.mark.parametrize("airframe", [None, (25.0, 0.0)])
+def test_an_angle_that_cannot_be_judged_does_not_stop_the_detection(
+        airframe: tuple[float, float] | None,
+        camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    gimbal = Gimbal()
+    rig = Rig(camera_factory(gimbal), angle_check="enforce")
+    rig.airframe = airframe  # no attitude from the node, or banked further than is judged
+    rig.keeper.step()
+    assert rig.keeper.status()["angle"] == "unjudged" and rig.reasons() == {}
+    assert rig.keeper.confirmed_at(rig.clock())
 
 
 # -- the gate ------------------------------------------------------------------------------------------

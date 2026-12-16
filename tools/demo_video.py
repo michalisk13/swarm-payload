@@ -2,15 +2,17 @@
 """Ground laptop: show the AI-processed video that drone 1 sends over the HM30, and keep showing it.
 
 The Pi sends MPEG-TS over UDP (`sink: udp` in the app's config). This listens on the port itself, passes
-every datagram on to a low-delay ffplay window over loopback, and replaces the picture with a red
-NO VIDEO card as soon as the stream has been silent for --stale-seconds: a frozen last frame must never
-be taken for live video. When the stream returns, the picture returns.
+every datagram on over loopback to a player window that shows each picture as it arrives, and replaces the
+picture with a red NO VIDEO card as soon as the stream has been silent for --stale-seconds: a frozen last
+frame must never be taken for live video. When the stream returns, the picture returns.
 
     python3 tools/demo_video.py                     # 192.168.144.30:5600, a window
     python3 tools/demo_video.py --fullscreen        # for the projector
 
-Stop it with Ctrl-C, or by closing the window (q or Esc in it). It stops only the windows it opened,
-and refuses to start when another program holds the port. Standard library and ffplay only.
+A window that ends by itself is opened again within a second: the demo must not lose its picture to a player
+that crashed. ffmpeg ends the same way when it fails and when its window is closed, so closing the window once
+opens it again too: **stop with Ctrl-C, or close the window twice within 5 s**. It stops only the windows it opened,
+and refuses to start when another program holds the port. Standard library, ffmpeg and ffplay only.
 """
 
 from __future__ import annotations
@@ -31,6 +33,8 @@ FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 # One MPEG-TS datagram from the app is 1316 bytes (7 packets); anything larger is not our stream.
 MAX_DATAGRAM = 2048
 POLL_S = 0.1
+REOPEN_S = 1.0  # a window that ended is opened again this long after it was last opened, never faster
+CLOSE_AGAIN_S = 5.0  # the reopened window closed within this: the operator means it
 TITLE_RE = re.compile(r"[A-Za-z0-9 ._-]{1,60}")
 
 Spawn = Callable[[Sequence[str]], "subprocess.Popen[bytes]"]
@@ -53,16 +57,21 @@ def window_args(ffplay: str, title: str, fullscreen: bool) -> list[str]:
     return [*argv, "-fs"] if fullscreen else argv
 
 
-def player_argv(ffplay: str, title: str, fullscreen: bool, port: int) -> list[str]:
-    # The player reads UDP, not a pipe. A pipe pushes back: the player shows pictures at the stream's own
+def player_argv(ffmpeg: str, title: str, fullscreen: bool, port: int) -> list[str]:
+    # ffmpeg's SDL window, not ffplay: ffplay shows pictures at the stream's own clock and waits for each one's
+    # time, so whatever queued up once stays as delay for good. Here every picture is shown as it is decoded.
+    # On one live stream, side by side (drone 1 over the HM30, 2026-12-16): 6 to 13 pictures ahead, 0.25-0.5 s.
+    # The player reads UDP, not a pipe. A pipe pushes back: ffplay showed pictures at the stream's own
     # clock, the camera's clock runs a little fast, the backlog grows until the pipe is full, and the
     # picture then freezes with the stream still arriving (seen on the HM30 stream after 12 minutes,
     # 2026-12-15). Over UDP the player's receive buffer drops what it cannot take (overrun_nonfatal), as
     # a bare `ffplay udp://...` does, which ran for hours.
-    # probesize/analyzeduration: by default ffplay studies the stream for seconds before it shows anything:
+    # probesize/analyzeduration: by default the player studies the stream for seconds before it shows anything:
     # the first picture came 7.9 s after the stream, at every reconnect; with these 1.5 s (laptop, 2026-12-16).
-    return [*window_args(ffplay, title, fullscreen), "-fflags", "nobuffer", "-flags", "low_delay",
-            "-framedrop", "-probesize", "32768", "-analyzeduration", "0", f"udp://127.0.0.1:{port}?overrun_nonfatal=1"]
+    return [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "fatal", "-fflags", "nobuffer", "-flags", "low_delay",
+            "-probesize", "32768", "-analyzeduration", "0", "-i", f"udp://127.0.0.1:{port}?overrun_nonfatal=1",
+            "-an", "-vsync", "passthrough", "-pix_fmt", "yuv420p",
+            *(("-window_fullscreen", "1") if fullscreen else ()), "-f", "sdl2", title]
 
 
 def card_argv(ffplay: str, title: str, fullscreen: bool, font: Path = FONT) -> list[str]:
@@ -79,10 +88,11 @@ def card_argv(ffplay: str, title: str, fullscreen: bool, font: Path = FONT) -> l
 class Viewer:
     """Owns the socket and at most one window: the card (no video) or the player (video)."""
 
-    def __init__(self, sock: socket.socket, *, ffplay: str, title: str, fullscreen: bool, stale_s: float,
+    def __init__(self, sock: socket.socket, *, ffplay: str, ffmpeg: str, title: str, fullscreen: bool, stale_s: float,
                  spawn: Spawn = _spawn, clock: Callable[[], float] = time.monotonic,
                  log: Callable[[str], None] = print, player_port: Callable[[], int] = free_loopback_port) -> None:
-        self._sock, self._ffplay, self._title, self._fullscreen = sock, ffplay, title, fullscreen
+        self._sock, self._title, self._fullscreen = sock, title, fullscreen
+        self._ffplay, self._ffmpeg = ffplay, ffmpeg
         self._stale_s, self._spawn, self._clock, self._log = stale_s, spawn, clock, log
         self._player_port = player_port
         self._forward = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -91,6 +101,8 @@ class Viewer:
         self._window: subprocess.Popen[bytes] | None = None
         self._playing = False
         self._last_data = 0.0
+        self._opened_at = 0.0
+        self._reopened_at: float | None = None  # when a window that had ended was opened again
         self.stopping = False
         sock.settimeout(POLL_S)
 
@@ -110,20 +122,37 @@ class Viewer:
         self._close_window()
         self._playing = False
         self._window = self._spawn(card_argv(self._ffplay, self._title, self._fullscreen))
+        self._opened_at = self._clock()
         self._log(f"NO VIDEO, waiting ({time.strftime('%H:%M:%S')})")
 
     def _show_player(self) -> None:
         self._close_window()
         self._playing = True
         self._to = ("127.0.0.1", self._player_port())
-        self._window = self._spawn(player_argv(self._ffplay, self._title, self._fullscreen, self._to[1]))
+        self._window = self._spawn(player_argv(self._ffmpeg, self._title, self._fullscreen, self._to[1]))
+        self._opened_at = self._clock()
         self._log(f"video ({time.strftime('%H:%M:%S')})")
 
+    def _ended(self, code: int) -> bool:
+        """The window ended without us. True when the operator closed it for good; else it is to be opened again.
+
+        A signal (negative) is always a crash. Anything else may be the window's close button: the second time
+        within CLOSE_AGAIN_S it is."""
+        now = self._clock()
+        if code >= 0 and self._reopened_at is not None and now - self._reopened_at < CLOSE_AGAIN_S:
+            return True
+        self._log(f"the window ended (code {code}): opening it again; close it again within {CLOSE_AGAIN_S:g} s, "
+                  "or press Ctrl-C, to stop")
+        self._window = None
+        return False
+
     def step(self) -> bool:
-        """One poll. False when the operator closed the window: the viewer should stop."""
-        assert self._window is not None
-        if self._window.poll() is not None:
+        """One poll. False when the operator closed the window for good: the viewer should stop."""
+        if self._window is not None and (code := self._window.poll()) is not None and self._ended(code):
             return False
+        if self._window is None and self._clock() - self._opened_at >= REOPEN_S:
+            self._reopened_at = self._clock()
+            self._show_player() if self._playing else self._show_card()
         try:
             data = self._sock.recv(MAX_DATAGRAM)
         except TimeoutError:
@@ -159,6 +188,7 @@ def parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--title", default="Drone 1 - AI video over HM30")
     parser.add_argument("--fullscreen", action="store_true")
     parser.add_argument("--ffplay", default="ffplay", help=argparse.SUPPRESS)
+    parser.add_argument("--ffmpeg", default="ffmpeg", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not 1024 <= args.port <= 65535:
         parser.error(f"--port must be 1024-65535, got {args.port}")
@@ -172,9 +202,10 @@ def parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse(argv)
-    if shutil.which(args.ffplay) is None:
-        print("demo-video: ffplay not found (sudo apt install ffmpeg)", file=sys.stderr)
-        return 2
+    for program in (args.ffplay, args.ffmpeg):
+        if shutil.which(program) is None:
+            print(f"demo-video: {program} not found (sudo apt install ffmpeg)", file=sys.stderr)
+            return 2
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         # Before any window opens: a second viewer on the same port would silently get nothing.
@@ -183,7 +214,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"demo-video: cannot listen on {args.bind}:{args.port}: {exc.strerror}. "
               "Close the other viewer first, or check the address is on this laptop.", file=sys.stderr)
         return 2
-    viewer = Viewer(sock, ffplay=args.ffplay, title=args.title, fullscreen=args.fullscreen,
+    viewer = Viewer(sock, ffplay=args.ffplay, ffmpeg=args.ffmpeg, title=args.title, fullscreen=args.fullscreen,
                     stale_s=args.stale_seconds, log=lambda text: print(f"demo-video: {text}", flush=True))
 
     def stop(_signum: int, _frame: object) -> None:

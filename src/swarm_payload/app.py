@@ -12,6 +12,8 @@ Optional parts, all off unless configured:
   sighting (counted `dropped:gimbal-unconfirmed`): a camera at another angle gives wrong bearings.
 - `video_out:` the picture with the detections drawn goes to video out (videofeed.py, videoout.py). It
   never slows detection and never changes readiness; its counters are in the status under `video_out`.
+- the detection log (detectionlog.py; on only as a systemd service, which gives it a directory): every picture's
+  boxes and times on the SD card, for the analysis after a flight. Its own thread; it never changes readiness.
 - `guidance:` every detected frame also goes to the node's local target stream, which a standoff is steered
   on (guidance_link.py): one slot, its own worker, readiness reasons `guidance:*`.
 
@@ -25,9 +27,11 @@ joins the workers, whose own threads release the camera and the accelerator.
 from __future__ import annotations
 
 import logging
+import math
 import secrets
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -35,15 +39,16 @@ from typing import Any
 from . import thermal
 from .cameras import make_source
 from .config import Config
+from .detectionlog import DetectionLog, default_directory
 from .detectors import make_detector
 from .framequeue import FrameQueue
-from .gimbal import GimbalKeeper, SightingGate
+from .gimbal import Airframe, GimbalKeeper, SightingGate
 from .guidance_link import GuidanceLink
 from .health import Health, sd_notify, write_status
 from .logs import log
 from .metrics import Metrics
 from .model import Detection, Detector, Frame, FrameSource
-from .node import NodeApi, TokenSource, load_token
+from .node import NodeApi, NodeError, TokenSource, load_token
 from .pipeline import CameraStage, DetectorStage, SightingSink
 from .publisher import NodeContext, Publisher
 from .siyi import SiyiClient
@@ -57,9 +62,32 @@ IDLE_S = 0.05
 HANG_WATCHED = ("camera", "detector", "publisher")
 # Workers that may sit in a bounded network wait longer than the join: daemons, so that a silent socket
 # never holds shutdown. They hold no device (the camera and the accelerator are the joined workers').
+FPS_WINDOW = 26  # pictures the header's frame rate is averaged over: one second at 25 fps
 DAEMON_WORKERS = ("watcher", "gimbal", "guidance")
 # The camera stage's counters that tick whenever the stream had to be opened again.
 CAMERA_REOPEN_COUNTERS = ("camera-open-failed", "camera-read-failed", "camera-stall-reopen")
+
+
+def airframe_reader(api: NodeApi) -> Airframe:
+    """The gimbal keeper's view of the node: the airframe's roll and pitch at an instant, None without a valid
+    one. Its own client (one per thread); a 401 takes a rotated token for the next time."""
+
+    def read(mono_ns: int) -> tuple[float, float] | None:
+        try:
+            attitude = api.pose_at(mono_ns).get("attitude")
+        except NodeError as error:
+            if error.problem.status == 401:
+                api.refresh_token()
+            return None
+        if not isinstance(attitude, dict) or not attitude.get("valid"):
+            return None
+        roll, pitch = attitude.get("roll_deg"), attitude.get("pitch_deg")
+        if not (isinstance(roll, int | float) and isinstance(pitch, int | float)
+                and math.isfinite(roll) and math.isfinite(pitch)):
+            return None
+        return float(roll), float(pitch)
+
+    return read
 
 
 class App:
@@ -97,7 +125,9 @@ class App:
         self.gimbal: GimbalKeeper | None = None
         if cfg.gimbal is not None:
             self.gimbal = GimbalKeeper(cfg.gimbal, self.health, self.stop, now_ns, connect=gimbal_connect,
-                                       disturbed=self._camera_reopens)
+                                       disturbed=self._camera_reopens,
+                                       airframe=airframe_reader(NodeApi.connect(
+                                           node.url, self.tokens, node.timeout_s, node.requests_per_s)))
             sink = SightingGate(self.publisher, self.gimbal, self.health)
         if video is None and cfg.video_out.enabled:
             video = VideoOut(cfg.video_out, cfg.camera.width, cfg.camera.height, now_ns=now_ns)
@@ -110,7 +140,16 @@ class App:
             backend = DetectorTap(backend, self.guidance.show, now_ns)  # inside the video's tap: it goes first
         if self.feed is not None:
             backend = DetectorTap(backend, self._show, now_ns)
+        directory = default_directory()
+        self.detection_log: DetectionLog | None = None
+        if directory is not None:
+            self.detection_log = DetectionLog(directory, {
+                "subjects": dict(cfg.reports.subjects), "min_confidence": cfg.reports.min_confidence,
+                "camera": cfg.camera.backend, "size": [cfg.camera.width, cfg.camera.height],
+                "gimbal": None if cfg.gimbal is None else [cfg.gimbal.mode, cfg.gimbal.pitch_deg]}, now_ns)
+            backend = DetectorTap(backend, self.detection_log.show, now_ns)
         self.detector = DetectorStage(backend, cfg, self.queue, sink, self.health, self.stop, now_ns, self.metrics)
+        self._shown_ns: deque[int] = deque(maxlen=FPS_WINDOW)  # the detector's thread only
         self.threads: dict[str, threading.Thread] = {}
 
     def _camera_reopens(self) -> int:
@@ -119,7 +158,11 @@ class App:
     def _show(self, frame: Frame, detections: list[Detection], looked: bool, start_ns: int, done_ns: int) -> None:
         """On the detector's thread, per detected frame, only with video out on."""
         assert self.feed is not None
-        shown = self.feed.show(frame, detections, looked)
+        self._shown_ns.append(done_ns)
+        span = self._shown_ns[-1] - self._shown_ns[0]
+        # The rate the detector works at (the video itself is sent at video_out.fps).
+        note = f"{(len(self._shown_ns) - 1) * 1e9 / span:.0f} fps" if span > 0 else ""
+        shown = self.feed.show(frame, detections, looked, note)
         self.metrics.observe("video_overlay_ms", shown.overlay_ms)
         self.metrics.observe("video_handoff_ms", shown.handoff_ms)
 
@@ -166,6 +209,8 @@ class App:
             workers["guidance"] = (self.guidance.step, self.guidance.close)
         if self.video is not None:
             self.video.start()
+        if self.detection_log is not None:
+            self.detection_log.start()
         for name, (step, close) in workers.items():
             # The watcher may sit in a blocking read for up to its stream timeout, the gimbal keeper in its
             # bounded waits for the camera: daemons, so a silent socket can never hold shutdown hostage.
@@ -201,6 +246,7 @@ class App:
             "gimbal": self.gimbal.status() if self.gimbal is not None else None,
             "video_out": self.video.stats() if self.video is not None else None,
             "guidance": self.guidance.status() if self.guidance is not None else None,
+            "detection_log": self.detection_log.stats() if self.detection_log is not None else None,
             "metrics": self.metrics.snapshot(),
             "thermal": self.thermal.as_dict(),
         })
@@ -216,6 +262,8 @@ class App:
         if self.feed is not None:
             self.feed.repeat_if_quiet()
         snap = self.status()
+        if self.detection_log is not None:
+            self.detection_log.status(snap)
         if self.cfg.status.path is not None:
             write_status(self.cfg.status.path, snap, self.cfg.status.min_free_mb)
         if not hung and not dead:
@@ -267,6 +315,8 @@ class App:
         if self.video is not None and not self.video.close():  # bounded (videoout.CLOSE_BUDGET_S)
             clean = False
             log(LOG, logging.ERROR, "worker-did-not-stop", worker="video-out")
+        if self.detection_log is not None:
+            self.detection_log.close()  # bounded; what is still queued is written first
         if self.camera.wedged:
             clean = False
         if self.cfg.status.path is not None:

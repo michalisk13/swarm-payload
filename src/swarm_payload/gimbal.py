@@ -7,8 +7,11 @@
   turns image angles into a ray with the declared mount, so a camera at another angle would give wrong
   bearings without any error.
 
-In fpv the angle is sent but its read-back cannot be judged (siyi_pointing.py): the status then says
-`pitch_judged: false` and carries the reading as it came.
+In fpv the camera's reading alone cannot confirm the angle (siyi_pointing.py; `pitch_judged: false`). With the
+airframe's roll and pitch from the node it can: the keeper compares the reading with the pitch a camera fixed at
+the commanded angle must have (`gimbal.angle_check`). This catches another controller (the flight controller's
+mount driver, the pilot's RC, SIYI's app) tilting the camera without changing its mode. Pitch only: what the yaw
+reading is relative to in fpv is not measured, so a camera turned sideways is not caught.
 
 This is the only module of the service that talks to the camera's SDK port. It sends gimbal commands to
 the camera and nothing to the flight controller or the node.
@@ -27,10 +30,29 @@ from .logs import log
 from .model import Sighting
 from .pipeline import Retry, SightingSink
 from .siyi import SiyiClient, SiyiError
-from .siyi_pointing import GimbalNotConfirmed, Sleep, point
+from .siyi_pointing import GimbalNotConfirmed, Sleep, expected_pitch_deg, point
 
 LOG = logging.getLogger("swarm_payload.gimbal")
 NS = 1_000_000_000
+ANGLE_READS = 3  # readings in a row that must all be off: one gust or late answer is no verdict
+ANGLE_READ_GAP_S = 1.0
+# The node answers for a past instant only (it interpolates, never extrapolates): the wait before asking.
+POSE_WAIT_S = 0.5
+# Not judged while the camera turns faster than this (its reading and the node's attitude are then compared a
+# few ms apart) or the airframe leans further than this to the side (how the camera orders its angles is not measured).
+ANGLE_MAX_RATE_DPS = 10.0
+ANGLE_MAX_ROLL_DEG = 10.0
+# A camera pushed by hand can stay where it was pushed (drone 1, 2026-12-16: confirmed at -42.9, at -2.5 by the
+# first re-check, pushed up around then), and it is handled most just after power-up. So the first re-checks after
+# each pointing come quickly: EARLY_RECHECKS of them, EARLY_RECHECK_S apart.
+EARLY_RECHECK_S = 5.0
+EARLY_RECHECKS = 12
+# Under `warn` a camera found off its angle is pointed again this often, until a reading is right; then it is
+# only reported. Bounded: a wrong airframe angle must not move the camera and close the gate for ever.
+WARN_REPOINTS = 3
+
+# The airframe's (roll, pitch) in degrees at a monotonic instant, or None when the node has none for it.
+Airframe = Callable[[int], "tuple[float, float] | None"]
 
 
 class _Stopping(Exception):
@@ -62,10 +84,11 @@ class GimbalKeeper:
 
     def __init__(self, cfg: GimbalConfig, health: Health, stop: threading.Event, now_ns: Callable[[], int], *,
                  connect: Callable[[], SiyiClient] | None = None, disturbed: Callable[[], int] = lambda: 0,
-                 sleep: Sleep | None = None) -> None:
+                 sleep: Sleep | None = None, airframe: Airframe | None = None) -> None:
         self.cfg, self.health, self.stop, self.now_ns = cfg, health, stop, now_ns
         self._connect = connect if connect is not None else self._open
         self._disturbed = disturbed
+        self._airframe = airframe
         self._sleep_inner = sleep if sleep is not None else self._stop_wait
         self._client: SiyiClient | None = None
         self._retry = Retry(1.0, now_ns)
@@ -75,6 +98,8 @@ class GimbalKeeper:
         self._confirmed = False
         self._confirmed_since_ns = 0
         self._ever = False
+        self._early_left = 0
+        self._repoints = 0
         self._status: dict[str, Any] = {"state": "starting", "mode_wanted": cfg.mode, "pitch_wanted_deg": cfg.pitch_deg}
         health.degrade("starting:gimbal")
 
@@ -137,9 +162,13 @@ class GimbalKeeper:
                      clock=self._clock, sleep=self._sleep)
         if not done.settled:
             raise GimbalNotConfirmed(f"the gimbal was still moving {cfg.settle_s:g} s after the command")
+        off = self._angle_off()
+        if off is not None and cfg.angle_check == "enforce":
+            raise GimbalNotConfirmed(off)
         now = self.now_ns()
         self._retry.reset()
-        self._due_ns = now + int(cfg.recheck_s * NS) if cfg.recheck_s else 2**62
+        self._early_left = EARLY_RECHECKS
+        self._due_ns = self._next_recheck(now)
         with self._lock:
             self._confirmed, self._confirmed_since_ns, self._ever = True, now, True
             self._status.update(
@@ -152,9 +181,19 @@ class GimbalKeeper:
         log(LOG, logging.INFO, "gimbal-confirmed", mode=done.mode, mode_changed=done.mode_changed,
             pitch_wanted_deg=cfg.pitch_deg, pitch_read_deg=done.attitude.pitch_deg, pitch_judged=done.pitch_judged)
 
+    def _next_recheck(self, now: int) -> int:
+        if not self.cfg.recheck_s:
+            return 2**62
+        wait = self.cfg.recheck_s
+        if self._early_left > 0:
+            self._early_left -= 1
+            wait = min(wait, EARLY_RECHECK_S)
+        return now + int(wait * NS)
+
     def _recheck(self) -> None:
-        """Read-only: the mode. The angle is not re-read for a verdict (in fpv it cannot be judged, above)
-        and not re-sent (whether a repeated identical angle command disturbs the gimbal is not measured)."""
+        """Read-only: the mode, then the angle (`_angle_off`); wrong, the gimbal is pointed again (under `warn`
+        at most WARN_REPOINTS times in a row). The angle is not re-sent while it is right
+        (whether a repeated identical angle command disturbs the gimbal is not measured)."""
         assert self._client is not None
         mode = self._client.gimbal_mode().name
         if mode != self.cfg.mode:
@@ -162,8 +201,61 @@ class GimbalKeeper:
             self._unconfirm(f"gimbal mode is {mode}, not {self.cfg.mode}: pointing the gimbal again")
             self._due_ns = self.now_ns()
             return
+        off = self._angle_off()
+        if off is not None and (self.cfg.angle_check == "enforce" or self._repoints < WARN_REPOINTS):
+            self._repoints += 1
+            self.health.count("gimbal-angle-repointed")
+            self._unconfirm(f"{off}: pointing the gimbal again")
+            self._due_ns = self.now_ns()
+            return
         self.health.count("gimbal-rechecks")
-        self._due_ns = self.now_ns() + int(self.cfg.recheck_s * NS)
+        self._due_ns = self._next_recheck(self.now_ns())
+
+    def _angle_off(self) -> str | None:
+        """In words, a camera that is not at the commanded pitch against the airframe; None when it is, or when
+        it cannot be judged (then the status says `angle: unjudged` and the mode alone is vouched for, as it is
+        without a node: a missing attitude must not stop the detection)."""
+        if self.cfg.mode != "fpv" or self.cfg.angle_check == "off" or self._airframe is None:
+            return None
+        read = expected = 0.0
+        for attempt in range(ANGLE_READS):
+            if attempt:
+                self._sleep(ANGLE_READ_GAP_S)
+            judged = self._read_angle()
+            if judged is None:
+                self._note_angle("unjudged", None, None)
+                self.health.count("gimbal-angle-unjudged")
+                return None
+            read, expected = judged
+            if abs(read - expected) <= self.cfg.angle_tolerance_deg:
+                self._note_angle("ok", read, expected)
+                self._repoints = 0
+                return None
+        self._note_angle("off", read, expected)
+        self.health.count("gimbal-angle-off")
+        detail = (f"the camera reads pitch {read:+.1f} deg, {expected:+.1f} expected for {self.cfg.pitch_deg:g} "
+                  "against the airframe (pushed, restarted, or moved by another controller?)")
+        log(LOG, logging.WARNING, "gimbal-angle-off", detail=detail, angle_check=self.cfg.angle_check)
+        return detail
+
+    def _read_angle(self) -> tuple[float, float] | None:
+        """(read, expected) pitch against the horizon, or None when this reading cannot be judged."""
+        assert self._client is not None and self._airframe is not None
+        before = self.now_ns()
+        att = self._client.attitude()
+        at = (before + self.now_ns()) // 2
+        self._sleep(POSE_WAIT_S)
+        airframe = self._airframe(at)
+        if airframe is None or abs(airframe[0]) > ANGLE_MAX_ROLL_DEG:
+            return None
+        if max(abs(att.pitch_rate_dps), abs(att.roll_rate_dps)) > ANGLE_MAX_RATE_DPS:
+            return None
+        return att.pitch_deg, expected_pitch_deg(self.cfg.pitch_deg, *airframe)
+
+    def _note_angle(self, state: str, read: float | None, expected: float | None) -> None:
+        with self._lock:
+            self._status.update(angle=state, angle_read_deg=read,
+                                angle_expected_deg=None if expected is None else round(expected, 1))
 
     def _unconfirm(self, detail: str) -> None:
         with self._lock:

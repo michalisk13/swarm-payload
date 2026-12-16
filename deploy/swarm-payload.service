@@ -36,6 +36,9 @@ TimeoutStopSec=20
 KillMode=mixed
 RuntimeDirectory=swarm-payload
 RuntimeDirectoryMode=0750
+# The detection log (detectionlog.py): /var/lib/swarm-payload/detections, readable for the copy to a laptop.
+StateDirectory=swarm-payload
+StateDirectoryMode=0755
 UMask=0027
 
 # CPU budget (README "CPU budget"). The node pins no cores: it runs in swarm-node.slice (CPUWeight 1000,

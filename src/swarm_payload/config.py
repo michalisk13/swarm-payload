@@ -215,6 +215,7 @@ class VideoOutConfig:
 
 
 GIMBAL_MODES = ("lock", "follow", "fpv")  # siyi.GIMBAL_MODE_FUNCTION (tests/test_config.py keeps them equal)
+GIMBAL_ANGLE_CHECKS = ("off", "warn", "enforce")
 # How far camera.mount.pitch_deg may be from gimbal.pitch_deg in fpv: the mount is the calibrated angle
 # (plan W6), the gimbal's the nominal one, so they differ by the calibration's correction, not by more.
 GIMBAL_MOUNT_MARGIN_DEG = 5.0
@@ -237,7 +238,11 @@ class GimbalConfig:
     retries: int = 2  # resends after a silent wait
     settle_s: float = 5.0  # the bound on each wait for a read-back or for the gimbal to stop moving
     tolerance_deg: float = 2.0  # lock and follow: how near the read-back must be (fpv is not judged)
-    recheck_s: float = 30.0  # the mode is read back this often; 0: only at start and after a stream reopen
+    recheck_s: float = 30.0  # mode and angle are read back this often; 0: only at start and after a stream reopen
+    # fpv only: the read pitch against the one the node's airframe attitude implies (gimbal.py). warn: status,
+    # log, and pointed again a bounded number of times; enforce: pointed again and not vouched for until right.
+    angle_check: Literal["off", "warn", "enforce"] = "warn"
+    angle_tolerance_deg: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -624,6 +629,8 @@ def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
         settle_s=float(s.num("settle_s", GimbalConfig.settle_s, 1.0, 15.0)),
         tolerance_deg=float(s.num("tolerance_deg", GimbalConfig.tolerance_deg, 0.5, 10.0)),
         recheck_s=recheck,
+        angle_check=cast(Any, s.text("angle_check", GimbalConfig.angle_check, GIMBAL_ANGLE_CHECKS)),
+        angle_tolerance_deg=float(s.num("angle_tolerance_deg", GimbalConfig.angle_tolerance_deg, 2.0, 20.0)),
     )
     s.done()
     mount = camera.mount

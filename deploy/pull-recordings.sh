@@ -22,4 +22,10 @@ for name in $names; do
   else echo "   NOT complete: not marked as copied; run this again"; failed=1; fi
 done
 [[ -n $names ]] || echo "nothing new to copy"
+# The AI app's detection log: every file again (the newest is still growing), only what changed is sent.
+log=${DETECTIONS:-/var/lib/swarm-payload/detections}
+if $ssh -n "$drone" "[ -d $log ]"; then
+  if $rsync -a -e "$ssh" "$drone:$log/" "$to/detections/" </dev/null; then echo "detection log: $to/detections"
+  else echo "detection log NOT copied: run this again"; failed=1; fi
+else echo "no detection log on the drone"; fi
 exit $failed

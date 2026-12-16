@@ -464,8 +464,20 @@ talks to the gimbal.
   camera's reading against the horizon (the drone on its gear read -44.5 for -40). The status then says
   `pitch_judged: false` and carries `pitch_read_deg` as it came. What is confirmed in fpv is the mode, that
   the angle command was answered, and that the gimbal stopped.
-- **Afterwards** (chosen: a periodic re-check, read-only): every `recheck_s` (30 s; 0 turns it off) the mode
-  is read back. Another mode, or no answer, closes the gate at once and the gimbal is pointed again. The
+- **The angle is checked against the drone's own tilt** (`gimbal.angle_check`, fpv only): the keeper reads the
+  camera's pitch, asks the node for the airframe's roll and pitch at that instant, and compares the reading with
+  what a camera fixed at `pitch_deg` must read (-40 with the nose 4.5 degrees down: -44.5). Three readings in a
+  row, one second apart, more than `angle_tolerance_deg` (5) off mean the camera moved without a mode change:
+  a push by hand (drone 1, 2026-12-16, twice: it stays near level; with the re-pointing below it was back at its
+  angle 3 s after the check found it), the flight controller's mount driver (`MNT1_TYPE` not 0), the pilot's RC or SIYI's app.
+  The camera is then pointed again, without sightings until that is done (counter `gimbal-angle-repointed`).
+  `warn` (as shipped) does so at most 3 times in a row and then only reports: status `gimbal.angle: off` with
+  `angle_read_deg` and `angle_expected_deg`, the log line `gimbal-angle-off` and its counter. `enforce` gives no
+  sightings until the angle is right. Without an attitude from the node, banked more than 10 degrees, or turning fast: `angle: unjudged`,
+  which stops nothing. **Pitch only**: a camera turned sideways is not caught.
+- **Afterwards** (chosen: a periodic re-check, read-only): every `recheck_s` (30 s, but every 5 s for the first 12 after each
+  pointing; 0 turns it off) the mode
+  and the angle are read back. Another mode, or no answer, closes the gate at once and the gimbal is pointed again. The
   angle is not re-sent on a timer (whether a repeated identical angle command disturbs the gimbal is not
   measured). And whenever the camera's stream had to be reopened, the gimbal is pointed again before the
   service vouches for it: a camera that lost power may have lost its mode and angle (not known either way).
@@ -518,6 +530,7 @@ four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Cam
 | The service reading the camera **inside the unit's sandbox** with the drop-in | `sudo deploy/install.sh --start`, then `sudo cat /run/swarm-payload/status.json`: `frames` counting, no `camera` reason |
 | That the sandbox still denies other hosts | `systemctl show -p IPAddressAllow -p IPAddressDeny swarm-payload` |
 | The keeper on the real gimbal, from the unit | status `gimbal.state: confirmed`; `deploy/gimbal.sh status` shows fpv; put it in follow by hand and watch the log for `gimbal-unconfirmed`, then `gimbal-confirmed` within 30 s |
+| The angle check (`gimbal.angle_check`): its tolerance on the real camera and in flight | status `gimbal.angle: ok` with the drone level and tilted by hand, and `off` after `siyi_cli set-pitch` to another angle; no `gimbal-angle-off` in a flight's log. Seen on drone 1 (2026-12-16): the difference stays within 2 degrees while the drone is tilted by hand, but the camera reads a constant 4-5 degrees lower than expected, cause open. After that is settled `angle_check: enforce` |
 | Whether the camera keeps its mode and angle over its own power cycle, and that a power cycle is seen (the stream reopens) | power-cycle the camera with the service running; `journalctl -u swarm-payload` |
 | Video out from the service (the `ffmpeg` child inside the unit: `ProtectSystem`, the syscall filter, `nice`) | drone 1: `python3 tools/demo_video.py` on the laptop; status `video_out.written` counting, `restarts` 0 |
 | The unit's limits with everything on: `TasksMax` (64; 128 with video), `MemoryMax=768M`, `CPUQuota=180%` | `systemctl show -p TasksCurrent -p MemoryCurrent swarm-payload`; `systemd-cgtop` |
@@ -544,11 +557,27 @@ either runs without the other, and neither the node nor the flight depends on it
   power-up starts it again).
 - **Check before a flight:** `sudo deploy/install-recorder.sh status` must say `RECORDING`.
 - **Copy to the laptop:** `deploy/pull-recordings.sh pi@drone-1.local` copies, compares every file and then marks the
-  recording as copied on the drone (into `~/flight-videos/drone-1.local/`).
+  recording as copied on the drone (into `~/flight-videos/drone-1.local/`). It copies the detection log too, into
+  `detections/` beside the recordings.
 - **Measured on drone 1 (2026-12-16, on the bench):** 25 pictures a second, 1.4 % of one core; the AI app beside it kept
   its 25 pictures a second and 144-149 ms (142 ms without); copied to a laptop and compared.
   That was the first version, a shell script; the Python one (`deploy/record_camera.py`, the same ffmpeg command) has
   passed its tests only. **Not tried:** in flight, a power cut, a full disk on the real Pi (the last is tested with a fake one), the A8's own memory card.
+
+### The detection log (what the AI saw in every picture)
+
+The service writes one JSON line per detected picture to `/var/lib/swarm-payload/detections/<UTC start>-<n>.jsonl`
+(`src/swarm_payload/detectionlog.py`): the capture, receipt and finish times on the Pi's monotonic clock (the clock of
+the node's run record), and every box with its label and score, also those below the report floor and pictures with
+nothing in them. Every 10 s it adds the service's status with wall and monotonic time together. With the raw recording
+this is enough to draw the boxes again after a flight; line the two up by time (`pictures-*.txt`), not by picture number.
+
+- On without any setting where systemd gives the service its state directory; the status has `detection_log`
+  (`written`, `dropped`, `error`).
+- Files of 20 MB, 1 GB in total, the oldest deleted first (copied or not). Under 1000 MB free it stops until the next
+  start. Written to the card every second.
+- It cannot slow detection: its own thread and a bounded queue; what the card cannot take is dropped and counted.
+- **Tested on a laptop only.** Not yet run on the Pi; its cost there is not measured.
 
 ### CPU budget
 
@@ -884,10 +913,12 @@ video_out:
   headers with every key picture. After that: 2233 datagrams in 12 s, no continuity break.
 - **The viewer for a demo** is `python3 tools/demo_video.py` on the ground laptop (`--fullscreen` for a
   projector; `--bind`, `--port`, `--stale-seconds`, `--title`). It listens on the port itself and feeds a
-  low-delay ffplay window, so it knows when the stream stops: after 2 s of silence the picture is replaced
+  window that shows each picture as it arrives (ffmpeg's SDL output: 0.25-0.5 s ahead of ffplay on the same
+  live stream, 2026-12-16), so it knows when the stream stops: after 2 s of silence the picture is replaced
   by a red NO VIDEO card (a bare ffplay keeps the last frame on screen, which looks live), and the picture
-  returns when the stream does. It refuses to start while another viewer holds the port, and closing the
-  window stops it. Checked on 2026-12-15 with a local test stream and the real ffplay: card 1.9 s after the
+  returns when the stream does. It refuses to start while another viewer holds the port. A window that ends by
+  itself is opened again after a second (a crashed player); **stop it with Ctrl-C, or close the window twice
+  within 5 s**. Checked on 2026-12-15 with a local test stream and the real ffplay: card 1.9 s after the
   stream stopped, picture 0.15 s after it returned, twice. The player studies only the first 32 kB of
   the stream: first picture 1.5 s after the stream starts (7.9 s before), then at most about 0.75 s from encoder to
   screen (measured on the laptop, 2026-12-16, the measuring itself included). The delay over the HM30 is not measured.
