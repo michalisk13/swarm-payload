@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from conftest import make_config
 
-from swarm_payload.config import ConfigError, load, parse
+from swarm_payload.config import ConfigError, gimbal_stabilisation, load, parse
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "deploy" / "config.example.yaml"
 
@@ -171,6 +171,17 @@ def test_in_fpv_the_gimbals_pitch_must_be_the_mounts() -> None:
     with pytest.raises(ConfigError, match="in fpv the gimbal's pitch is the camera's mount pitch"):
         make_config(gimbal={"mode": "fpv", "pitch_deg": -40})  # the mount still says 0
     assert make_config(gimbal={"mode": "fpv", "pitch_deg": -40}, camera={"mount": {"pitch_deg": -42.5}}).gimbal
-    # lock and follow hold the camera against the horizon: no fixed mount describes them, none is compared.
-    assert make_config(gimbal={"mode": "follow", "pitch_deg": -40}).gimbal
+    # follow holds that pitch against the horizon, and the node declares the mount as stabilised: the same rule.
+    with pytest.raises(ConfigError, match="in follow the gimbal's pitch is the camera's mount pitch"):
+        make_config(gimbal={"mode": "follow", "pitch_deg": -40})
+    assert make_config(gimbal={"mode": "follow", "pitch_deg": -30}, camera={"mount": {"pitch_deg": -30}}).gimbal
+    # lock also holds the heading against the earth: no mount describes it, none is compared (and no bearing is sent).
+    assert make_config(gimbal={"mode": "lock", "pitch_deg": -40}).gimbal
     assert make_config(gimbal={"mode": "fpv", "pitch_deg": 0, "recheck_s": 0}).gimbal
+
+
+def test_what_the_node_must_declare_for_each_gimbal_mode() -> None:
+    assert gimbal_stabilisation(None) == "none"  # nobody keeps the gimbal: a camera fixed to the airframe, as before
+    assert gimbal_stabilisation(make_config(gimbal={"mode": "fpv", "pitch_deg": 0}).gimbal) == "none"
+    assert gimbal_stabilisation(make_config(gimbal={"mode": "follow", "pitch_deg": 0}).gimbal) == "pitch_roll"
+    assert gimbal_stabilisation(make_config(gimbal={"mode": "lock", "pitch_deg": 0}).gimbal) == "lock"

@@ -79,3 +79,55 @@ def test_report_states_and_codes_from_the_node_are_clamped(node: ScriptedNode) -
     node.defaults[("GET", "/api/v2/picture")] = (500, {"code": "x" * 300, "status": 500}, {})
     w.refresh()
     assert health.has("node:other") and not [r for r in health.snapshot()["reasons"] if "xxx" in r]
+
+
+# --- the gimbal's mode against the node's declaration (cameras[].mount.stabilised) ---------------------------------
+
+
+def stabilised_watcher(node: ScriptedNode, kept: str, declared: str | None) -> tuple[Watcher, NodeContext, Health]:
+    mount = dict(CAMERA["mount"])  # type: ignore[call-overload]
+    if declared is not None:
+        mount["stabilised"] = declared
+    cameras = {"cameras": [{**CAMERA, "mount": mount}], "convention": {}}
+    node.defaults[("GET", "/api/v2/self/cameras")] = (200, cameras, {})
+    cfg = make_config()
+    context, health = NodeContext(), Health(lambda: 0.0)
+    api = NodeApi.connect(node.url, "t", 2.0, 8.0)
+    return Watcher(api, cfg.camera, context, health, threading.Event(), kept), context, health
+
+
+def test_follow_needs_the_node_to_declare_the_camera_stabilised(node: ScriptedNode) -> None:
+    """Flight of 2026-12-17: follow declared as fixed put the ground point metres off per degree of pitch."""
+    for declared in (None, "none"):
+        w, context, health = stabilised_watcher(node, "pitch_roll", declared)
+        w.refresh()
+        assert context.get()[0] is None and health.has("camera-stabilisation-mismatch")
+    w, context, health = stabilised_watcher(node, "pitch_roll", "pitch_roll")
+    w.refresh()
+    assert context.get()[0] is not None and not health.has("camera-stabilisation-mismatch")
+
+
+def test_fpv_refuses_a_camera_the_node_declares_stabilised(node: ScriptedNode) -> None:
+    w, context, health = stabilised_watcher(node, "none", "pitch_roll")
+    w.refresh()
+    assert context.get()[0] is None and health.has("camera-stabilisation-mismatch")
+
+
+def test_lock_matches_no_declaration(node: ScriptedNode) -> None:
+    for declared in (None, "none", "pitch_roll"):
+        w, context, health = stabilised_watcher(node, "lock", declared)
+        w.refresh()
+        assert context.get()[0] is None and health.has("camera-stabilisation-mismatch")
+
+
+def test_the_mismatch_clears_when_the_node_declares_it_right(node: ScriptedNode) -> None:
+    w, context, health = stabilised_watcher(node, "pitch_roll", None)
+    w.refresh()
+    assert health.has("camera-stabilisation-mismatch")
+    mount = dict(CAMERA["mount"])  # type: ignore[call-overload]
+    mount["stabilised"] = "pitch_roll"
+    cameras = {"cameras": [{**CAMERA, "mount": mount}], "convention": {}}
+    node.defaults[("GET", "/api/v2/self/cameras")] = (200, cameras, {})
+    w.context.refresh.set()
+    w.refresh()
+    assert context.get()[0] is not None and not health.has("camera-stabilisation-mismatch")

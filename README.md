@@ -481,9 +481,16 @@ talks to the gimbal.
   angle is not re-sent on a timer (whether a repeated identical angle command disturbs the gimbal is not
   measured). And whenever the camera's stream had to be reopened, the gimbal is pointed again before the
   service vouches for it: a camera that lost power may have lost its mode and angle (not known either way).
-- `lock` and `follow` are accepted with a warning in the log (`gimbal-mode-not-airframe-fixed`): they hold
-  the camera against the horizon, while the node turns every bearing with a mount fixed to the airframe.
-  Bearings are right in fpv only.
+- **The node must declare the camera the way the gimbal holds it** (its `cameras[].mount.stabilised`, read from
+  `GET /api/v2/self/cameras`; absent means fixed to the airframe). `fpv` needs `none` (or no field), `follow` needs
+  `pitch_roll`: the gimbal holds pitch and roll against the horizon and follows the airframe's heading, and the node
+  then turns a bearing with the heading alone. On a mismatch nothing is published and no guidance measurement is
+  sent: readiness `camera-stabilisation-mismatch`. In the wrong frame the pad's ground point moves about 2 m per
+  degree of the drone's pitch from 25 m up (flight of 2026-12-17: follow declared as fixed, the standoff froze 33
+  times and never descended). In `follow` `gimbal.pitch_deg` must equal `camera.mount.pitch_deg` within 5 degrees,
+  as in `fpv`. `lock` also holds the heading against the earth, which no node can declare: no bearing in `lock`.
+  Video and detection carry on in every mode. The log line `gimbal-mode-not-airframe-fixed` says which declaration
+  the mode needs. Not measured: the gimbal's lag behind the airframe's heading in a turn (follow).
 - At shutdown the gimbal is left as it is. `deploy/gimbal.sh` and `siyi_cli` still work beside the service;
   a mode set by hand is put back at the next re-check.
 
