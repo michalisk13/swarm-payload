@@ -403,7 +403,7 @@ the URL are never logged.
   likely but not proven. The armed-only RAM-ring recorder on branch `fix/recorder-armed-only` removes that SD
   blocking. This app has no evidence of late frames. With this key set it is timed by its timestamp and the offset of the frames before it, whatever
   its arrival: a lag of `LATE_MS` (100 ms) or more is counted (`stream_clock_late`, logged `stream-late-frame`), and is not
-  taken for a clock step unless it lasts 100 frames (4 s; then it cannot be told from one). **While the clock is not
+  taken for a clock step unless it lasts 100 frames (the offset is the median of the frames that were not late, so a lag soon after an open cannot drag it onto itself) (4 s; then it cannot be told from one). **While the clock is not
   known** (the first 25 frames after an open, and after any shift, wrap or reset of the timestamps; GStreamer's
   default buffer mode makes a shift of 19 to 36 ms, 1 to 3 s after opening the A8, the shipped `buffer-mode=none` none
   in 270 s) **the frame is dropped** (`stream_clock_dropped`), not timed from its arrival, for at most 1.8 s; a clock
@@ -522,13 +522,18 @@ concealment's blocks over 0.34 to 0.96 of every frame, so the per-frame signatur
 view. No number of one frame tells this from the real spell (0.72 falling to 0.12), and the share's *rise* does not
 either: on such ground consecutive frames move it by 0.13 (tried and dropped). What a concealed picture cannot do
 is show a target on real colour, so **a detection of 32 px and more whose box holds less than `seen_max_mid` (0.5) of the
-concealment's 8 x 8 blocks AND at least `seen_chroma_share` (0.4) of pixels whose channels differ by `seen_chroma` (50)
-or more proves the camera sees** (`streamhealth.blind_unless_seen`): that frame is used as a picture (counter
+concealment's 8 x 8 blocks AND at least `seen_chroma_share` (0.45) of pixels whose saturation, (max - min) / max, is `seen_chroma` (0.35)
+or more (pixels under value 30 do not count) proves the camera sees** (`streamhealth.blind_unless_seen`): that frame is used as a picture (counter
 `blind-seen`; the detection log still records the frame's `blind` flag, the signature). The block share alone was
 too loose (third review: from frame 634 of the real spell most boxes hold under 0.5, the picture is still grey noise, so any
 detection, a false one too, cancelled frames 634..674); the concealment is colourless. Measured over the real spell
-(frames 624..674, 450,330 boxes of 32 to 300 px on a 20 px grid, every one a false detection): **0 excused**; the
-target pad on mid-grey fixtures: all (chroma share 1.0). A box inside the concealment, or under 32 px, excuses
+(frames 624..674, 450,330 boxes of 32 to 300 px on a 20 px grid, every one a false detection): **0 excused**. **Real margins
+(drone 1, 2026-12-18; round 4):** the real spell's boxes holding under 0.5 concealment (779,947 of 32 to 96 px) reach
+a saturation share of **0.35** at most (the airframe's leg); the real target pad's detector box **0.59** (14 more target
+pads found by colour in 24 recordings: 0.59 to 0.65); a shadow of x0.35 takes it to 0.52 (a plain channel difference, the
+former rule, 0.38: refused); the box at 1.2 times 0.42 and at 1.5 times 0.28, both **refused** (the frame then stays blind and
+the stream silent, the safe side). The threshold 0.45 sits 0.10 above the spell and 0.07 to 0.14 below the pad; the
+synthetic fixtures (share 1.0) say nothing about it. One spell and one drone: not a proof for other ground. A box inside the concealment, or under 32 px, excuses
 nothing; with no detection the flag stands, so on such ground with no target pad
 in view the guidance stream is silent (the node holds, then releases `stale-stream`) instead of saying `visible:
 false`. Limits: a concealed frame with a detection on its still-valid part is used (no such frame occurred in
@@ -1030,7 +1035,7 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
 
   **Through a turn: the picture measures it** (`egomotion.py`, `guidance.ego_motion`, on). Between the frames the
   link sees, background features (the target's box and the picture's border masked out) are followed with
-  Lucas-Kanade, checked by following them back, and a RANSAC homography is fitted, at `ego_scale` 0.25 with `ego_max_features` 100 (the default since the third review): **4.3 to 5.3 ms median per frame on a laptop core, p95 error 2.0 px against a full-size reference** (12 flight recordings, 696 frames). **Measured on the Pi 5** (drone 1 on the bench, other services running, 2026-12-18, the other session's `pi-bench/ego_results.jsonl`, 696 real frames): 0.25 / 100 median 6.25 ms, p95 7.26, p99 7.96, max 41.0 with OpenCV's default 4 threads, 8.18 ms median single-threaded; 0.4 / 200 median 9.84 ms (4 threads), 16.0 single-threaded. `guidance.opencv_threads` (default 1: the app shares the Pi with the VIO and the node) sets OpenCV's thread count at service start; `guidance.ego_budget_ms` (default 25) abandons a measure between its stages when it has used that much (the tracks widen by the no-matrix variance for that frame, counted as `ego-motion-overrun`), so the 41 ms outlier cannot hold the worker for more than its one slow stage; the former 0.4 / 200 took 8 to 11 ms (median, 10 to 17 p95) for 1.7 px. It is skipped while no track is held, the airframe regions are masked from its features (`guidance.ego_mask`, fractions of the picture; default the regions of `reports.airframe_mask`; **drone 1's zone is not agreed yet** (open on the orchestrator's `fix/ray-gate-and-decision`) and none is set), and it sits behind `GuidanceLink._measure_ego` so an attitude-based source can replace it with this one as the fallback. The velocity learnt over frames whose motion could not be measured (it holds the camera's turn) is dropped when a matrix returns, so the turn is not counted twice; a scene whose motion is never measured keeps learning it. A template find is sent with `confidence_pct` at most 30 (0.3 times its similarity), below any detection the app sends in practice; the contract has no field to say "find", so backlog C9 stays open. Every track the
+  Lucas-Kanade, checked by following them back, and a RANSAC homography is fitted, at `ego_scale` 0.25 with `ego_max_features` 100 (the default since the third review): **4.3 to 5.3 ms median per frame on a laptop core, p95 error 2.0 px against a full-size reference** (12 flight recordings, 696 frames). **Measured on the Pi 5** (drone 1 on the bench, other services running, 2026-12-18, the other session's `pi-bench/ego_results.jsonl`, 696 real frames): 0.25 / 100 median 6.25 ms, p95 7.26, p99 7.96, max 41.0 with OpenCV's default 4 threads, 8.18 ms median single-threaded; 0.4 / 200 median 9.84 ms (4 threads), 16.0 single-threaded. `guidance.opencv_threads` (default 1: the app shares the Pi with the VIO and the node) sets OpenCV's thread count at service start; `guidance.ego_budget_ms` (default 25) abandons a measure between its stages when it has used that much (the tracks widen by the no-matrix variance for that frame, counted as `ego-motion-overrun`), so the 41 ms outlier cannot hold the worker for more than its one slow stage. **`setNumThreads(1)` is process-wide** (set when the guidance link starts, with the motion measure or the template on): it also reaches the other OpenCV calls of the live path, which were checked (round 4): the detector's letterbox resize (`hailo.py`), the grey conversion and the overlay drawing. The video encoder is an `ffmpeg` child process and the camera's decoder uses FFmpeg's own threads (`DECODER_THREADS`), neither uses OpenCV's pool. On the laptop (2 cpus, 1 against 4 threads): letterbox resize 1280x720 to 640x360 1.73 against 1.54 ms, grey conversion 0.93 against 0.21 ms, overlay of 8 boxes 0.34 against 0.25 ms: about 1 ms more a frame; on the Pi 5 only the motion measure was timed (+1.9 ms median, above), the others not; the former 0.4 / 200 took 8 to 11 ms (median, 10 to 17 p95) for 1.7 px. It is skipped while no track is held, the airframe regions are masked from its features (`guidance.ego_mask`, fractions of the picture; default the regions of `reports.airframe_mask`; **drone 1's zone is not agreed yet** (open on the orchestrator's `fix/ray-gate-and-decision`) and none is set), and it sits behind `GuidanceLink._measure_ego` so an attitude-based source can replace it with this one as the fallback. The velocity learnt over frames whose motion could not be measured (it holds the camera's turn) is dropped when a matrix returns, so the turn is not counted twice; a scene whose motion is never measured keeps learning it. A template find is sent with `confidence_pct` at most 30 (0.3 times its similarity), below any detection the app sends in practice; the contract has no field to say "find", so backlog C9 stays open. Every track the
   session holds (the followed one, a lost lock's prior) is carried through each frame's homography whether or not
   it was detected: position through the matrix, velocity through its Jacobian, variance plus `h_sigma_px` (1.5 px)
   per transition (`ego-measured`). A transition that could not be measured (blind, featureless, a gap) gives no
@@ -1042,15 +1047,28 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   proven. The 25 m spacing of the target pads (site design) is not used: the gate must hold without it.
   **Identity by appearance** (`appearance.py`, `guidance.appearance`, on): a 48 px grey template of the followed
   target (updated with weight 0.3 from accepted detections only, and only from one that looks at least `reacquire_min_similarity` like it, counted `template-update-refused`; a box of another shape is resized to the template's, never swapped in), compared with normalised correlation (the best match within 15 % of the box's size around it, so a box a few pixels off still matches; a box cut by the picture's border is compared by its visible part at the target's scale: measured on synthetic textures 0.56, 0.26, 0.12 for cuts of 10, 25 and 40 px before, 1.0 after, and 0.26 for another object). **The target pad turned** (the drone yawed; third review): the template is also tried turned by 10, 20, 30, 45 and
-  60 degrees either way, at the target's own scale and near the box, and a turned match must beat the others by 0.2
+  60 degrees either way and at 0.7, 0.85, 1.0, 1.2 and 1.4 times `expected` (round 4: the track's box is an average of
+  boxes and a turned square's box is up to 1.41 times its side, and the range changes; at the lock's size alone the real
+  target pad scored 0.69, 0.72 and 0.74 at 30, 45 and 60 degrees, but only 0.45, 0.43 and 0.47 with the turned box's own size,
+  and 0.39 at 45 degrees with 1.4 times the range), near the box, and a turned match must beat the others by 0.2
   (smooth ground matches a small turned crop: strangers of the real frames median 0.32, p99 0.52, max 0.55 turned, against
-  0.90 to 0.94 for the real target pad): the real target pad turned 0 to 60 degrees scores 0.70 to 0.90 against the
-  0.45 limit (0.43 at 30 degrees before), strangers 0.3 % at or above 0.45 (2 of 635), 1.0 ms a comparison against 0.1.
+  0.90 to 0.94 for the real target pad). **Now:** the real target pad, 15 to 60 degrees, at 0.7, 1.0 and 1.4 times the range,
+  with either size held: **0.61 to 0.74** against the 0.45 limit (a sweep every 5 degrees from 5 to 65: 0.61 at the lowest;
+  the 15 degree dip, 0.61 against 0.69 at 30, was a template 5 degrees from both grid angles AND a box of the wrong size at once, not a
+  rule; the scale search closed it, and no denser angle grid raised the minimum: 8, 7.5 and 10 degree grids all give 0.61 to 0.62);
+  past 75 degrees it is not recognised (0.36, 0.32 at 90). Strangers of the real ground at or above 0.45: **0.11 to 0.23 %**
+  (1 to 2 of about 885 boxes at each scale; 0.0 % at 0.6). **Cost** (laptop, 2 cpus, loaded; the Pi 5 not measured):
+  a matching box returns after the first search (0.1 ms), a turned one 5 to 8 ms, a stranger **3.3 to 6.4 ms median, up to 8 ms p95**
+  (50 matches), against 0.13 ms without `expected`. The cost is bounded per frame: at most **6 boxes**, nearest the target's
+  expected place first, and **12 ms** together (`COMPARE_CAP`, `COMPARE_BUDGET_S` in `guidance_link.py`); the others carry no
+  similarity (the gate alone decides) and are counted `appearance-skipped`.
   `Appearance.similarity(rotation_deg=...)` takes a known rotation (the pose stream, later) and then tries only that and 8
   degrees either side. A template **update** is gated and aligned by the template at the lock (`anchor`), by the best match
   within 15 % of the box (a detector's few pixels of jitter no longer refuse it), so a box that slides off the target pad
   by a pixel a frame is learnt 23 times in 199, not 199, and the template still matches the true target pad at 0.92. A
-  border-cut box showing under 30 % of the target's full box is not compared (no appearance check, the gate decides).
+  border-cut box showing under 30 % of the target's full box is not compared (no appearance check, the gate decides). **The
+  anchor gate refuses updates from 30 and 45 degrees turned (and accepts 0 to 20), so the template stops learning in a
+  turn and keeps the look it had: stated and acceptable, the turned search finds the target pad meanwhile.**
   Of several
   candidates inside the gate the one with the best look and place together is taken (`identity-by-appearance`: the similarity less
   half the way to the gate's edge, so a rival that looks 0.15 better does not outrank the expected one, one that looks 0.75 better does); a target found again after

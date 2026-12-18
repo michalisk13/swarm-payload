@@ -195,11 +195,18 @@ def test_a_target_pad_on_the_decoders_own_mid_grey_is_measured_though_the_pictur
 def test_stale_frames_never_reach_the_wire_and_readiness_says_why(server: FakeWsServer, rig: Rig) -> None:
     conn = open_stream(server, rig)
     lock(conn, rig)
+    # A frame captured before the last one taken is refused as out of order (round 4), so the first stale frame must
+    # be captured after the lock's (shown at an age of 20 ms): 128 ms old, it is later once 110 ms have passed. A load
+    # only makes this longer.
+    time.sleep(0.11)
     for _ in range(10):
         rig.show(pad(), age_ms=128)
-        time.sleep(0.02)
+        # The worker takes only the newest frame, so a fixed sleep let a loaded machine supersede frames (it failed
+        # once with fewer than 5 judged): show the next one when the worker has taken this one, whatever the load.
+        wait_for(lambda: rig.link._slot is None)
     wait_for(lambda: rig.health.has("guidance:frame-age"))
-    assert conn.messages("measurement") == [] and rig.counter("dropped:stale") >= 5
+    assert conn.messages("measurement") == [] and rig.counter("dropped:superseded") == 0
+    wait_for(lambda: rig.counter("dropped:stale") >= 5)
     assert rig.counter("camera-unfit:frame-age") == 1
     conn.close(1012, "node-restart")
     wait_for(lambda: not rig.health.has("guidance:frame-age"))  # those limits were that session's
@@ -639,3 +646,44 @@ def test_the_link_sets_opencv_to_the_configured_thread_count(server: FakeWsServe
     cv2.setNumThreads(4)
     Rig(server)  # builds the link: default opencv_threads is 1
     assert cv2.getNumThreads() == 1
+
+
+def test_only_the_boxes_nearest_the_expected_place_are_compared_and_the_rest_are_counted() -> None:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from swarm_payload.guidance_link import COMPARE_CAP, GuidanceLink  # noqa: PLC0415
+
+    boxes = [(100.0 * i, 10.0, 100.0 * i + 50, 60.0) for i in range(12)]
+    obs = SimpleNamespace(targets=[SimpleNamespace(box_px=b) for b in boxes], frame_width=1280)
+    near = GuidanceLink._nearest(obs, SimpleNamespace(exclude_box=lambda w: (1000.0, 10.0, 1050.0, 60.0)))  # type: ignore[arg-type]
+    assert len(near) == COMPARE_CAP and 10 in near and 0 not in near
+    few = SimpleNamespace(targets=obs.targets[:3], frame_width=1280)
+    assert GuidanceLink._nearest(few, SimpleNamespace(exclude_box=lambda w: None)) == {0, 1, 2}  # type: ignore[arg-type]
+
+
+def test_the_comparisons_of_a_frame_stop_at_their_time_budget_and_the_rest_are_counted(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import swarm_payload.guidance_link as gl  # noqa: PLC0415
+
+    seen: list[int] = []
+    counts: list[str] = []
+
+    class Ref:
+        def similarity(self, grey: Any, box: Any, expected: Any) -> float:
+            seen.append(1)
+            return 0.9
+
+    boxes = [(100.0 * i, 10.0, 100.0 * i + 50, 60.0) for i in range(5)]
+    targets = tuple(SimpleNamespace(box_px=b, similarity=None, visual=False) for b in boxes)
+    obs = SimpleNamespace(targets=targets, frame_width=1280)
+    me = SimpleNamespace(_reference=lambda s: Ref(), _count=counts.append, cfg=SimpleNamespace(
+        camera=SimpleNamespace(width=1280)), _nearest=lambda o, s: {0, 1, 2, 3, 4})
+    session = SimpleNamespace(reference_size_px=lambda w: (50.0, 50.0))
+    monkeypatch.setattr(gl, "replace", lambda o, **kw: SimpleNamespace(**{**o.__dict__, **kw}))
+    monkeypatch.setattr(gl, "COMPARE_BUDGET_S", -1.0)  # spent before the first comparison
+    out = gl.GuidanceLink._compare(me, obs, session, None, None)  # type: ignore[arg-type]
+    assert seen == [] and counts == ["appearance-skipped"] * 5 and all(t.similarity is None for t in out.targets)
+    monkeypatch.setattr(gl, "COMPARE_BUDGET_S", 10.0)
+    counts.clear()
+    out = gl.GuidanceLink._compare(me, obs, session, None, None)  # type: ignore[arg-type]
+    assert len(seen) == 5 and counts == [] and all(t.similarity == 0.9 for t in out.targets)

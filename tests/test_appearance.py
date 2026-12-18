@@ -186,7 +186,7 @@ def test_a_sliver_of_the_picture_border_is_not_compared() -> None:
 
 
 def test_a_box_sliding_off_the_target_pad_by_a_pixel_a_frame_does_not_walk_the_template_with_it() -> None:
-    """Review 3, an exact-alignment gate refused a 5 px offset of the target pad,, no anchor let a 1 px/frame slide be
+    """Review 3, an exact-alignment gate refused a 5 px offset of the target pad, no anchor let a 1 px/frame slide be
     learnt (199 of 199 accepted, then the true target pad matched at 0.16)."""
     target = _pattern(1)
     first = _scene((600, 300), target)
@@ -197,3 +197,34 @@ def test_a_box_sliding_off_the_target_pad_by_a_pixel_a_frame_does_not_walk_the_t
         accepted += a.update(first, (600 + i, 300, 680 + i, 380), 0.3, 0.45)
     assert accepted < 30  # the slide stops being learnt once it is off the anchor (HEAD: 99 of 99)
     assert a.similarity(first, (600, 300, 680, 380)) > 0.8  # the template still is the target pad
+
+
+Scaled = tuple[Any, tuple[float, float, float, float], tuple[float, float]]
+
+
+def _turned_scaled(pattern: Any, deg: float, scale: float) -> Scaled:
+    scene = _scene((600, 300), pattern)
+    m = cv2.getRotationMatrix2D((640.0, 340.0), deg, scale)
+    turned = cv2.warpAffine(scene, m, (1280, 720), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    side = 40 * scale
+    half = side * (abs(math.cos(math.radians(deg))) + abs(math.sin(math.radians(deg))))
+    return turned, (640 - half, 340 - half, 640 + half, 340 + half), (2 * half, 2 * half)
+
+
+def test_a_turned_target_pad_is_recognised_at_any_size_the_track_may_hold_and_a_stranger_is_not() -> None:
+    """Round 4: the turned search used the track's size (an average of boxes), but a turned square's box is up to 1.41
+    times its side, and the range changes: with `expected` the turned box's own size, 30 to 60 degrees fell to 0.43
+    to 0.47, and at 1.4 times the range 45 degrees to 0.39 (the real target pad). Scales 0.7 to 1.4 of `expected`
+    are tried, and a stranger stays below the 0.45 at every one."""
+    target, other = _pattern(1), _pattern(2)
+    a = Appearance(_scene((600, 300), target), (600, 300, 680, 380))
+    for deg in (15, 30, 45, 60, -45):
+        for scale in (0.7, 1.0, 1.4):
+            for held in ("lock", "box"):  # the size the track holds: the lock's, or the turned box's own
+                picture, box, own = _turned_scaled(target, deg, scale)
+                expected = (80.0, 80.0) if held == "lock" else own
+                same = a.similarity(picture, box, expected)
+                assert same is not None and same > 0.5, (deg, scale, held, same)
+                picture, box, own = _turned_scaled(other, deg, scale)
+                stranger = a.similarity(picture, box, (80.0, 80.0) if held == "lock" else own)
+                assert stranger is not None and stranger < 0.45, (deg, scale, held, stranger)

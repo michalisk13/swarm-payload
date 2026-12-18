@@ -29,6 +29,7 @@ import logging
 import select
 import socket
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -85,6 +86,10 @@ Connect = Callable[..., WsConnection]
 
 def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
+
+
+COMPARE_CAP = 6  # boxes compared with the template in one frame (appearance.py: up to 4 ms each, a stranger's)
+COMPARE_BUDGET_S = 0.012  # ... and the time they may take together: the rest of the frame's boxes are skipped
 
 
 class GuidanceLink:
@@ -382,14 +387,40 @@ class GuidanceLink:
             self._bridge_run = None
             self._note("guidance-bridge-end", {"frames": run[1], "lasted_ms": round((capture_ns - run[0]) / 1e6, 1)})
 
+    @staticmethod
+    def _nearest(obs: Observation, session: Session) -> set[int]:
+        """Indices of the (at most COMPARE_CAP) targets nearest where the followed target is expected."""
+        boxed = [i for i, t in enumerate(obs.targets) if t.box_px is not None]
+        if len(boxed) <= COMPARE_CAP:
+            return set(boxed)
+        where = session.exclude_box(obs.frame_width or 1)
+        if where is None:
+            return set(boxed[:COMPARE_CAP])
+        cx, cy = (where[0] + where[2]) / 2, (where[1] + where[3]) / 2
+
+        def far(i: int) -> float:
+            b = obs.targets[i].box_px or (0.0, 0.0, 0.0, 0.0)
+            return abs((b[0] + b[2]) / 2 - cx) + abs((b[1] + b[3]) / 2 - cy)
+
+        return set(sorted(boxed, key=far)[:COMPARE_CAP])
+
     def _compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None) -> Observation:
         """Each box's similarity to the template of the target being followed (or of the one lost)."""
         ref = self._reference(session)
         expected = session.reference_size_px(obs.frame_width or int(self.cfg.camera.width))
         targets = []
-        for t in obs.targets:
+        # A comparison costs 1 to 3 ms with the turned and scaled templates (more for a stranger: no early end), so
+        # at most COMPARE_CAP boxes per frame are compared, the ones nearest the target's expected place first; the
+        # others carry no similarity (the gate alone decides, as with no template) and are counted, never silent.
+        near = self._nearest(obs, session)
+        started = time.perf_counter()  # a local deadline: monotonic
+        for i, t in enumerate(obs.targets):
             visual = bridged is not None and t.box_px == (bridged.x_min, bridged.y_min, bridged.x_max, bridged.y_max)
-            similarity = None if ref is None or t.box_px is None else ref.similarity(grey, t.box_px, expected)
+            skip = ref is not None and t.box_px is not None and (
+                i not in near or time.perf_counter() - started > COMPARE_BUDGET_S)
+            if skip:
+                self._count("appearance-skipped")
+            similarity = None if ref is None or t.box_px is None or skip else ref.similarity(grey, t.box_px, expected)
             targets.append(replace(t, similarity=None if similarity is None else round(similarity, 3), visual=visual))
         return replace(obs, targets=tuple(targets))
 

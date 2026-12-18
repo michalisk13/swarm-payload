@@ -35,6 +35,10 @@ ROTATED_SHIFT = 0.05  # the turned template is searched this close around the bo
 # A turned match must beat the others by this: smooth ground matches a small turned crop (strangers of the real frames:
 # median 0.32, p99 0.52, max 0.55), the real target pad turned 0.90..0.94.
 ROTATION_PENALTY = 0.2
+# The size of the target pad against `expected` (the track's box, an average of boxes): a turned square's box is up to
+# 1.41 times its side, the range changes, and the average lags. Tried in this order, the likeliest first.
+SCALES = (1.0, 0.85, 0.7, 1.2, 1.4)
+GOOD_ENOUGH = 0.75  # a turned match this good ends the search (the target pad found; strangers do not get here)
 ROTATION_SPAN_DEG = 8.0  # with a known rotation: that and this much either side
 
 
@@ -47,6 +51,7 @@ class Appearance:
         self.template: Any = None
         self.anchor: Any = None
         self._rotated: dict[float, Any] = {}  # rotated copies of the template, centre crops (cleared with it)
+        self._scaled: dict[tuple[float, float], Any] = {}  # and those made larger or smaller
         self.update(grey, box, 1.0)
 
     def copy(self) -> Appearance:
@@ -55,6 +60,7 @@ class Appearance:
         other.template = None if self.template is None else self.template.copy()
         other.anchor = None if self.anchor is None else self.anchor.copy()
         other._rotated = {}
+        other._scaled = {}
         return other
 
     @staticmethod
@@ -99,7 +105,7 @@ class Appearance:
             self.template = cv2.resize(grey[y0:y1, x0:x1], (max(8, round((x1 - x0) * k)), max(8, round((y1 - y0) * k))),
                                        interpolation=cv2.INTER_AREA).astype(np.float32)
             self.anchor = self.template.copy()
-            self._rotated = {}
+            self._rotated, self._scaled = {}, {}
             return True
         th, tw = self.template.shape
         if min_similarity is None:
@@ -111,8 +117,17 @@ class Appearance:
                 return False
             new = around[ay:ay + th, ax:ax + tw]
         self.template = (1.0 - alpha) * self.template + alpha * new
-        self._rotated = {}
+        self._rotated, self._scaled = {}, {}
         return True
+
+    def _turned(self, angle: float, scale: float) -> Any:
+        """The template turned by `angle` and made `scale` times its size (cached with the template)."""
+        key = (angle, scale)
+        if key not in self._scaled:
+            tpl = self._rotation(angle)
+            self._scaled[key] = tpl if scale == 1.0 else cv2.resize(
+                tpl, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+        return self._scaled[key]
 
     def _rotation(self, angle: float) -> Any:
         """The template turned by `angle` degrees, cut to the part that is still all target (no corners)."""
@@ -156,10 +171,10 @@ class Appearance:
                 part = cv2.resize(grey[y0:y1, x0:x1], (cw, ch), interpolation=cv2.INTER_AREA).astype(np.float32)
                 return self._score(self.template, part)[0]
         best = self._score(self._around(grey, clipped, shift), self.template)[0]
-        if expected is None:
-            return best
-        # The target pad turned: look for the template turned, at the target's own scale (the detector's box of a
-        # turned square is larger than the square, so the box's scale is not the template's).
+        if expected is None or best >= GOOD_ENOUGH:
+            return best  # (a match as good as that needs no turned search)
+        # The target pad turned: look for the template turned, near the box, at the scales of SCALES times `expected`
+        # (the box of a turned square is larger than the square, the track's size is an average, the range changes).
         k = max(tw, th) / max(1.0, *expected)
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         half = max(bw, bh, *expected) * (0.5 + ROTATED_SHIFT) + 2
@@ -172,10 +187,14 @@ class Appearance:
             angles = [s * a for a in ROTATIONS_DEG for s in (1.0, -1.0)]
         else:
             angles = [rotation_deg + d for d in (-ROTATION_SPAN_DEG, 0.0, ROTATION_SPAN_DEG)]
+        angles.sort(key=abs)  # the likeliest first, so that a good match ends the search early
         for angle in angles:
-            tpl = self._rotation(angle)
-            if region.shape[0] >= tpl.shape[0] and region.shape[1] >= tpl.shape[1]:
-                best = max(best, self._score(region, tpl)[0] - ROTATION_PENALTY)
+            for scale in SCALES:
+                tpl = self._turned(angle, scale)
+                if region.shape[0] >= tpl.shape[0] and region.shape[1] >= tpl.shape[1]:
+                    best = max(best, self._score(region, tpl)[0] - ROTATION_PENALTY)
+            if best >= GOOD_ENOUGH:
+                break
         return best
 
     def search(self, grey: Any, centre: tuple[float, float], size: tuple[float, float],
