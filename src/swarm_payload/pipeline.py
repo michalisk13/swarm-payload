@@ -27,7 +27,7 @@ from .logs import log
 from .metrics import Metrics
 from .model import Detector, FrameSource, Sighting
 from .node import backoff
-from .streamhealth import StreamHealth
+from .streamhealth import StreamHealth, blind_unless_seen
 
 LOG = logging.getLogger("swarm_payload.pipeline")
 NS = 1_000_000_000
@@ -204,7 +204,10 @@ class DetectorStage:
         self.retry.reset()
         self.health.recover("detector")
         self.health.count("frames-detected")
-        if frame.blind is not None:
+        blind = blind_unless_seen(frame, detections, self.cfg.camera.blind)
+        if frame.blind is not None and blind is None:
+            self.health.count("blind-seen")  # a target on real content: the camera sees (streamhealth.py)
+        if blind is not None:
             # Boxes found in a decoder's concealment are not sightings (the picture is still drawn and logged).
             if detections:
                 self.health.count("dropped:camera-blind")

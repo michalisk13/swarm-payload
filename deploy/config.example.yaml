@@ -63,6 +63,7 @@ camera:
   #   solid_fraction: 0.90       # or this share is flat at one exact value of any colour (a blank frame)
   #   block: 8
   #   block_stride: 3            # every 3rd block row and column is examined
+  #   seen_max_mid: 0.5          # a detection on real content (less of this share concealment blocks) proves it sees
   #   gap_ms: 250
   #
   # backend: rtsp (an Ethernet camera's RTSP stream; the SIYI A8 mini). README "SIYI A8 mini over RTSP".

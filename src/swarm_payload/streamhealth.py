@@ -41,14 +41,14 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
 from .config import BlindConfig
 from .health import Health
 from .logs import log
-from .model import Frame
+from .model import Detection, Frame
 
 LOG = logging.getLogger("swarm_payload.streamhealth")
 NS = 1_000_000_000
@@ -112,6 +112,37 @@ def blind_reason(image: Any, cfg: BlindConfig) -> str | None:
     if solid >= cfg.solid_fraction:
         return "flat"
     return None
+
+
+def blind_unless_seen(frame: Frame, detections: Sequence[Detection], cfg: BlindConfig) -> str | None:
+    """`frame.blind`, unless a detection proves the camera sees: a box in which less than `seen_max_mid` of the 8 x 8
+    blocks are the concealment's, so the picture there is a picture.
+
+    Why: ground of exactly the decoder's mid grey (the review of 2026-12-18: luma 128, noise sigma 1..2, H.265 at
+    600 kbit/s) shows the concealment's blocks over 0.4..0.96 of every frame, which no per-frame number tells from
+    the real spell (0.72 falling to 0.12), and a rise in the share does not either (a keyframe moves it by 0.13 on
+    such ground). A target found on content is the one fact a concealed picture cannot give: the detector's boxes
+    in a concealed region lie on blocks that are all the one value. So the frame stays flagged (it is counted, and
+    logged as blind), and a frame with a target found on real content is used. Without a detection the flag stands:
+    on such ground the guidance stream is then silent (the node holds, then releases stale-stream) rather than
+    claiming `visible: false`."""
+    if frame.blind is None or not detections:
+        return frame.blind
+    image = getattr(frame, "image", None)
+    shape = getattr(image, "shape", None)
+    if shape is None or len(shape) != 3:
+        return frame.blind
+    b = cfg.block
+    exact = replace(cfg, block_stride=1)
+    for d in detections:
+        x0, y0 = max(0, int(d.x_min) // b * b), max(0, int(d.y_min) // b * b)
+        x1, y1 = min(shape[1], -(-int(d.x_max) // b) * b), min(shape[0], -(-int(d.y_max) // b) * b)
+        if x1 - x0 < 2 * b or y1 - y0 < 2 * b:
+            continue
+        features = blind_features(image[y0:y1, x0:x1], exact)
+        if features is not None and features[0] < cfg.seen_max_mid:
+            return None
+    return frame.blind
 
 
 class StreamHealth:

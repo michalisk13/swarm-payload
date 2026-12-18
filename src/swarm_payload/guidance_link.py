@@ -60,6 +60,7 @@ from .metrics import Metrics
 from .model import Detection, Frame
 from .node import TokenBucket, TokenSource
 from .publisher import NodeContext
+from .streamhealth import blind_unless_seen
 from .track import Motion
 from .videofeed import reported
 from .wsclient import WsClosed, WsConnection, WsError, WsRefused
@@ -146,11 +147,12 @@ class GuidanceLink:
         """Every frame the detector was given. One it failed on says nothing about the target: no measurement."""
         if not looked or not self._open:
             return
-        if frame.blind is not None:
+        blind = blind_unless_seen(frame, detections, self.cfg.camera.blind)
+        if blind is not None:
             # The camera showed nothing it could have seen the target in (streamhealth.py): no measurement. The
             # node then sees silence (the contract's "the stream died": holds at stale_after, releases with
             # stale-stream), never `visible: false` ("looked and saw nothing"). The track coasts meanwhile.
-            self._count(f"dropped:camera-blind:{frame.blind}")
+            self._count(f"dropped:camera-blind:{blind}")
             return
         if self.guard is not None and not self.guard.confirmed_at(frame.capture_mono_ns):
             self._count("dropped:gimbal-unconfirmed")  # its angles are not those of the mount the node applies

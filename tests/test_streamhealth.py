@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +19,7 @@ from swarm_payload.framequeue import FrameQueue
 from swarm_payload.health import Health
 from swarm_payload.model import Detection, Frame, Sighting
 from swarm_payload.pipeline import DetectorStage
-from swarm_payload.streamhealth import StreamHealth, blind_features, blind_reason
+from swarm_payload.streamhealth import StreamHealth, blind_features, blind_reason, blind_unless_seen
 
 CFG = BlindConfig()
 RNG = np.random.default_rng(3)
@@ -125,6 +126,65 @@ def test_a_blind_spell_degrades_marks_its_frames_and_recovers() -> None:
     assert (status["blind_frames"], status["blind_spells"], status["blind"]) == (3, 1, None)
     assert status["longest_blind_ms"] == pytest.approx(120.0)
     assert health.counters["camera-blind:grey"] == 3
+
+
+TARGET_PAD_ON_GREY = ["sigma1", "sigma2", "sigma1_gradient"]
+
+
+def _pad_box(image: np.ndarray) -> Detection:
+    """The detector's box of the red target pad (the scene of tests/fixtures: 160 px, red, on luma-128 ground)."""
+    ys, xs = np.nonzero((image[:, :, 2] > 200) & (image[:, :, 0] < 60))
+    return Detection("target", 0.9, float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+
+
+@pytest.mark.parametrize("name", TARGET_PAD_ON_GREY)
+def test_a_red_target_pad_on_ground_of_the_decoders_own_mid_grey_is_used_not_dropped_as_blind(name: str) -> None:
+    """Regression (review 2): luma 128 ground with noise of sigma 1 or 2 (a gradient of 3 levels in one), a red
+    target pad of 160 px, libx265 at 600 kbit/s (tests/fixtures, 20 frames of 1280 x 720): the ground's flat blocks
+    are exactly the decoder's (130, 130, 130) over up to 0.96 of the picture, every frame is flagged by the
+    signature, and the target pad was dropped from the guidance stream in plain view. A detection on real content
+    proves the camera sees; without a detection the flag stands."""
+    cv2 = pytest.importorskip("cv2")
+    capture = cv2.VideoCapture(str(Path(__file__).with_name("fixtures") / f"target_pad_on_mid_grey_{name}.mkv"))
+    seen = flagged = 0
+    while True:
+        ok, image = capture.read()
+        if not ok:
+            break
+        seen += 1
+        flagged += blind_reason(image, CFG) is not None
+        f = replace(frame(FakeClock(), image), blind=blind_reason(image, CFG))
+        assert blind_unless_seen(f, [_pad_box(image)], CFG) is None, (name, seen)
+        assert blind_unless_seen(f, [], CFG) == f.blind  # nothing found: the flag stands
+    assert seen == 20 and flagged >= 19  # the per-frame signature does fire on this ground: the detection decides
+
+
+def test_a_detection_inside_the_concealment_does_not_excuse_it() -> None:
+    """The detector may hallucinate on concealed blocks; a box there, or mostly there, proves nothing."""
+    image = concealed(scene_rows=200)  # the top 200 rows are a picture, the rest the decoder's fill
+    f = replace(frame(FakeClock(), image), blind=blind_reason(image, CFG))
+    assert f.blind == "grey"
+    inside = Detection("target", 0.9, 400.0, 400.0, 520.0, 520.0)
+    assert blind_unless_seen(f, [inside], CFG) == "grey"
+    on_picture = Detection("target", 0.9, 400.0, 40.0, 520.0, 160.0)
+    assert blind_unless_seen(f, [on_picture], CFG) is None
+    assert blind_unless_seen(f, [Detection("target", 0.9, 402.0, 402.0, 406.0, 406.0)], CFG) == "grey"  # under 2 blocks
+
+
+def test_the_pipeline_uses_a_target_found_on_real_content_in_a_flagged_frame() -> None:
+    cv2 = pytest.importorskip("cv2")
+    capture = cv2.VideoCapture(str(Path(__file__).with_name("fixtures") / "target_pad_on_mid_grey_sigma1.mkv"))
+    ok, image = capture.read()
+    assert ok
+    box = replace(_pad_box(image), label=next(iter(make_config().reports.subjects)))
+    cfg = make_config()
+    clock = FakeClock()
+    queue, offers, health = FrameQueue(4), Offers(), Health(clock.seconds)
+    st = DetectorStage(MockDetector(cfg.detector, lambda f: [box]), cfg, queue, offers, health, threading.Event(),
+                       clock)
+    queue.put(Frame(1, clock(), clock(), "arrival", 1280, 720, image, blind="grey"))
+    st.step()
+    assert len(offers.offers) == 1 and health.counters["blind-seen"] == 1
 
 
 def test_a_gap_in_the_stream_is_counted_and_its_length_kept() -> None:

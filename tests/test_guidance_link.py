@@ -172,6 +172,24 @@ def test_a_blind_camera_sends_silence_not_visible_false(server: FakeWsServer, ri
     assert conn.messages("measurement")[1:] == [] and rig.counter("dropped:camera-blind:grey") == 3
 
 
+def test_a_target_pad_on_the_decoders_own_mid_grey_is_measured_though_the_picture_is_flagged(
+        server: FakeWsServer, rig: Rig) -> None:
+    """Regression (review 2): ground of exactly the concealment's grey flags every frame; a detection on real content
+    (the target pad, red) proves the camera sees and the measurement goes out, while one on grey stays silent."""
+    np = pytest.importorskip("numpy")
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    image = np.full((720, 1280, 3), 130, np.uint8)
+    image[300:460, 560:720] = (0, 0, 255)
+    box = pad(x=641, y=360)
+    rig.link.show(replace(frame(100, 20.0), image=image, blind="grey"), [pad(x=100, y=100)], True, 0, 0)  # on grey
+    wait_for(lambda: rig.counter("dropped:camera-blind:grey") == 1)
+    rig.link.show(replace(frame(101, 20.0), image=image, blind="grey"), [box], True, 0, 0)
+    m = conn.next(kind="measurement")
+    assert m["visible"] is True
+    assert conn.messages("measurement")[1:] == [] and rig.counter("dropped:camera-blind:grey") == 1
+
+
 def test_stale_frames_never_reach_the_wire_and_readiness_says_why(server: FakeWsServer, rig: Rig) -> None:
     conn = open_stream(server, rig)
     lock(conn, rig)

@@ -115,6 +115,9 @@ class BlindConfig:
     block: int = 8  # the codec's block, pixels
     block_stride: int = 3  # every n-th block row and column is examined
     gap_ms: float = 250.0
+    # A detection whose box holds less than this share of the concealment's blocks is proof the camera sees there
+    # (streamhealth.blind_unless_seen): ground of exactly the decoder's grey flags the picture, a target on it is seen.
+    seen_max_mid: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -487,6 +490,7 @@ def _blind(s: _Section) -> BlindConfig:
         block=s.num("block", BlindConfig.block, 4, 32, integer=True),
         block_stride=s.num("block_stride", BlindConfig.block_stride, 1, 16, integer=True),
         gap_ms=float(s.num("gap_ms", BlindConfig.gap_ms, 20.0, 10_000.0)),
+        seen_max_mid=float(s.num("seen_max_mid", BlindConfig.seen_max_mid, 0.0, 1.0)),
     )
     s.done()
     return out
