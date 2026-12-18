@@ -523,7 +523,7 @@ def test_boxes_of_one_pad_are_merged_and_the_sent_position_is_steady() -> None:
     track = r.lock()
     angles = []
     for i in range(60):
-        jitter = 10 if i % 2 else -10  # a second, offset box of the same pad: the detector's duplicate
+        jitter = 10 if i % 2 else -10  # a second, offset box of the same target pad: the detector's duplicate
         [m] = r.see(pad(x=640, confidence=0.9), pad(x=640 + jitter, y=360 + jitter, confidence=0.6, size=70))
         assert m["track_id"] == track
         angles.append(m["angle_x_rad"])

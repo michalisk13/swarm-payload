@@ -383,12 +383,14 @@ def test_the_template_carries_the_lock_over_a_frame_the_detector_missed_and_only
     wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
     rig.show(pad(), image=_picture((640, 360)))
     wait_for(lambda: any(m["visible"] for m in conn.messages("measurement")))
-    # The detector gives nothing, the target pad is where it was: the template finds it, a measurement is visible.
+    time.sleep(0.2)  # let the worker finish what it was given (it takes only the newest frame)
     before = len(conn.messages("measurement"))
+    # The detector gives nothing, the target pad is where it was: the template finds it, a measurement is visible.
     rig.show(image=_picture((640, 360)))
-    wait_for(lambda: len(conn.messages("measurement")) > before)
+    wait_for(lambda: len(conn.messages("measurement")) == before + 1)
     assert conn.messages("measurement")[-1]["visible"] is True and rig.counter("bridge-found") == 1
+    time.sleep(0.2)
     # The detector gives nothing and the target pad is gone from the picture: nothing is invented.
     rig.show(image=_picture(None))
-    wait_for(lambda: len(conn.messages("measurement")) > before + 1)
+    wait_for(lambda: len(conn.messages("measurement")) == before + 2)
     assert conn.messages("measurement")[-1]["visible"] is False and rig.counter("bridge-found") == 1

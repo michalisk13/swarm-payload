@@ -595,7 +595,8 @@ class Session:
         if self.track is not None and self.track.id == lock.track_id:
             self.track = None
         # Only a lock lost with the target out of sight leaves something to follow. After a task's normal end
-        # (or the operator's, a failsafe's) the next request is a new pad: a prior would refuse it (review 2026-12-18).
+        # (or the operator's, a failsafe's) the next request is a new target pad: a prior would refuse it
+        # (review of 2026-12-18).
         self.prior, self.carried = None, (last if reason in LOST_RELEASES else None)
         self._sends.clear()
         self.note("guidance-released", {"lock": lock.lock_id, "reason": reason})
