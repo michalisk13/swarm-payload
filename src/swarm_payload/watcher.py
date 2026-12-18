@@ -13,7 +13,7 @@ import threading
 from typing import Any
 
 from ._vendor import swarm_apps_v2 as v2
-from .config import CameraConfig
+from .config import CameraConfig, GimbalTiltConfig
 from .health import Health
 from .logs import log
 from .node import REPORT_STATES, NodeApi, NodeError, backoff, code_key, mission_subjects, to_problem
@@ -28,11 +28,14 @@ MAX_EVENT_BYTES = 64 * 1024
 
 class Watcher:
     def __init__(self, api: NodeApi, camera: CameraConfig, context: NodeContext, health: Health,
-                 stop: threading.Event, stabilised: str = "none") -> None:
+                 stop: threading.Event, stabilised: str = "none", tilt: GimbalTiltConfig | None = None) -> None:
         self.api, self.cfg, self.context, self.health, self.stop = api, camera, context, health, stop
         # What the gimbal, as this service keeps it, holds against the horizon (config.gimbal_stabilisation): the
         # node's declaration of the camera must say the same, or it turns every bearing in the wrong frame.
         self.stabilised = stabilised
+        # gimbal.tilt when the gimbal's pitch follows the node (None: one fixed pitch). The node must declare the
+        # same (`mount.tilt`), with a range this drone's own bounds allow: see _tilt_problem.
+        self.tilt = tilt if tilt is not None and tilt.dynamic else None
         self.camera_id = camera.camera_id
         self._wait = 0.0
         self._failure = ""  # the readiness reason of the last failed refresh
@@ -100,9 +103,32 @@ class Watcher:
                                 "pitch_roll, lock: never matches)")
             return None
         self.health.recover("camera-stabilisation-mismatch")
+        problem = self._tilt_problem(mount.get("tilt"))
+        if problem is not None:
+            self.health.degrade("camera-tilt-mismatch", f"{self.camera_id}: {problem}")
+            return None
+        self.health.recover("camera-tilt-mismatch")
         if self.cfg.intrinsics.source == "config":
             return CameraModel.from_config(self.camera_id, self.cfg.intrinsics)
         return CameraModel.from_api(declared)
+
+    def _tilt_problem(self, told: Any) -> str | None:
+        """Why no bearing may be published: the node and this service disagree on whether the camera tilts with
+        the height, or on how far. One side tilting a camera the other believes fixed is a wrong bearing without
+        an error (a node that does not know `mount.tilt` declares none: fixed)."""
+        dynamic = isinstance(told, dict) and told.get("dynamic") is True
+        if self.tilt is None:
+            return ("the node declares its tilt dynamic (mount.tilt), gimbal.tilt.dynamic is off here"
+                    if dynamic else None)
+        if not dynamic:
+            return None  # the node keeps one tilt: tilt.py takes the gimbal to gimbal.pitch_deg and states nothing
+        low, high = told.get("max_deg"), told.get("min_deg")  # the node's are below the horizon, positive
+        if not all(isinstance(v, int | float) and not isinstance(v, bool) for v in (low, high)):
+            return "the node's mount.tilt states no min_deg and max_deg"
+        if -float(low) < self.tilt.min_pitch_deg or -float(high) > self.tilt.max_pitch_deg:
+            return (f"the node may ask for pitch {-float(low):g}..{-float(high):g} deg, gimbal.tilt allows "
+                    f"{self.tilt.min_pitch_deg:g}..{self.tilt.max_pitch_deg:g}")
+        return None
 
     def run_once(self) -> None:
         """Refresh if needed, then follow the stream until it ends; the worker loop calls this again."""

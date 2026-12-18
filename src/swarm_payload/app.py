@@ -53,6 +53,7 @@ from .node import NodeApi, NodeError, TokenSource, load_token
 from .pipeline import CameraStage, DetectorStage, SightingSink
 from .publisher import NodeContext, Publisher
 from .siyi import SiyiClient
+from .tilt import TiltFollower
 from .videofeed import DetectorTap, FrameSink, VideoFeed
 from .videoout import VideoOut
 from .watcher import Watcher
@@ -64,7 +65,7 @@ HANG_WATCHED = ("camera", "detector", "publisher")
 # Workers that may sit in a bounded network wait longer than the join: daemons, so that a silent socket
 # never holds shutdown. They hold no device (the camera and the accelerator are the joined workers').
 FPS_WINDOW = 26  # pictures the header's frame rate is averaged over: one second at 25 fps
-DAEMON_WORKERS = ("watcher", "gimbal", "guidance")
+DAEMON_WORKERS = ("watcher", "gimbal", "guidance", "tilt")
 # The camera stage's counters that tick whenever the stream had to be opened again.
 CAMERA_REOPEN_COUNTERS = ("camera-open-failed", "camera-read-failed", "camera-stall-reopen")
 
@@ -119,17 +120,27 @@ class App:
             NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s, lambda: now_ns() / 1e9),
             self.context, self.health, now_ns, run_id, self.metrics, cfg.camera.fps)
         self.watcher = Watcher(NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s),
-                               cfg.camera, self.context, self.health, self.stop, gimbal_stabilisation(cfg.gimbal))
+                               cfg.camera, self.context, self.health, self.stop, gimbal_stabilisation(cfg.gimbal),
+                               cfg.gimbal.tilt if cfg.gimbal is not None else None)
         self.camera = CameraStage(source or make_source(cfg.camera), self.queue, self.health, self.stop, now_ns,
                                   cfg.camera.fps, self.metrics)
         sink: SightingSink = self.publisher
         self.gimbal: GimbalKeeper | None = None
+        self.tilt: TiltFollower | None = None
         if cfg.gimbal is not None:
             self.gimbal = GimbalKeeper(cfg.gimbal, self.health, self.stop, now_ns, connect=gimbal_connect,
                                        disturbed=self._camera_reopens,
                                        airframe=airframe_reader(NodeApi.connect(
                                            node.url, self.tokens, node.timeout_s, node.requests_per_s)))
-            sink = SightingGate(self.publisher, self.gimbal, self.health)
+            # gimbal.tilt.dynamic: the pitch follows what the node asks for (tilt.py), and every sighting states
+            # the pitch the gimbal read back for its frame. Off: one pitch, nothing stated, as before.
+            dynamic = cfg.gimbal.tilt.dynamic
+            sink = SightingGate(self.publisher, self.gimbal, self.health, self.gimbal.stamp if dynamic else None)
+            if dynamic:
+                self.tilt = TiltFollower(
+                    cfg.gimbal.tilt, cfg.camera.camera_id,
+                    NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s), self.gimbal,
+                    self.health, self.stop, now_ns, cfg.gimbal.pitch_deg)
         if cfg.reports.confirm.count > 1:
             sink = Confirmation(sink, cfg.reports.confirm, self.health)  # before the gate: it sees every picture
         if video is None and cfg.video_out.enabled:
@@ -140,6 +151,8 @@ class App:
         self.guidance: GuidanceLink | None = None
         if cfg.guidance.enabled:
             self.guidance = GuidanceLink(cfg, self.tokens, self.context, self.health, self.metrics, now_ns, self.gimbal)
+            if self.tilt is not None and self.gimbal is not None:
+                self.guidance.stamp = self.gimbal.stamp
             backend = DetectorTap(backend, self.guidance.show, now_ns)  # inside the video's tap: it goes first
         if self.feed is not None:
             backend = DetectorTap(backend, self._show, now_ns)
@@ -214,6 +227,8 @@ class App:
             workers["gimbal"] = (self.gimbal.step, self.gimbal.close)
         if self.guidance is not None:
             workers["guidance"] = (self.guidance.step, self.guidance.close)
+        if self.tilt is not None:
+            workers["tilt"] = (self.tilt.step, None)
         if self.video is not None:
             self.video.start()
         if self.detection_log is not None:
@@ -230,7 +245,11 @@ class App:
         log(LOG, logging.INFO, "started", camera=self.cfg.camera.backend, detector=self.cfg.detector.backend,
             node=self.cfg.node.url, kind=self.cfg.reports.kind,
             gimbal=None if gimbal is None else f"{gimbal.mode} {gimbal.pitch_deg:g} deg",
+            tilt="dynamic" if self.tilt is not None else None,
             video_out=(video.udp_target if video.sink == "udp" else video.sink) if self.video is not None else None)
+        if gimbal is not None and gimbal.tilt.inactive:
+            # A follow gimbal whose tilt stays fixed although nothing turns the dynamic tilt off: say why.
+            log(LOG, logging.WARNING, "tilt-not-dynamic", detail=gimbal.tilt.inactive)
         if gimbal is not None and gimbal.mode != "fpv":
             # follow: right when the node declares the camera `stabilised: pitch_roll` (the watcher checks it and
             # publishes nothing otherwise). lock: the heading is held against the earth, no node can turn that.
@@ -254,6 +273,10 @@ class App:
             "camera": getattr(self.camera.source, "stats", None),
             # None: not configured (the service never talks to the gimbal) / video out is off.
             "gimbal": self.gimbal.status() if self.gimbal is not None else None,
+            # None: gimbal.tilt.dynamic is off (one fixed pitch). Else what the node asks for, or why it is held.
+            "tilt": self.tilt.status() if self.tilt is not None else (
+                {"following": False, "held": "not-dynamic", "why": self.cfg.gimbal.tilt.inactive}
+                if self.cfg.gimbal is not None and self.cfg.gimbal.tilt.inactive else None),
             "video_out": self.video.stats() if self.video is not None else None,
             "guidance": self.guidance.status() if self.guidance is not None else None,
             "detection_log": self.detection_log.stats() if self.detection_log is not None else None,

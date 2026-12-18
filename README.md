@@ -665,6 +665,48 @@ talks to the gimbal.
 - At shutdown the gimbal is left as it is. `deploy/gimbal.sh` and `siyi_cli` still work beside the service;
   a mode set by hand is put back at the next re-check.
 
+### The pitch follows the flight height (`gimbal.tilt`, on by default)
+
+Requested in the field on 2026-12-18: every change of search height meant editing two files over SSH and two
+restarts. For a gimbal kept in follow the pitch is therefore no longer one number. It is **on without anything
+written** (the operator's decision of 2026-12-18); `gimbal.tilt.dynamic: false` here, or better the node's
+`cameras[].mount.tilt.dynamic: false` (this service follows what the node declares), keeps `pitch_deg` as the one
+pitch:
+
+- **The node decides, this service moves and vouches.** The node works the tilt out from the drone's height
+  above home and serves it with its camera declaration (`GET /api/v2/self/cameras`, `mount.tilt.wanted_pitch_deg`;
+  swarm-orchestrator `docs/design/camera-dynamic-tilt.md`). `tilt.py` reads it every `poll_s` and hands it to the
+  keeper, which points the gimbal with the same measured procedure as at start.
+- **While the gimbal moves nothing is published.** From the moment a new pitch is taken until its read-back is
+  within `tolerance_deg`, every sighting and measurement is dropped and counted (`dropped:gimbal-unconfirmed`,
+  `dropped:gimbal-pitch-unknown`). The move itself does not degrade readiness; a move that fails does (`gimbal`).
+- **Every sighting states the pitch the gimbal read back** (`camera_pitch_deg`, in `bearing_sighting.v1` and in the
+  target stream's `measurement`): the node turns the bearing with that, never with what it asked for. The reading
+  is taken when the move is confirmed and again at every re-check (`recheck_s`, 5 s for the first minute); a
+  reading that left the tolerance has the gimbal pointed again. It is not read for every frame: the A8's attitude
+  rate and delay are not measured.
+- **Held, and said**: the node not answering, a value that is not a number, or one outside
+  `min_pitch_deg..max_pitch_deg` keeps the last confirmed pitch (at start `gimbal.pitch_deg`), and what is
+  published still states the pitch read back. The status file's `tilt` says which (`held`) and how old what is
+  followed is (`age_s`); `doctor`'s service line shows it. Out of range is also a readiness reason
+  (`tilt:out-of-range`).
+- **The node's switch is the switch.** A node that declares no `mount.tilt` (an older node, or one with
+  `cameras[].mount.tilt.dynamic: false`) is followed too: the gimbal is taken back to `gimbal.pitch_deg`, no
+  pitch is stated, and the service behaves as it did before (`tilt.held: node-static`, not a fault). Going from
+  one to the other is a move like any other: nothing captured before it is published after it.
+- **Where it cannot work it is not on**: without a `gimbal` section, in `fpv` or `lock`, or with a `pitch_deg`
+  outside the bounds, nothing changes and no file needs editing. A follow gimbal left fixed for that last reason
+  says so (start log `tilt-not-dynamic`, status `tilt.why`). `dynamic: true` written where it cannot work stops
+  the service at start.
+- **What still must agree.** `gimbal.pitch_deg` stays the pitch to start at and must still be the mount's and the
+  node's declared `pitch_deg`. A node that declares `mount.tilt` while `dynamic: false` is written here, or whose
+  range lies outside this drone's bounds: readiness carries `camera-tilt-mismatch` and no bearing is published.
+- **The bounds are this drone's**: `min_pitch_deg` -55 by default because drone 1's own landing leg is in the
+  picture at -60.
+
+Not verified on a gimbal: everything above ran against the tests' scripted camera only. Before a flight: the bench
+list in the node's design note, section 9.
+
 ### Drone 1 (the demo drone) and the others
 
 Only drone 1 carries the SIYI HM30 air unit, so only drone 1 sends video. Everything else is the same.
