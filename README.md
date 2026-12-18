@@ -503,10 +503,13 @@ talks to the gimbal.
 - At shutdown the gimbal is left as it is. `deploy/gimbal.sh` and `siyi_cli` still work beside the service;
   a mode set by hand is put back at the next re-check.
 
-### The pitch follows the flight height (`gimbal.tilt`, off by default)
+### The pitch follows the flight height (`gimbal.tilt`, on by default)
 
 Requested in the field on 2026-12-18: every change of search height meant editing two files over SSH and two
-restarts. With `gimbal.tilt.dynamic: true` (follow only) the pitch is no longer one number:
+restarts. For a gimbal kept in follow the pitch is therefore no longer one number. It is **on without anything
+written** (the operator's decision of 2026-12-18); `gimbal.tilt.dynamic: false` here, or better the node's
+`cameras[].mount.tilt.dynamic: false` (this service follows what the node declares), keeps `pitch_deg` as the one
+pitch:
 
 - **The node decides, this service moves and vouches.** The node works the tilt out from the drone's height
   above home and serves it with its camera declaration (`GET /api/v2/self/cameras`, `mount.tilt.wanted_pitch_deg`;

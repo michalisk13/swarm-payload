@@ -223,7 +223,8 @@ GIMBAL_MOUNT_MARGIN_DEG = 5.0
 
 # What `gimbal.tilt.dynamic` is for a gimbal whose configuration does not state it and whose pitch can follow the
 # node (mode follow, `pitch_deg` inside the tilt's bounds). Any other gimbal is never dynamic unless asked.
-TILT_DYNAMIC_BY_DEFAULT = False
+# ON: the operator's decision of 2026-12-18.
+TILT_DYNAMIC_BY_DEFAULT = True
 
 
 @dataclass(frozen=True)

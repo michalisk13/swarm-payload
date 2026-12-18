@@ -122,10 +122,11 @@ gimbal:
   # Stays warn until the comparison has been seen right on the drone (README, "Not verified").
   angle_check: warn
   angle_tolerance_deg: 5
-  # The pitch follows the flight height (README "The pitch follows the flight height"). OFF: pitch_deg above is
-  # the one pitch kept. On needs mode follow, the node's cameras[].mount.tilt.dynamic, and the bench checks.
+  # The pitch follows the flight height (README "The pitch follows the flight height"). ON without anything
+  # written, for a gimbal in `mode: follow` only (in fpv or lock nothing changes); it does what the node
+  # declares (cameras[].mount.tilt), so the node's switch turns it off for both. To keep pitch_deg above as the
+  # one pitch whatever the node says, add `dynamic: false` here.
   tilt:
-    dynamic: false
     min_pitch_deg: -55                 # the steepest ever commanded (drone 1: its landing leg is in view at -60)
     max_pitch_deg: -30                 # the shallowest
     poll_s: 1                          # how often the node is asked what it wants

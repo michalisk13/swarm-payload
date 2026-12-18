@@ -55,10 +55,11 @@ def rig_for(camera: FakeCamera, **gimbal: Any) -> Rig:
 # --- configuration -------------------------------------------------------------------------------------------------
 
 
-def test_the_switch_is_off_by_default() -> None:
+def test_the_switch_is_on_by_default() -> None:
     cfg = make_config(camera=MOUNT, gimbal=FOLLOW).gimbal
-    assert config_module.TILT_DYNAMIC_BY_DEFAULT is False
-    assert cfg is not None and cfg.tilt == GimbalTiltConfig() and cfg.tilt.dynamic is False
+    assert config_module.TILT_DYNAMIC_BY_DEFAULT is True
+    assert cfg is not None and cfg.tilt == GimbalTiltConfig(dynamic=True)
+    assert GimbalTiltConfig().dynamic is False  # a gimbal the file does not describe is never dynamic
 
 
 @pytest.fixture
