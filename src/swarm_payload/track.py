@@ -191,7 +191,7 @@ class Track:
         r2, v2 = motion.meas_sigma ** 2, motion.velocity_sigma ** 2
         self._axes = (_Axis(first.u, r2, v2), _Axis(first.v, r2, v2))
         self.last_ns = first.capture_mono_ns  # the instant the filter's state is at: the last detection or coast
-        self.seen_ns = first.capture_mono_ns  # capture time of the last detection taken
+        self.seen_ns = first.capture_mono_ns  # capture time of the last real detection taken (a template find is not one)
         self.coasted_s = 0.0  # seconds the state has been moved on without a detection (coast)
         self.u, self.v = first.u, first.v  # the last measured position
         self.missed = 0  # looked-at frames in a row without it
@@ -261,8 +261,15 @@ class Track:
             else:
                 axis.update(z, dt, q, r2, d)
         self.last_ns = max(self.last_ns, point.capture_mono_ns)
+        self.u, self.v = point.u, point.v
+        if getattr(point, "visual", False):
+            # A find by the template is the picture's own answer, not a detection: it moves the estimate but is
+            # neither a confirmation, nor a reset of the clocks (`seen_ns`, `coasted_s`, `missed`) that bound
+            # how long a lock may live without the detector, or a template that matches anything would hold it.
+            self.updates += 1
+            return
         self.seen_ns, self.coasted_s = max(self.seen_ns, point.capture_mono_ns), 0.0
-        self.u, self.v, self.missed = point.u, point.v, 0
+        self.missed = 0
         self.updates += 1
         self.hits.append(True)
         width, height = float(getattr(point, "width", 0.0)), float(getattr(point, "height", 0.0))

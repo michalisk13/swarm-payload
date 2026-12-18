@@ -1009,7 +1009,9 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   does not take the lock; a relock inherits the lost track's template. Where the detector gave nothing for the
   locked target, the template is searched within 0.75 box sizes of the expected place for at most `bridge_s` (1 s), and a
   find of at least 0.6 is a visible measurement with three times the noise that never feeds the template
-  (`bridge-found`). **A new track is proposed once seen in 3 of the last 5 frames** (`candidate-unconfirmed`
+  (`bridge-found`). A find is not a detection: it does not count as a confirmation hit and does not restart the
+  clocks, so a lock lives at most `bridge_s` on finds alone and is lost after `lost_after_s` (3 s) without a real
+  detection, however well the template matches. **A new track is proposed once seen in 3 of the last 5 frames** (`candidate-unconfirmed`
   counts the frames before). Measurement noise is the base 0.003 frame widths, 1.6 times it for a box cut off by
   the picture's border (measured: those boxes have 2 to 2.5 times the innovation variance of the others);
   nothing in the logs shows it growing with the box's width in the 0.02..0.15 frame widths the flights had, so that

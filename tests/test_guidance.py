@@ -682,3 +682,28 @@ def test_a_different_red_object_inside_the_gate_does_not_take_the_lock() -> None
         r.see()
     [m] = _sim(r, {635: 0.1}, pad(x=635))
     assert m["visible"] is False and r.counts["identity-refused:appearance"] == 2
+
+
+def _visual_frame(r: Rig, x: float) -> list[dict[str, Any]]:
+    """A frame whose only target is a template find (`visual`), as guidance_link makes one."""
+    r.clock.advance(PERIOD_S)
+    f = frame(age_ms=r.age_ms, now_ns=r.clock(), sigma_us=r.sigma_us)
+    obs = observe(f, [pad(x=x, confidence=0.5)], MODEL, SUBJECTS)
+    obs = replace(obs, targets=tuple(replace(t, visual=True) for t in obs.targets))
+    return r._keep(r.s.on_frame(obs, r.clock()))
+
+
+def test_template_finds_alone_hold_a_lock_for_bridge_s_and_lost_after_ends_it() -> None:
+    """Regression (review 2): finds went through Track.take and reset the unseen clock, so 10 s of finds with no
+    detection stayed visible and the lock was never lost."""
+    r = Rig(max_missed=3)
+    r.lock()
+    for _ in range(5):
+        r.see(pad(x=640))
+    visible = 0
+    for _ in range(250):  # 10 s without one real detection
+        out = _visual_frame(r, 640)
+        visible += bool(out and out[0].get("visible"))
+    assert visible <= int(1.0 / PERIOD_S) + 1  # bridge_s 1 s of finds, then silence
+    assert r.counts["track-lost"] == 1
+    assert r.s.expected_px(1280, 1.0, r.clock()) is None

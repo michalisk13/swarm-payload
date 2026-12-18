@@ -214,7 +214,8 @@ class GuidanceLink:
                                                                     velocity_horizon_s=g.velocity_horizon_s,
                                                                     drift_sigma=g.drift_sigma),
                                lost_after_s=g.lost_after_s, relock_gate=g.relock_gate,
-                               relock_window_s=g.relock_window_s, confirm=(g.confirm_hits, g.confirm_window))
+                               relock_window_s=g.relock_window_s, confirm=(g.confirm_hits, g.confirm_window),
+                               bridge_s=g.bridge_s)
         try:
             self._send(conn, self.session.start(now))
         except WsClosed as closed:

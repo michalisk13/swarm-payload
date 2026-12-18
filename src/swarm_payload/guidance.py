@@ -395,13 +395,14 @@ class Session:
                  relock_gate: float | None = None, relock_window_s: float = RELOCK_WINDOW_DEFAULT_S,
                  attitude_at: Callable[[int], Attitude | None] | None = None,
                  confirm: tuple[int, int] = (3, 5), reacquire_min_similarity: float = REACQUIRE_MIN_SIMILARITY,
-                 size_ratio_max: float = SIZE_RATIO_MAX) -> None:
+                 size_ratio_max: float = SIZE_RATIO_MAX, bridge_s: float = 1.0) -> None:
         self.hello, self.max_missed = hello, max_missed
         # `gate` is the Euclidean ceiling of the association (frame widths); the filter's own gate is inside it.
         self.motion = replace(motion or Motion(), max_gate=gate)
         self.relock_gate = gate if relock_gate is None else relock_gate
         # Replaced by the node's own lost-after when `welcome` carries it: the locked track coasts that long.
         self.lost_after_s, self.relock_window_s = lost_after_s, relock_window_s
+        self.bridge_s = bridge_s  # a template find counts at most this long after the last real detection
         self.count, self.note = count, note
         # The camera's attitude at a capture instant (None: none sampled around it). Two samples give the image
         # displacement the camera's own turn caused, so a track is predicted through a turn instead of guessing a
@@ -762,11 +763,16 @@ class Session:
     def _follow(self, obs: Observation, now_ns: int) -> Target | None:
         if self.track is not None:
             shift = self._shift(self.track)
+            # A template find counts only within `bridge_s` of the last real detection, however the finder was
+            # configured: past it the lock coasts and `lost_after_s` runs, so a template that matches anything
+            # cannot hold a lock for ever.
+            late = self.track.unseen_s(obs.capture_mono_ns) > self.bridge_s
+            targets = tuple(t for t in obs.targets if not (t.visual and late))
             # A target back after more than the velocity horizon without a detection is a re-acquisition.
-            index = self._choose(self.track, obs.targets, None, shift,
+            index = self._choose(self.track, targets, None, shift,
                                  self.track.unseen_s(obs.capture_mono_ns) > self.motion.velocity_horizon_s)
             if index is not None:
-                target = obs.targets[index]
+                target = targets[index]
                 if self.track.missed:
                     self.count("track-reattached")
                     self.note("guidance-track-reattached", {"track": self.track.id, "missed": self.track.missed,
