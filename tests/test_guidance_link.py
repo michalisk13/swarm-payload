@@ -484,3 +484,16 @@ def test_the_first_frame_and_a_failed_measure_give_a_result_without_a_matrix_so_
         rig.link._ego = ego  # type: ignore[assignment]
         result = rig.link._measure_ego(replace(frame(1), image=image), Session_stub)  # type: ignore[arg-type]
         assert result is not None and result.h is None
+
+
+def test_a_run_of_template_finds_is_logged_at_both_ends(server: FakeWsServer, rig: Rig,
+                                                         caplog: pytest.LogCaptureFixture) -> None:
+    """Review 2 (e): the measurement carries no mark for a find (backlog C9), so the run is on record."""
+    session = _Ref([], "t", (0, 0, 1, 1))
+    session.lock = None  # type: ignore[attr-defined]
+    with caplog.at_level("INFO"):
+        for i, found in enumerate([False, True, True, True, False, False]):
+            rig.link._bridge_run_note(session, found, i * 40_000_000)  # type: ignore[arg-type]
+    text = " ".join(r.getMessage() + str(getattr(r, "fields", "")) + str(r.__dict__) for r in caplog.records)
+    assert text.count("guidance-bridge-start") >= 1 and text.count("guidance-bridge-end") >= 1
+    assert "'frames': 3" in text or "frames=3" in text or '"frames": 3' in text

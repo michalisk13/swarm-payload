@@ -118,6 +118,9 @@ class GuidanceLink:
         self._attempts = 0
         self._last_end: str | None = None
         self._snapshot: dict[str, Any] | None = None
+        # A run of template finds in a row: (capture time of the first, frames). The node's measurement has no field
+        # to say a find is not a detection (backlog C9), so the run is logged here, start and end, and counted.
+        self._bridge_run: tuple[int, int] | None = None
         self._bank: dict[str, Any] = {}  # appearance.Appearance by track id, newest last, a few only
         self._appearance_ok = cfg.guidance.appearance
         self._ego: Any = None  # egomotion.EgoMotion, on the worker's thread; None: off or OpenCV missing
@@ -278,6 +281,7 @@ class GuidanceLink:
         ego = self._measure_ego(frame, session)
         if grey is not None:
             kept, bridged = self._bridge(session, frame, grey, kept, ego)
+        self._bridge_run_note(session, bridged is not None, frame.capture_mono_ns)
         try:
             obs = observe(frame, kept, camera, self.cfg.reports.subjects, self.cfg.camera.capture_sigma_us)
         except ValueError:
@@ -353,6 +357,19 @@ class GuidanceLink:
             return kept, None
         self._count("bridge-found")
         return [*kept, box], box
+
+    def _bridge_run_note(self, session: Session, found: bool, capture_ns: int) -> None:
+        """Logs when the lock starts and stops living on template finds (counter `bridge-found` is per frame): the
+        measurements of such a run say `visible: true` with three times the noise and the node cannot tell them from
+        detections (backlog C9), so the record is here."""
+        run = self._bridge_run
+        if found:
+            self._bridge_run = (capture_ns, 1) if run is None else (run[0], run[1] + 1)
+            if run is None:
+                self._note("guidance-bridge-start", {"lock": session.lock.lock_id if session.lock else None})
+        elif run is not None:
+            self._bridge_run = None
+            self._note("guidance-bridge-end", {"frames": run[1], "lasted_ms": round((capture_ns - run[0]) / 1e6, 1)})
 
     def _compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None) -> Observation:
         """Each box's similarity to the template of the target being followed (or of the one lost)."""
