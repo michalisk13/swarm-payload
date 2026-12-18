@@ -85,3 +85,25 @@ def test_a_copy_is_independent() -> None:
     striped_red(wrong, 640, 360)
     twin.update(to_grey(wrong), (600, 320, 680, 400), 1.0)
     assert app.similarity(to_grey(a), (600, 320, 680, 400)) > 0.95
+
+
+def test_one_wrong_box_of_another_shape_moves_the_template_by_alpha_only() -> None:
+    """Regression (review 2): a rounded shape of 80x79 against 80x80 replaced the template outright, after which
+    the wrong object matched at 1.0 and the target at about 0."""
+    rng = np.random.default_rng(0)
+    grey = rng.integers(0, 255, (720, 1280), dtype=np.uint8)
+    target, other = (100, 100, 180, 180), (600, 300, 680, 379)
+    a = Appearance(grey, target)
+    assert a.update(grey, other, 0.3)
+    assert a.template.shape == (48, 48)
+    assert a.similarity(grey, target) > 0.8 > a.similarity(grey, other)
+
+
+def test_a_box_that_does_not_look_like_the_template_is_not_learnt() -> None:
+    rng = np.random.default_rng(1)
+    grey = rng.integers(0, 255, (720, 1280), dtype=np.uint8)
+    a = Appearance(grey, (100, 100, 180, 180))
+    before = a.template.copy()
+    assert not a.update(grey, (600, 300, 680, 379), 0.3, 0.45)
+    assert np.array_equal(a.template, before)
+    assert a.update(grey, (100, 100, 180, 180), 0.3, 0.45)  # the target itself is learnt

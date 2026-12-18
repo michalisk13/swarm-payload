@@ -48,19 +48,31 @@ class Appearance:
         x1, y1 = min(w, round(box[2])), min(h, round(box[3]))
         return (x0, y0, x1, y1) if x1 - x0 >= MIN_SIDE_PX and y1 - y0 >= MIN_SIDE_PX else None
 
-    def update(self, grey: Any, box: Box, alpha: float) -> None:
-        """Blend the box's content into the template with weight `alpha` (1: replace)."""
+    def update(self, grey: Any, box: Box, alpha: float, min_similarity: float | None = None) -> bool:
+        """Blend the box's content into the template with weight `alpha` (1: replace); True when it was.
+
+        A box whose content is a different shape is resized to the template's own, never swapped in for it: one
+        wrong box must move the template by `alpha` only, whatever its aspect. With `min_similarity` a box that
+        does not look like the template (normalised correlation below it) is left out altogether: a detection
+        of another object must not teach the target's look."""
         clipped = self._clip(grey, box)
         if clipped is None:
-            return
+            return False
         x0, y0, x1, y1 = clipped
-        k = self.size / max(x1 - x0, y1 - y0)
-        new = cv2.resize(grey[y0:y1, x0:x1], (max(8, round((x1 - x0) * k)), max(8, round((y1 - y0) * k))),
-                         interpolation=cv2.INTER_AREA).astype(np.float32)
-        if self.template is None or alpha >= 1.0 or self.template.shape != new.shape:
-            self.template = new
-        else:
-            self.template = (1.0 - alpha) * self.template + alpha * new
+        crop = grey[y0:y1, x0:x1]
+        if self.template is None or alpha >= 1.0:
+            k = self.size / max(x1 - x0, y1 - y0)
+            self.template = cv2.resize(crop, (max(8, round((x1 - x0) * k)), max(8, round((y1 - y0) * k))),
+                                       interpolation=cv2.INTER_AREA).astype(np.float32)
+            return True
+        h, w = self.template.shape
+        new = cv2.resize(crop, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
+        if min_similarity is not None:
+            value = float(cv2.matchTemplate(new, self.template, cv2.TM_CCOEFF_NORMED)[0, 0])
+            if not np.isfinite(value) or value < min_similarity:
+                return False
+        self.template = (1.0 - alpha) * self.template + alpha * new
+        return True
 
     def similarity(self, grey: Any, box: Box) -> float | None:
         """Normalised correlation of the box's content with the template, None when either has no content."""

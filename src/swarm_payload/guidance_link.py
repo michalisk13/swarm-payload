@@ -361,19 +361,21 @@ class GuidanceLink:
             return
         from .appearance import Appearance  # noqa: PLC0415
 
-        alpha = self.cfg.guidance.template_alpha
+        g = self.cfg.guidance
+        alpha = g.template_alpha
         mine = self._bank.get(track.id)
         if mine is None:
             parent = self._bank.get(track.parent) if track.parent else None
             if parent is not None:
                 mine = self._bank[track.id] = parent.copy()  # a relock inherits what the lost target looked like
-                mine.update(grey, taken.box_px, alpha)
+                mine.update(grey, taken.box_px, alpha, g.reacquire_min_similarity)
             else:
                 self._bank[track.id] = Appearance(grey, taken.box_px)
             while len(self._bank) > MAX_TEMPLATES:
                 self._bank.pop(next(iter(self._bank)))
             return
-        mine.update(grey, taken.box_px, alpha)
+        if not mine.update(grey, taken.box_px, alpha, g.reacquire_min_similarity):
+            self._count("template-update-refused")  # looks nothing like the target: not learnt, whoever took it
 
     def _with_ego(self, obs: Observation, frame: Frame, session: Session) -> Observation:
         """The camera's motion since the previous frame this worker saw, from the picture. A frame without pixels
