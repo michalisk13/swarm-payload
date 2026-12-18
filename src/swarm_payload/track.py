@@ -32,6 +32,7 @@ gate is wider than the calm-hover noise needs, about 24 px at 25 fps) to keep th
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -64,6 +65,13 @@ class Motion:
     # field of view. Used when no attitude is known for the interval; with one (`shift`), `attitude_sigma`.
     drift_sigma: float = 0.05
     attitude_sigma: float = 0.01  # frame widths: what is left of a rotation compensated from attitude samples
+    # A box's centre is less sure when the box is large (a part of a close target, a whole one) and when the picture's
+    # border cuts it off. Measured on drone 1's logs of 2026-12-18 (README "Lock continuity"): boxes touching the
+    # border have 2 to 2.5 times the mean normalised innovation of those that do not (variance), so 1.6 times the
+    # sigma; no dependence on the box's width was found in the 0.02..0.15 frame widths the flights had, so that
+    # factor is 0 here (the mechanism stays for closer targets).
+    size_sigma: float = 0.0  # added to the sigma per frame width of the box's width
+    edge_sigma_factor: float = 1.6
 
     @property
     def threshold(self) -> float:
@@ -119,6 +127,13 @@ class Point(Protocol):
     def capture_mono_ns(self) -> int: ...
 
 
+def measurement_sigma(motion: Motion, point: object) -> float:
+    """The 1-sigma of a detection's centre, frame widths: the base, plus what its box's width adds, times the border
+    factor when the box is cut off by the picture's border (a point without those fields has the base)."""
+    sigma = motion.meas_sigma + motion.size_sigma * float(getattr(point, "width", 0.0))
+    return sigma * (motion.edge_sigma_factor if getattr(point, "edge", False) else 1.0)
+
+
 class _Axis:
     """One axis of the constant-velocity filter: the posterior mean and covariance at the last update."""
 
@@ -156,8 +171,12 @@ class _Axis:
 class Track:
     """One object followed through its detections. `id` and `subject` never change."""
 
-    def __init__(self, track_id: str, first: Point, motion: Motion) -> None:
+    def __init__(self, track_id: str, first: Point, motion: Motion, confirm: tuple[int, int] = (1, 1)) -> None:
         self.id, self.subject, self.motion = track_id, first.subject, motion
+        # Confirmation: seen in `need` of the last `window` frames it was looked for in (a lone false detection
+        # is not a track worth a lock; one missed frame does not unconfirm a good one).
+        self.confirm = confirm
+        self.hits: deque[bool] = deque([True], maxlen=confirm[1])
         r2, v2 = motion.meas_sigma ** 2, motion.velocity_sigma ** 2
         self._axes = (_Axis(first.u, r2, v2), _Axis(first.v, r2, v2))
         self.last_ns = first.capture_mono_ns  # capture time of the last detection taken
@@ -168,7 +187,8 @@ class Track:
     def _dt(self, t_ns: int) -> float:
         return max(0.0, (t_ns - self.last_ns) / NS)  # a reordered frame is judged at the last update
 
-    def predicted(self, t_ns: int, shift: tuple[float, float] | None = None) -> tuple[float, float, float, float]:
+    def predicted(self, t_ns: int, shift: tuple[float, float] | None = None,
+                  meas_sigma: float | None = None) -> tuple[float, float, float, float]:
         """Predicted (u, v) at t and the innovation variance of each axis.
 
         The mean moves with the estimated velocity for at most `velocity_horizon_s`, and the filter's covariance is
@@ -179,7 +199,7 @@ class Track:
         samples at both instants (never extrapolated: None when either is missing); with it the drift term is
         replaced by the small residual `attitude_sigma`."""
         m = self.motion
-        dt, q, r2 = self._dt(t_ns), m.accel_sigma, m.meas_sigma ** 2
+        dt, q, r2 = self._dt(t_ns), m.accel_sigma, (m.meas_sigma if meas_sigma is None else meas_sigma) ** 2
         held = min(dt, m.velocity_horizon_s)
         extra = (m.attitude_sigma ** 2 if shift is not None
                  else (m.drift_sigma * max(0.0, dt - m.velocity_horizon_s)) ** 2)
@@ -195,7 +215,7 @@ class Track:
         `max_gate` replaces the motion's Euclidean ceiling (a relock's own gate)."""
         if point.subject != self.subject:
             return None
-        pu, pv, su, sv = self.predicted(point.capture_mono_ns, shift)
+        pu, pv, su, sv = self.predicted(point.capture_mono_ns, shift, measurement_sigma(self.motion, point))
         d2 = (point.u - pu) ** 2 / su + (point.v - pv) ** 2 / sv
         last = (self.u + (shift[0] if shift else 0.0), self.v + (shift[1] if shift else 0.0))
         near = min(math.hypot(point.u - pu, point.v - pv), math.hypot(point.u - last[0], point.v - last[1]))
@@ -217,7 +237,8 @@ class Track:
 
     def take(self, point: Point, shift: tuple[float, float] | None = None) -> None:
         """The detection is this track's: the filter's update at its capture time."""
-        dt, q, r2 = self._dt(point.capture_mono_ns), self.motion.accel_sigma, self.motion.meas_sigma ** 2
+        dt, q = self._dt(point.capture_mono_ns), self.motion.accel_sigma
+        r2 = measurement_sigma(self.motion, point) ** 2
         for axis, z, d in zip(self._axes, (point.u, point.v), shift or (0.0, 0.0), strict=True):
             if dt > self.motion.velocity_horizon_s:
                 # The velocity was believed for `velocity_horizon_s` only; what a longer silence leaves of it is a
@@ -228,6 +249,16 @@ class Track:
         self.last_ns = max(self.last_ns, point.capture_mono_ns)
         self.u, self.v, self.missed = point.u, point.v, 0
         self.updates += 1
+        self.hits.append(True)
+
+    def miss(self) -> None:
+        """A frame it was looked for in without it."""
+        self.missed += 1
+        self.hits.append(False)
+
+    @property
+    def confirmed(self) -> bool:
+        return sum(self.hits) >= self.confirm[0]
 
     @property
     def position(self) -> tuple[float, float]:

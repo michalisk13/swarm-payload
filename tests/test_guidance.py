@@ -26,13 +26,15 @@ PERIOD_S = 0.04
 
 class Rig:
     def __init__(self, *, welcomed: bool = True, max_missed: int = 3, attitude_at: Any = None,
+                 confirm: tuple[int, int] = (1, 1),
                  **welcome_extra: Any) -> None:
         self.clock = FakeClock()
         self.counts: Counter[str] = Counter()
         self.sent: list[dict[str, Any]] = []
         self.age_ms, self.sigma_us = 20.0, 500
         self.s = Session(Hello("0.1.0", "front", 25.0, ("blue", "red")), itertools.count(1), self.clock(), gate=0.15,
-                         max_missed=max_missed, count=lambda name: self.counts.update([name]), attitude_at=attitude_at)
+                         max_missed=max_missed, count=lambda name: self.counts.update([name]), attitude_at=attitude_at,
+                         confirm=confirm)
         self._keep(self.s.start(self.clock()))
         if welcomed:
             self.node(welcome(**welcome_extra))
@@ -543,3 +545,38 @@ def test_merge_duplicates_keeps_the_most_confident_and_both_of_two_pads() -> Non
     other_colour = pad("blue", x=300, confidence=0.4)
     kept = guidance.merge_duplicates([inside, b, shifted, a, other_colour])
     assert sorted((d.label, d.confidence) for d in kept) == [("blue", 0.4), ("red", 0.8), ("red", 0.9)]
+
+
+def test_a_part_gives_way_to_the_whole_and_two_pads_side_by_side_stay() -> None:
+    whole, part = pad(x=640, size=120, confidence=0.7), pad(x=650, y=380, size=60, confidence=0.9)  # part inside whole
+    [kept] = guidance.merge_duplicates([part, whole])
+    assert (kept.x_min, kept.x_max) == (whole.x_min, whole.x_max) and kept.confidence == 0.9
+    left, right = pad(x=600, size=80), pad(x=670, size=80)  # 10 px of overlap: IoU 0.1, 12 % of either
+    assert len(guidance.merge_duplicates([left, right])) == 2
+    near_twins = guidance.merge_duplicates([pad(x=600, size=80, confidence=0.9), pad(x=606, size=78, confidence=0.5)])
+    assert [d.confidence for d in near_twins] == [0.9]
+
+
+def test_a_new_track_is_proposed_only_once_seen_in_three_of_the_last_five_frames() -> None:
+    r = Rig(confirm=(3, 5))
+    r.node(acquire())
+    assert r.see(pad()) == [] and r.see(pad()) == []  # seen twice
+    assert r.counts["candidate-unconfirmed"] == 2
+    [c] = r.see(pad())
+    assert c["type"] == "candidate"
+    # A lone false detection (one frame, then gone) never gets there; neither does a flicker of 2 in 5.
+    r2 = Rig(confirm=(3, 5))
+    r2.node(acquire())
+    outs = [r2.see(pad(x=300)), r2.see(), r2.see(), r2.see(pad(x=300)), r2.see(), r2.see(), r2.see()]
+    assert all(o == [] for o in outs)
+    r3 = Rig(confirm=(3, 5))  # one missed frame does not unconfirm a good track
+    r3.node(acquire())
+    r3.see(pad()), r3.see(pad())
+    assert r3.see(pad())[0]["type"] == "candidate"
+
+
+def test_the_confirmation_is_validated() -> None:
+    from conftest import make_config  # noqa: PLC0415
+
+    with pytest.raises(Exception, match="confirm_hits"):
+        make_config(guidance={"confirm_hits": 6, "confirm_window": 5})

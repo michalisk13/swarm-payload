@@ -191,3 +191,24 @@ def test_rotation_shift_has_the_signs_of_a_turned_camera() -> None:
     assert rotation_shift(0.3, 0.2, (10, -40, 3), (10, -40, 3), FOV) == pytest.approx((0.0, 0.0), abs=1e-12)
     with pytest.raises(ValueError):
         rotation_shift(0.5, cv, (0, 0, 0), (120, 0, 0), FOV)
+
+
+def test_a_box_cut_off_by_the_border_is_less_sure_and_the_gate_is_wider() -> None:
+    from swarm_payload.track import measurement_sigma  # noqa: PLC0415
+
+    @dataclass(frozen=True)
+    class Box(P):
+        width: float = 0.0
+        edge: bool = False
+
+    m = Motion()
+    assert measurement_sigma(m, Box("red", 0, 0, 0)) == m.meas_sigma
+    assert measurement_sigma(m, Box("red", 0, 0, 0, edge=True)) == pytest.approx(1.6 * m.meas_sigma)
+    wide = Motion(size_sigma=0.05)
+    assert measurement_sigma(wide, Box("red", 0, 0, 0, width=0.2)) == pytest.approx(m.meas_sigma + 0.01)
+    track = Track("t", P("red", 0.5, 0.3, 0), m)
+    for k in range(1, 30):
+        track.take(P("red", 0.5, 0.3, k * PERIOD_NS))
+    t = 30 * PERIOD_NS
+    off = Box("red", 0.5 + 0.0035, 0.3, t)
+    assert track.distance2(Box("red", 0.5 + 0.0035, 0.3, t, edge=True)) < track.distance2(off)

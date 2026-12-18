@@ -367,6 +367,9 @@ class GuidanceConfig:
     relock_window_s: float = 15.0
     velocity_horizon_s: float = 0.3
     drift_sigma: float = 0.05
+    # A new track is proposed (and a relock taken) once seen in confirm_hits of the last confirm_window frames.
+    confirm_hits: int = 3
+    confirm_window: int = 5
 
 
 @dataclass(frozen=True)
@@ -877,8 +880,13 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         relock_window_s=float(s.num("relock_window_s", GuidanceConfig.relock_window_s, 0.0, 120.0)),
         velocity_horizon_s=float(s.num("velocity_horizon_s", GuidanceConfig.velocity_horizon_s, 0.0, 2.0)),
         drift_sigma=float(s.num("drift_sigma", GuidanceConfig.drift_sigma, 0.0, 1.0)),
+        confirm_hits=s.num("confirm_hits", GuidanceConfig.confirm_hits, 1, 10, integer=True),
+        confirm_window=s.num("confirm_window", GuidanceConfig.confirm_window, 1, 20, integer=True),
     )
     s.done()
+    if out.confirm_hits > out.confirm_window:
+        raise ConfigError(f"{s.where}.confirm_hits: {out.confirm_hits} cannot be more than confirm_window "
+                          f"({out.confirm_window})")
     if out.enabled and len(set(reports.subjects.values())) > MAX_GUIDANCE_LABELS:
         raise ConfigError(f"{s.where}.enabled: the stream takes at most {MAX_GUIDANCE_LABELS} different subjects "
                           "(reports.subjects)")

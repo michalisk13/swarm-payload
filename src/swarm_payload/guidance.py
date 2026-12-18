@@ -63,8 +63,10 @@ GRANT_GRACE_S = 1.0  # a grant can cross our local expiry of its acquire
 NODE_SILENT_S = 5.0  # the node sends guidance_state at 2 Hz: this long without a word, it is gone
 SEND_MARGIN_MS = 2.0  # our clock read to the node's receipt, on loopback
 MAX_TARGETS = 64
+EDGE_PX = 2.0  # a box within this of the picture's border is cut off by it (reports.EDGE_PX)
 DUPLICATE_IOU = 0.5  # boxes of one label overlapping this much (intersection over union) are one object
 DUPLICATE_CONTAINED = 0.8  # or one lying this far inside the other
+PART_AREA_RATIO = 1.0 / 0.6  # a part: its box has under 0.6 of the area of the whole's
 MAX_ENDED_LOCKS = 16
 FIT_WINDOW, FIT_OVER = 50, 5  # frames looked back on, and how many over a limit mean the camera cannot meet it
 
@@ -127,6 +129,8 @@ class Target:
     # smoothed centre of a track back into the angles sent. 0 where unknown: the box is sent as it is.
     kx: float = 0.0
     ky: float = 0.0
+    width: float = 0.0  # the box's width, frame widths: the centre is less sure of a larger box
+    edge: bool = False  # the picture's border cuts the box off: its centre is not the object's
 
     def fields(self) -> Message:
         return {"confidence_pct": self.confidence_pct, "angle_x_rad": self.angle_x_rad,
@@ -157,16 +161,27 @@ class Observation:
 
 
 def merge_duplicates(detections: Sequence[Detection], iou_min: float = DUPLICATE_IOU,
-                     contained_min: float = DUPLICATE_CONTAINED) -> list[Detection]:
+                     contained_min: float = DUPLICATE_CONTAINED, larger: float = PART_AREA_RATIO) -> list[Detection]:
     """One box per object: of two boxes of one label that overlap as one object does (IoU of `iou_min`, or one
-    inside the other to `contained_min` of its area), the more confident is kept (non-maximum suppression).
-    A detector that boxes the same target pad twice (a whole pad and its brighter half, two anchors) would
-    otherwise move the reported centre by tens of pixels from frame to frame."""
+    inside the other to `contained_min` of its area) the more confident is kept (non-maximum suppression), except
+    that a box which is a part of a clearly larger one (the larger has `larger` times its area) gives way to the
+    larger, with the better confidence of the two: close up a detector boxes the whole target pad and its
+    brighter half, and the centre of the whole is the one wanted. Two similar boxes that merely touch or overlap
+    a little (two target pads side by side) are both kept."""
     kept: list[Detection] = []
     for d in sorted(detections, key=lambda d: -d.confidence):
-        if not any(k.label == d.label and _overlap(k, d, iou_min, contained_min) for k in kept):
+        for i, k in enumerate(kept):
+            if k.label == d.label and _overlap(k, d, iou_min, contained_min):
+                if _area(d) >= larger * _area(k):
+                    kept[i] = replace(d, confidence=max(d.confidence, k.confidence))
+                break
+        else:
             kept.append(d)
     return kept
+
+
+def _area(d: Detection) -> float:
+    return (d.x_max - d.x_min) * (d.y_max - d.y_min)
 
 
 def _overlap(a: Detection, b: Detection, iou_min: float, contained_min: float) -> bool:
@@ -203,7 +218,10 @@ def observe(frame: Frame, detections: Sequence[Detection], camera: CameraModel, 
         ky = (math.atan(camera.normalised(u * sx, (v + step) * sy)[1]) - math.atan(yc)) / 0.01
         targets.append(Target(subjects[d.label], round(100 * d.confidence), frame.capture_at_row(v), ax, ay,
                               size_x, size_y, u / frame.width, v / frame.width,
-                              kx if math.isfinite(kx) else 0.0, ky if math.isfinite(ky) else 0.0))
+                              kx if math.isfinite(kx) else 0.0, ky if math.isfinite(ky) else 0.0,
+                              (d.x_max - d.x_min) / frame.width,
+                              d.x_min <= EDGE_PX or d.y_min <= EDGE_PX or d.x_max >= frame.width - EDGE_PX
+                              or d.y_max >= frame.height - EDGE_PX))
     sigma = capture_sigma_us if capture_sigma_us is not None else frame.sigma_us
     return Observation(frame.capture_mono_ns, frame.basis, sigma, tuple(targets))
 
@@ -360,7 +378,8 @@ class Session:
                  count: Count, note: Note = lambda event, fields: None, propose: bool = False,
                  motion: Motion | None = None, lost_after_s: float = LOST_AFTER_DEFAULT_S,
                  relock_gate: float | None = None, relock_window_s: float = RELOCK_WINDOW_DEFAULT_S,
-                 attitude_at: Callable[[int], Attitude | None] | None = None) -> None:
+                 attitude_at: Callable[[int], Attitude | None] | None = None,
+                 confirm: tuple[int, int] = (3, 5)) -> None:
         self.hello, self.max_missed = hello, max_missed
         # `gate` is the Euclidean ceiling of the association (frame widths); the filter's own gate is inside it.
         self.motion = replace(motion or Motion(), max_gate=gate)
@@ -372,6 +391,7 @@ class Session:
         # displacement the camera's own turn caused, so a track is predicted through a turn instead of guessing a
         # speed (track.rotation_shift). Without it the gate only grows with the time unseen.
         self.attitude_at = attitude_at
+        self.confirm = confirm  # (need, window): a track is proposed or locked once seen in `need` of `window` frames
         self.propose = propose  # propose unasked while idle (the conformance driver only)
         self._track_ids = track_ids
         self.last_tx_ns = self.last_rx_ns = self.last_ping_ns = now_ns
@@ -650,7 +670,7 @@ class Session:
                                                                 target.capture_mono_ns), 3)})
                 self.track.take(target, None if shift is None else shift(target.capture_mono_ns))
                 return self._smoothed(self.track, target)
-            self.track.missed += 1
+            self.track.miss()
             if not self._over(self.track, obs):
                 return None
             self.count("track-lost")
@@ -685,7 +705,7 @@ class Session:
                 if len(seen) > 1:
                     self.count("ambiguous-target")  # two of one colour: the more confident one is proposed
                 target = max(seen, key=lambda t: t.confidence_pct)
-            self.track = Track(f"trk-{next(self._track_ids)}", target, self.motion)
+            self.track = Track(f"trk-{next(self._track_ids)}", target, self.motion, self.confirm)
             return target
         return None
 
@@ -729,6 +749,9 @@ class Session:
 
     def _candidate(self, obs: Observation, target: Target, now_ns: int) -> list[Message]:
         assert self.track is not None
+        if not self.track.confirmed:
+            self.count("candidate-unconfirmed")  # seen too few times yet: a lone false detection is not proposed
+            return []
         last = self._candidate_at
         if last is not None and last[0] == self.track.id and now_ns - last[1] < int(CANDIDATE_INTERVAL_S * NS):
             return []
