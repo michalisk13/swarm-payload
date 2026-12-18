@@ -952,7 +952,7 @@ guidance:
   max_missed_frames: 25   # 0..300: looked-at frames without it after which an UNLOCKED track is over
   lost_after_s: 3.0       # a locked track coasts this long; the node's welcome limits.lost_after_ms wins
   relock_gate: 0.15       # frame widths: a relock takes only a detection this near the previous lock
-  relock_window_s: 15.0   # how long a LOST lock's track is followed (by the next acquire only)
+  relock_window_s: 15.0   # how long a LOST lock's track is followed (by every acquire in that time)
   velocity_horizon_s: 0.3 # the image velocity is believed this long; past it the position is held
   drift_sigma: 0.05       # frame widths per second of gate growth past the horizon
 ```
@@ -982,10 +982,10 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   still holds the lock is measured under the same track id (`track-reattached`); an unlocked track is over after
   `max_missed_frames`.
   **A relock follows only a lost lock.** When the node releases a lock as `lost` or `stale-stream` its track
-  becomes the prior of the **next acquire and of no other**: that request's candidate is the detection nearest
+  becomes the prior of **every acquire until it expires or a lock is granted** (the node re-issues an acquire when one lapses): that request's candidate is the detection nearest
   the prior's prediction within `relock_gate` (`relock-followed`); one outside is not proposed
   (`relock-refused:outside-gate`); the prior is dropped after `relock_window_s` without it (`relock-prior-expired`)
-  and with the request that took it. After any other end (`task-ended`, the operator, a failsafe) nothing is
+  or a lock is granted. After any other end (`task-ended`, the operator, a failsafe) nothing is
   followed: the next request is a new target pad and takes the most confident of the colour (the first version
   refused it for 15 s).
 

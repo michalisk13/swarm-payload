@@ -445,18 +445,18 @@ def test_no_end_but_a_lost_picture_arms_a_relock(reason: str) -> None:
 
 
 @pytest.mark.parametrize("reason", ["lost", "stale-stream"])
-def test_a_lost_picture_arms_the_prior_for_the_next_acquire_only(reason: str) -> None:
+def test_a_lost_picture_arms_the_prior_for_the_acquires_within_the_relock_window(reason: str) -> None:
     r = Rig(max_missed=3)
     r.lock()
     r.node(released(reason=reason))
     assert r.s.carried is not None
     r.node(acquire("req-2"))
     assert r.see(pad(x=1100, y=600)) == [] and r.counts["relock-refused:outside-gate"] == 1
-    # The request ends unanswered; the one after is a new question, not a relock.
-    r.clock.advance(3.5)
-    r.node(state(None, "idle"))  # the node speaks at 2 Hz: it is not silent
-    r.clock.advance(3.5)  # past the request's 5 s and the grant's grace
-    r.tick()
+    # The request ends unanswered; an acquire past the relock window (15 s since the loss) is a new question.
+    for _ in range(5):
+        r.clock.advance(3.5)
+        r.node(state(None, "idle"))  # the node speaks at 2 Hz: it is not silent
+        r.tick()
     assert r.s.acquire is None
     r.node(acquire("req-3"))
     assert r.see(pad(x=1100, y=600))[0]["type"] == "candidate"
@@ -707,3 +707,18 @@ def test_template_finds_alone_hold_a_lock_for_bridge_s_and_lost_after_ends_it() 
     assert visible <= int(1.0 / PERIOD_S) + 1  # bridge_s 1 s of finds, then silence
     assert r.counts["track-lost"] == 1
     assert r.s.expected_px(1280, 1.0, r.clock()) is None
+
+
+def test_a_second_acquire_still_follows_the_lost_lock_and_refuses_another_red_object() -> None:
+    """Regression (review 2): the first acquire took the prior, so a re-issued acquire 2.6 s after the loss proposed
+    a red object 470 px away."""
+    r = Rig(max_missed=3)
+    r.lock()
+    r.node(released(reason="lost"))
+    r.node(acquire("req-2", expires_ms=2000))
+    assert r.see(pad(x=1100, y=600)) == []
+    r.clock.advance(2.0)
+    r.node(state(None, "idle"))
+    r.node(acquire("req-3"))
+    assert r.see(pad(x=1100, y=600)) == []  # still the lost lock's neighbourhood only
+    assert r.s.acquire is not None and r.s.acquire.prior is not None

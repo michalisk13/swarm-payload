@@ -428,9 +428,9 @@ class Session:
         self.last_request_id: str | None = None
         self.track: Track | None = None
         # The track of the lock in force that was lost with it still held (the node's lost-after passed), for the
-        # candidates under that lock; after the lock ends it moves to the next acquire (`Acquire.prior`) or is gone.
+        # candidates under that lock; after the lock ends it is followed by the acquires after it (`Acquire.prior`) until it expires or a lock is granted.
         self.prior: Track | None = None
-        # The track of a lock that ended lost (LOST_RELEASES), waiting for the next acquire, which takes it.
+        # The track of a lock that ended lost (LOST_RELEASES), kept for the acquires within `relock_window_s`.
         self.carried: Track | None = None
         self.lock: Lock | None = None
         self.ended_locks: deque[str] = deque(maxlen=MAX_ENDED_LOCKS)
@@ -523,8 +523,10 @@ class Session:
             return []
         self.count("acquire")
         self.acquire = Acquire(request_id, ours, now_ns + int(min(expires, 60_000.0) * MS))
-        # A new question gets a new track. What a lost lock leaves is this request's to follow, and only its.
-        self.acquire.prior, self.carried = self.carried, None
+        # A new question gets a new track. What a lost lock leaves is followed by the acquires that come after it,
+        # until it expires (`relock_window_s`) or a lock is granted: the node re-issues an acquire when its first
+        # one lapses, and the second must not forget what was lost.
+        self.acquire.prior = self.carried
         self.track = None
         return []  # answered from the next frame, which is newer than any already seen
 
