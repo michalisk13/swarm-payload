@@ -13,6 +13,12 @@ the commanded angle must have (`gimbal.angle_check`). This catches another contr
 mount driver, the pilot's RC, SIYI's app) tilting the camera without changing its mode. Pitch only: what the yaw
 reading is relative to in fpv is not measured, so a camera turned sideways is not caught.
 
+With `gimbal.tilt.dynamic` (follow only) the pitch is not one number: `request_pitch` (tilt.py, from what the node
+asks for) gives the keeper a new one. The keeper then stops vouching (state `moving`: the gate drops what was
+captured from then on), points the gimbal, and vouches again once the read-back is within the tolerance. Every
+sighting passed after that carries the pitch the gimbal read back (`pitch_at`), which the node turns its bearing
+with: a measured pitch, never the commanded one. A move that fails is retried like any other failed pointing.
+
 This is the only module of the service that talks to the camera's SDK port. It sends gimbal commands to
 the camera and nothing to the flight controller or the node.
 """
@@ -22,6 +28,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, Protocol
 
 from .config import GimbalConfig
@@ -100,6 +107,11 @@ class GimbalKeeper:
         self._ever = False
         self._early_left = 0
         self._repoints = 0
+        # The pitch being kept: gimbal.pitch_deg, or with gimbal.tilt.dynamic the last one asked for and accepted.
+        self._target_deg = cfg.pitch_deg
+        self._requested_deg = cfg.pitch_deg  # under the lock: written by request_pitch on another thread
+        self._measured_deg: float | None = None  # under the lock: the read-back the current confirmation rests on
+        self._moved_ns = -1  # when the last move to a new pitch began: nothing captured up to then has that pitch
         self._status: dict[str, Any] = {"state": "starting", "mode_wanted": cfg.mode, "pitch_wanted_deg": cfg.pitch_deg}
         health.degrade("starting:gimbal")
 
@@ -109,6 +121,25 @@ class GimbalKeeper:
         """Whether a frame captured at that instant was taken with the gimbal confirmed (and still so now)."""
         with self._lock:
             return self._confirmed and capture_mono_ns >= self._confirmed_since_ns
+
+    def pitch_at(self, capture_mono_ns: int) -> float | None:
+        """The pitch the gimbal read back for a frame captured at that instant (against the horizon, negative
+        down); None when the gimbal was not confirmed then or is not now (the frame's angles belong to no pitch
+        that can be stated)."""
+        with self._lock:
+            if self._confirmed and capture_mono_ns >= self._confirmed_since_ns:
+                return self._measured_deg
+            return None
+
+    def request_pitch(self, pitch_deg: float) -> bool:
+        """Any thread: keep this pitch from now on. False (and nothing changes) unless gimbal.tilt.dynamic is on
+        and the pitch is inside gimbal.tilt's own bounds. The worker moves the gimbal at its next step."""
+        tilt = self.cfg.tilt
+        if not tilt.dynamic or not tilt.min_pitch_deg <= pitch_deg <= tilt.max_pitch_deg:
+            return False
+        with self._lock:
+            self._requested_deg = float(pitch_deg)
+        return True
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -140,6 +171,10 @@ class GimbalKeeper:
             if self._confirmed:
                 self._unconfirm("the camera stream was reopened: pointing the gimbal again")
                 self._due_ns = now
+        with self._lock:
+            requested = self._requested_deg
+        if requested != self._target_deg:
+            self._retarget(requested, now)
         if now < self._due_ns:
             return False
         try:
@@ -155,9 +190,26 @@ class GimbalKeeper:
             self._failed(error)
         return True
 
+    def _retarget(self, pitch_deg: float, now: int) -> None:
+        """A new pitch to keep (gimbal.tilt.dynamic). From here on nothing is vouched for until the gimbal has
+        been pointed and read back: frames captured while it moves are dropped by the gate. Readiness is not
+        degraded for the move itself (it is the service working, not a fault); a move that fails is."""
+        was = self._target_deg
+        self._target_deg = pitch_deg
+        self._moved_ns = now
+        self._due_ns = now
+        self._retry.reset()
+        with self._lock:
+            if self._confirmed:
+                self._confirmed = False
+                self._status.update(state="moving")
+            self._status.update(pitch_wanted_deg=pitch_deg)
+        self.health.count("gimbal-retargeted")
+        log(LOG, logging.INFO, "gimbal-retarget", pitch_from_deg=was, pitch_to_deg=pitch_deg)
+
     def _apply(self) -> None:
         assert self._client is not None
-        cfg = self.cfg
+        cfg = replace(self.cfg, pitch_deg=self._target_deg)
         done = point(self._client, cfg.mode, cfg.pitch_deg, tolerance_deg=cfg.tolerance_deg, settle_s=cfg.settle_s,
                      clock=self._clock, sleep=self._sleep)
         if not done.settled:
@@ -170,8 +222,12 @@ class GimbalKeeper:
         self._early_left = EARLY_RECHECKS
         self._due_ns = self._next_recheck(now)
         with self._lock:
-            self._confirmed, self._confirmed_since_ns, self._ever = True, now, True
+            # Strictly after the move began, whatever the clock's resolution: a frame captured at the old pitch
+            # must never be given the new one.
+            self._confirmed, self._confirmed_since_ns, self._ever = True, max(now, self._moved_ns + 1), True
+            self._measured_deg = done.attitude.pitch_deg if done.pitch_judged else None
             self._status.update(
+                pitch_measured_deg=self._measured_deg,
                 state="confirmed", mode=done.mode, mode_changed=done.mode_changed, pitch_judged=done.pitch_judged,
                 pitch_read_deg=done.attitude.pitch_deg, yaw_read_deg=done.attitude.yaw_deg,
                 roll_read_deg=done.attitude.roll_deg, error=None)
@@ -201,6 +257,8 @@ class GimbalKeeper:
             self._unconfirm(f"gimbal mode is {mode}, not {self.cfg.mode}: pointing the gimbal again")
             self._due_ns = self.now_ns()
             return
+        if self.cfg.tilt.dynamic and not self._pitch_still_right():
+            return
         off = self._angle_off()
         if off is not None and (self.cfg.angle_check == "enforce" or self._repoints < WARN_REPOINTS):
             self._repoints += 1
@@ -210,6 +268,26 @@ class GimbalKeeper:
             return
         self.health.count("gimbal-rechecks")
         self._due_ns = self._next_recheck(self.now_ns())
+
+    def _pitch_still_right(self) -> bool:
+        """gimbal.tilt.dynamic (follow: the reading is against the horizon): the pitch every sighting states must
+        still be the gimbal's. Read back at each re-check; within the tolerance it replaces the stated pitch, off
+        it the gimbal is pointed again (False). A reading taken while the gimbal turns says nothing: kept."""
+        assert self._client is not None
+        att = self._client.attitude()
+        if abs(att.pitch_rate_dps) > ANGLE_MAX_RATE_DPS:
+            self.health.count("gimbal-pitch-unjudged")
+            return True
+        if abs(att.pitch_deg - self._target_deg) > self.cfg.tolerance_deg:
+            self.health.count("gimbal-pitch-lost")
+            self._unconfirm(f"the gimbal reads pitch {att.pitch_deg:+.1f} deg, {self._target_deg:+.1f} wanted: "
+                            "pointing the gimbal again")
+            self._due_ns = self.now_ns()
+            return False
+        with self._lock:
+            self._measured_deg = att.pitch_deg
+            self._status.update(pitch_measured_deg=att.pitch_deg, pitch_read_deg=att.pitch_deg)
+        return True
 
     def _angle_off(self) -> str | None:
         """In words, a camera that is not at the commanded pitch against the airframe; None when it is, or when
@@ -290,13 +368,23 @@ class GimbalKeeper:
 
 class SightingGate:
     """Between the detector stage and the Publisher: a sighting whose frame was captured while the gimbal
-    was not confirmed is dropped and counted, never published."""
+    was not confirmed is dropped and counted, never published.
 
-    def __init__(self, inner: SightingSink, guard: GimbalGuard, health: Health) -> None:
-        self.inner, self.guard, self.health = inner, guard, health
+    `pitch_at` (only with gimbal.tilt.dynamic): every sighting passed states the pitch the gimbal read back for
+    its frame; one without (the gimbal has moved since) is dropped and counted."""
+
+    def __init__(self, inner: SightingSink, guard: GimbalGuard, health: Health,
+                 pitch_at: Callable[[int], float | None] | None = None) -> None:
+        self.inner, self.guard, self.health, self.pitch_at = inner, guard, health, pitch_at
 
     def offer(self, s: Sighting) -> None:
         if not self.guard.confirmed_at(s.capture_mono_ns):
             self.health.count("dropped:gimbal-unconfirmed")
             return
+        if self.pitch_at is not None:
+            pitch = self.pitch_at(s.capture_mono_ns)
+            if pitch is None:
+                self.health.count("dropped:gimbal-pitch-unknown")
+                return
+            s = replace(s, camera_pitch_deg=pitch)
         self.inner.offer(s)

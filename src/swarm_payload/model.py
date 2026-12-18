@@ -74,6 +74,9 @@ class Sighting:
     frame_width: int
     frame_height: int
     sigma_us: int | None = None
+    # The camera's pitch as the gimbal measured it for this frame (negative down), stated only when the gimbal's
+    # tilt follows the height (gimbal.SightingGate): the node then turns the bearing with it.
+    camera_pitch_deg: float | None = None
 
 
 class FrameSource(Protocol):

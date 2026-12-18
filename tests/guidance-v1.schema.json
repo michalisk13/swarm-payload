@@ -93,6 +93,10 @@
         "sigma_us": {"type": "integer", "minimum": 0, "maximum": 1000000}
       }
     },
+    "camera_pitch_deg": {
+      "description": "The camera's pitch against the horizon as its gimbal measured it for this frame, degrees, negative down. Required for a measurement to be used when the node declares the camera's mount.tilt (GET /api/v2/self/cameras: its tilt follows the height); the node turns the line of sight with it. For a camera with a fixed tilt it is optional and only compared with the declared pitch.",
+      "type": "number", "minimum": -90, "maximum": 0
+    },
     "angle_rad": {
       "description": "Undistorted angle from the optical axis, atan(x/z) or atan(y/z); camera frame x right, y down, z out of the lens (API v2 §4.4, MAVLink LANDING_TARGET). The field-of-view bound is a semantic rule (M3/L1).",
       "type": "number", "minimum": -1.5707963267948966, "maximum": 1.5707963267948966
@@ -183,7 +187,8 @@
         "size_x_rad": {"$ref": "#/$defs/size_rad"},
         "size_y_rad": {"$ref": "#/$defs/size_rad"},
         "distance_m": {"$ref": "#/$defs/distance_m"},
-        "marker": {"$ref": "#/$defs/marker"}
+        "marker": {"$ref": "#/$defs/marker"},
+        "camera_pitch_deg": {"$ref": "#/$defs/camera_pitch_deg"}
       },
       "if": {"properties": {"visible": {"const": true}}, "required": ["visible"]},
       "then": {"required": ["track_id", "confidence_pct", "angle_x_rad", "angle_y_rad", "size_x_rad", "size_y_rad"]}

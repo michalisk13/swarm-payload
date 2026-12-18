@@ -123,6 +123,9 @@ class Observation:
     basis: CaptureBasis
     sigma_us: int | None  # None: the contract's default for the basis applies
     targets: tuple[Target, ...] = ()
+    # The camera's pitch as the gimbal measured it for this frame, only when its tilt follows the height
+    # (guidance_link.py): sent with the measurement, which the node then places with it.
+    camera_pitch_deg: float | None = None
 
     @property
     def effective_sigma_us(self) -> int:
@@ -590,6 +593,8 @@ class Session:
                       "captured_at": obs.captured_at(capture), "visible": target is not None}
         if target is not None:
             m.update(track_id=lock.track_id, **target.fields())
+        if obs.camera_pitch_deg is not None:
+            m["camera_pitch_deg"] = round(obs.camera_pitch_deg, 2)
         if obs.effective_sigma_us > self.fit.limits.max_capture_sigma_us:
             self.count("sent-over-sigma")
         return self._out(now_ns, m)

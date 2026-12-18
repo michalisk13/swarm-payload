@@ -95,6 +95,8 @@ def bearing_body(s: Sighting, camera: CameraModel) -> dict[str, Any]:
         "camera_id": camera.camera_id,
         "confidence_pct": round(100 * d.confidence),
     }
+    if s.camera_pitch_deg is not None:
+        body["camera_pitch_deg"] = round(s.camera_pitch_deg, 2)
     if 0 < size <= 3.14:
         body["angular_size_rad"] = round(size, 6)
     w, h = s.frame_width, s.frame_height

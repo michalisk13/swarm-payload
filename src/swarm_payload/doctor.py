@@ -107,6 +107,10 @@ def check_gimbal(cfg: Config, connect: Callable[[], SiyiClient] | None = None) -
     if g is None:
         return Check("gimbal", OFF, "no gimbal section: the service leaves the gimbal alone")
     wanted = f"wanted {g.mode} {g.pitch_deg:g} deg"
+    if g.tilt.dynamic:
+        # The service moves the pitch with what the node asks for: only the mode and the range can be judged here.
+        wanted = (f"wanted {g.mode}, pitch following the node within {g.tilt.min_pitch_deg:g}.."
+                  f"{g.tilt.max_pitch_deg:g} deg (start {g.pitch_deg:g})")
     try:
         client = connect() if connect is not None else SiyiClient.open(
             g.host, g.port, bind=g.bind, timeout_s=g.timeout_s, retries=g.retries)
@@ -225,6 +229,12 @@ def check_service(cfg: Config, now: Callable[[], float] = time.time) -> Check:
         return Check("service", WARN, f"{path} is {age_s:.0f} s old: the service is not running")
     gimbal = snap.get("gimbal")
     extra = f"; gimbal {gimbal.get('state')}" if isinstance(gimbal, dict) else ""
+    tilt = snap.get("tilt")
+    if isinstance(tilt, dict):
+        extra += (f"; tilt {tilt.get('pitch_deg')} deg " + (f"held ({tilt.get('held')})" if tilt.get("held")
+                  else f"following the node ({tilt.get('node_state')})"))
+        if isinstance(gimbal, dict) and isinstance(gimbal.get("pitch_measured_deg"), int | float):
+            extra += f", gimbal reads {gimbal['pitch_measured_deg']:+.1f}"
     if snap.get("ready"):
         return Check("service", OK, f"ready{extra}")
     reasons = snap.get("reasons")

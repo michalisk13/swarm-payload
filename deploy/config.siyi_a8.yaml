@@ -122,6 +122,13 @@ gimbal:
   # Stays warn until the comparison has been seen right on the drone (README, "Not verified").
   angle_check: warn
   angle_tolerance_deg: 5
+  # The pitch follows the flight height (README "The pitch follows the flight height"). OFF: pitch_deg above is
+  # the one pitch kept. On needs mode follow, the node's cameras[].mount.tilt.dynamic, and the bench checks.
+  tilt:
+    dynamic: false
+    min_pitch_deg: -55                 # the steepest ever commanded (drone 1: its landing leg is in view at -60)
+    max_pitch_deg: -30                 # the shallowest
+    poll_s: 1                          # how often the node is asked what it wants
 
 # The picture with the detections drawn on it, sent as MPEG-TS over UDP to one ground station (README "Video
 # out"). OFF here: only drone 1 carries the SIYI HM30. `deploy/install.sh --video IP[:PORT]` turns it on and

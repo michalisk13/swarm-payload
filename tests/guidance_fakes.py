@@ -3,6 +3,10 @@
 `guidance-v1.schema.json` is a byte-for-byte copy of swarm-orchestrator's swarm/guidance/guidance-v1.schema.json
 at release/2026-12-14, commit 83ed5b730be39bd311047d1be8d145aecf413d31 (stream 1.1, contract draft 0.6). Do not
 edit it: copy it again when the contract changes.
+
+One addition since (2026-12-18, the node's branch george/dynamic-camera-tilt-2026-12-18): `measurement.camera_pitch_deg`
+and its definition, put in by hand so that the rest stays the 1.1 copy the constants here are pinned to. Copy the
+node's file whole when the app moves to its stream version.
 """
 
 from __future__ import annotations
