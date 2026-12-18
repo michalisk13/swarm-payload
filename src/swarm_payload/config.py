@@ -376,6 +376,8 @@ class GuidanceConfig:
     # The camera's own motion measured from the picture (egomotion.py) carries every track through a turn. On when
     # OpenCV is there; frames without pixels (the synthetic source) have none.
     ego_motion: bool = True
+    ego_scale: float = 0.4  # the picture is reduced to this before its motion is measured (cost ~ scale^2)
+    ego_max_features: int = 200
     # Identity by appearance (appearance.py): a grey template of the followed target, compared with candidates;
     # a re-acquisition needs `reacquire_min_similarity`; and where the detector gave nothing, the template is
     # looked for near the expected place for at most `bridge_s` seconds (0: never).
@@ -896,6 +898,8 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         velocity_horizon_s=float(s.num("velocity_horizon_s", GuidanceConfig.velocity_horizon_s, 0.0, 2.0)),
         drift_sigma=float(s.num("drift_sigma", GuidanceConfig.drift_sigma, 0.0, 1.0)),
         ego_motion=s.flag("ego_motion", GuidanceConfig.ego_motion),
+        ego_scale=float(s.num("ego_scale", GuidanceConfig.ego_scale, 0.1, 1.0)),
+        ego_max_features=s.num("ego_max_features", GuidanceConfig.ego_max_features, 30, 1000, integer=True),
         appearance=s.flag("appearance", GuidanceConfig.appearance),
         reacquire_min_similarity=float(s.num("reacquire_min_similarity", GuidanceConfig.reacquire_min_similarity,
                                              -1.0, 1.0)),

@@ -90,3 +90,22 @@ def test_the_jacobian_is_the_matrixs_derivative() -> None:
     cx, cy = apply_h(h, x, y)
     assert jxx == pytest.approx((ax - cx) / eps, rel=1e-3) and jyx == pytest.approx((ay - cy) / eps, rel=1e-3)
     assert jxy == pytest.approx((bx - cx) / eps, rel=1e-3) and jyy == pytest.approx((by - cy) / eps, rel=1e-3)
+
+
+def test_the_airframe_fixed_to_the_camera_does_not_outvote_a_featureless_background() -> None:
+    """Review 2: the landing leg's red bands and edges are fixed in the picture; with little texture elsewhere
+    their features say "no motion". Masked, they do not count."""
+    rng = np.random.default_rng(4)
+    soft = cv2.GaussianBlur(scene(2), (0, 0), 25)  # the ground: almost no corners
+    soft = cv2.addWeighted(soft, 0.2, np.full_like(soft, 110), 0.8, 0)
+    y0, x1 = int(0.55 * H), int(0.3 * W)
+    leg = rng.integers(0, 255, (H - y0, x1, 3), dtype=np.uint8)
+    a, b = soft.copy(), np.roll(soft, 30, axis=1).copy()  # the ground pans 30 px
+    a[y0:, :x1] = b[y0:, :x1] = leg  # the leg does not move with the picture
+    plain, masked = EgoMotion(), EgoMotion(masks=((0.0, 0.55, 0.3, 1.0),))
+    plain(a)
+    wrong = plain(b)
+    masked(a)
+    right = masked(b)
+    assert wrong is not None and wrong.h is not None and abs(apply_h(wrong.h, 800, 300)[0] - 800) < 5  # "no motion"
+    assert right is None or right.h is None or abs(apply_h(right.h, 800, 300)[0] - 830) < 3  # never the leg's vote

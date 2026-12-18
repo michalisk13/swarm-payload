@@ -193,6 +193,8 @@ guidance:
   relock_window_s: 15.0                # a lost lock's track is followed for this long, and by every acquire in that time
   velocity_horizon_s: 0.3              # the image velocity is believed this long; past it the position is held
   drift_sigma: 0.05                    # frame widths per second of the gate's growth past it
+  ego_scale: 0.4                       # picture scale of the motion measure; 0.25 with 100 features costs half (4 ms vs 8 laptop), p95 error 2.0 px vs 1.7
+  ego_max_features: 200
   ego_motion: true                     # the camera's own motion from the picture carries a track through a turn
   appearance: true                     # identity by a grey template: re-acquisition and the bridge below
   reacquire_min_similarity: 0.45       # normalised correlation a box needs to be the target found again

@@ -9,8 +9,13 @@ a height, which is what a drone over a field is.
 
 The target's own box (plus a margin) is masked out so that its motion does not count as the camera's, and
 so are the picture's borders (lens vignetting, the airframe). Everything runs at a reduced scale (`scale`,
-default 0.4): the transfer error stays at the pixel level of the full frame and the cost is a few
-milliseconds. When too few features survive (a blind or blank frame, a featureless scene, a gap of
+default 0.4): the transfer error stays at the pixel level of the full frame. Measured on a laptop core
+(2026-12-18, 12 recordings of flight, 696 frames, against a full-size reference): median 8 to 11 ms, p95 10 to 17 ms
+a frame at 0.4 / 200 features (error 0.04 px median, 1.7 px p95), 4.3 ms median at 0.25 / 100 features (0.07 px, 2.0 px
+p95), `guidance.ego_scale` and `ego_max_features`. Not measured on the Pi 5. The link skips it while nothing is tracked.
+It is one source of the camera's motion, behind `GuidanceLink._measure_ego`, which returns an `EgoResult` (a matrix
+or none): a source that predicts it from the camera's attitude at the capture instant can replace it behind the same
+result, with this one kept as the fallback. When too few features survive (a blind or blank frame, a featureless scene, a gap of
 seconds between the two frames) there is no result, never a guess: `__call__` returns a result with
 `h=None`, and the track widens its uncertainty instead of moving.
 
@@ -46,12 +51,15 @@ class EgoMotion:
     """Feeds on consecutive frames; `__call__` is on one thread (the link's worker)."""
 
     def __init__(self, scale: float = 0.4, max_features: int = 200, margin: float = 0.05,
-                 box_margin: float = 0.2) -> None:
+                 box_margin: float = 0.2, masks: tuple[Box, ...] = ()) -> None:
         import cv2  # noqa: PLC0415  (only the part that measures needs it: EgoResult and the maths are plain)
         import numpy as np  # noqa: PLC0415
 
         self._cv2, self._np = cv2, np
         self.scale, self.max_features, self.margin, self.box_margin = scale, max_features, margin, box_margin
+        # Regions of the picture (fractions x0, y0, x1, y1) that are the airframe: fixed to the camera, they would
+        # vote for "no motion" wherever the background has little texture.
+        self.masks = masks
         self._prev: Any = None
         self.frames = self.ok = 0  # calls that had a previous frame, and those that gave a matrix
 
@@ -79,6 +87,8 @@ class EgoMotion:
         mask = np.zeros_like(grey)
         mx, my = int(self.margin * w), int(self.margin * h)
         mask[my:h - my, mx:w - mx] = 255
+        for fx0, fy0, fx1, fy1 in self.masks:
+            mask[int(fy0 * h):int(fy1 * h) + 1, int(fx0 * w):int(fx1 * w) + 1] = 0
         if exclude is not None:
             x1, y1, x2, y2 = (v * s for v in exclude)
             pw, ph = self.box_margin * (x2 - x1), self.box_margin * (y2 - y1)

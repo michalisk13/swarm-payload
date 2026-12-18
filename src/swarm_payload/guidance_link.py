@@ -128,7 +128,8 @@ class GuidanceLink:
             try:
                 from .egomotion import EgoMotion  # noqa: PLC0415
 
-                self._ego = EgoMotion()
+                self._ego = EgoMotion(cfg.guidance.ego_scale, cfg.guidance.ego_max_features,
+                                      masks=tuple(r.rect for r in cfg.reports.airframe_mask))
             except ImportError:
                 health.count("guidance:ego-motion-unavailable")
         # Set by the app when the gimbal's tilt may follow the height (GimbalKeeper.stamp): for a frame captured
@@ -420,6 +421,9 @@ class GuidanceLink:
 
         image = frame.image
         if self._ego is None or getattr(image, "ndim", 0) < 2:
+            return None
+        if not session.tracking():
+            self._ego.reset()  # nothing to carry through the camera's motion: the 15 ms are not spent
             return None
         try:
             result = self._ego(image, session.exclude_box(frame.width))

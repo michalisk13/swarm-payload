@@ -9,10 +9,10 @@ import itertools
 import socket
 import threading
 import time
-from types import SimpleNamespace
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -423,6 +423,10 @@ class _Ref:
         self.ids, self.track = ids, SimpleNamespace(id=track_id, parent=None)
         self.taken = SimpleNamespace(visual=False, box_px=box)
         self.expected = expected
+        self.holds = True
+
+    def tracking(self) -> bool:
+        return self.holds
 
     def reference_ids(self) -> list[str]:
         return self.ids
@@ -497,3 +501,26 @@ def test_a_run_of_template_finds_is_logged_at_both_ends(server: FakeWsServer, ri
     text = " ".join(r.getMessage() + str(getattr(r, "fields", "")) + str(r.__dict__) for r in caplog.records)
     assert text.count("guidance-bridge-start") >= 1 and text.count("guidance-bridge-end") >= 1
     assert "'frames': 3" in text or "frames=3" in text or '"frames": 3' in text
+
+
+def test_no_track_no_picture_motion_is_measured(server: FakeWsServer, rig: Rig) -> None:
+    """Review 2 (c): the 11 to 15 ms of picture motion were spent on every frame, with no track to carry."""
+    pytest.importorskip("cv2")
+    calls: list[int] = []
+
+    class Counting:
+        def __call__(self, image: Any, exclude: Any) -> None:
+            calls.append(1)
+
+        def reset(self) -> None:
+            calls.append(0)
+
+    rig.link._ego = Counting()  # type: ignore[assignment]
+    session = _Ref([], "t", (0, 0, 1, 1))
+    session.exclude_box = lambda w: None  # type: ignore[attr-defined]
+    session.holds = False
+    assert rig.link._measure_ego(replace(frame(1), image=_picture(None)), session) is None  # type: ignore[arg-type]
+    assert calls == [0]  # only the chain was dropped
+    session.holds = True
+    rig.link._measure_ego(replace(frame(2), image=_picture(None)), session)  # type: ignore[arg-type]
+    assert calls == [0, 1]

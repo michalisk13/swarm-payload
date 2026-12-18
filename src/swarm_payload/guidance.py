@@ -738,6 +738,11 @@ class Session:
             return False
         return True
 
+    def tracking(self) -> bool:
+        """Is any track held (followed, a lost lock's, or waiting for an acquire) that the camera's motion would carry."""
+        return any(t is not None for t in (self.track, self.prior, self.carried,
+                                           self.acquire.prior if self.acquire else None))
+
     def reference_size_px(self, frame_width: int) -> tuple[float, float] | None:
         """The followed track's (or the lost lock's) box in pixels, the scale a border-cut box is compared at."""
         track = self.track or self._prior()

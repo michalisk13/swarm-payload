@@ -1005,7 +1005,7 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
 
   **Through a turn: the picture measures it** (`egomotion.py`, `guidance.ego_motion`, on). Between the frames the
   link sees, background features (the target's box and the picture's border masked out) are followed with
-  Lucas-Kanade, checked by following them back, and a RANSAC homography is fitted, at 0.4 scale. Every track the
+  Lucas-Kanade, checked by following them back, and a RANSAC homography is fitted, at `ego_scale` 0.4 with `ego_max_features` 200: **8 to 11 ms median, 10 to 17 ms p95 per frame on a laptop core** (12 flight recordings, 696 frames; not measured on the Pi 5); 0.25 with 100 features measured 4.3 ms median, p95 error 2.0 px against 1.7. It is skipped while no track is held, the airframe regions (`reports.airframe_mask`) are masked from its features, and it sits behind `GuidanceLink._measure_ego` so an attitude-based source can replace it with this one as the fallback. A frame after one whose motion could not be measured restarts the velocity at its detection (the picture's turn would be counted twice). Every track the
   session holds (the followed one, a lost lock's prior) is carried through each frame's homography whether or not
   it was detected: position through the matrix, velocity through its Jacobian, variance plus `h_sigma_px` (1.5 px)
   per transition (`ego-measured`). A transition that could not be measured (blind, featureless, a gap) gives no
