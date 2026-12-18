@@ -17,6 +17,7 @@ from test_guidance import MODEL, PERIOD_S, SUBJECTS
 from test_guidance import Rig as StreamRig
 from test_siyi import FakeCamera, Gimbal, Handler, camera_factory  # noqa: F401  (camera_factory is a fixture)
 
+from swarm_payload import config as config_module
 from swarm_payload import siyi
 from swarm_payload.config import ConfigError, GimbalTiltConfig
 from swarm_payload.doctor import check_gimbal
@@ -56,7 +57,46 @@ def rig_for(camera: FakeCamera, **gimbal: Any) -> Rig:
 
 def test_the_switch_is_off_by_default() -> None:
     cfg = make_config(camera=MOUNT, gimbal=FOLLOW).gimbal
+    assert config_module.TILT_DYNAMIC_BY_DEFAULT is False
     assert cfg is not None and cfg.tilt == GimbalTiltConfig() and cfg.tilt.dynamic is False
+
+
+@pytest.fixture
+def on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config_module, "TILT_DYNAMIC_BY_DEFAULT", True)
+
+
+@pytest.mark.usefixtures("on_by_default")
+def test_on_by_default_a_follow_gimbal_follows_and_one_switch_turns_it_off() -> None:
+    cfg = make_config(camera=MOUNT, gimbal=FOLLOW).gimbal
+    assert cfg is not None and cfg.tilt == GimbalTiltConfig(dynamic=True)
+    bounded = make_config(camera=MOUNT, gimbal={**FOLLOW, "tilt": {"min_pitch_deg": -50}}).gimbal
+    assert bounded is not None and bounded.tilt == GimbalTiltConfig(dynamic=True, min_pitch_deg=-50.0)
+    off = make_config(camera=MOUNT, gimbal={**FOLLOW, "tilt": {"dynamic": False}}).gimbal
+    assert off is not None and off.tilt == GimbalTiltConfig()
+
+
+@pytest.mark.usefixtures("on_by_default")
+@pytest.mark.parametrize(("gimbal", "camera", "why"), [
+    (None, MOUNT, None),  # no gimbal section: a camera fixed to the airframe
+    ({"mode": "fpv", "pitch_deg": -35}, MOUNT, ""),
+    ({"mode": "lock", "pitch_deg": -35}, MOUNT, ""),
+    ({"mode": "follow", "pitch_deg": -20}, {"mount": {"pitch_deg": -20}}, "outside tilt.min_pitch"),
+    ({"mode": "follow", "pitch_deg": -90}, {"mount": {"pitch_deg": -90}}, "outside tilt.min_pitch"),
+])
+def test_on_by_default_a_gimbal_it_cannot_work_for_is_kept_exactly_as_before(
+        gimbal: dict[str, Any] | None, camera: dict[str, Any], why: str | None,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    kwargs = {"camera": camera} if gimbal is None else {"camera": camera, "gimbal": gimbal}
+    now = make_config(**kwargs).gimbal
+    monkeypatch.setattr(config_module, "TILT_DYNAMIC_BY_DEFAULT", False)
+    before = make_config(**kwargs).gimbal
+    if why is None:
+        assert now is None and before is None
+        return
+    assert now is not None and before is not None and now.tilt.dynamic is False
+    assert replace(now, tilt=before.tilt) == before  # nothing but the reason differs
+    assert why in now.tilt.inactive and bool(now.tilt.inactive) is bool(why)  # a follow gimbal left fixed says why
 
 
 def test_a_dynamic_tilt_states_this_drones_own_bounds() -> None:
@@ -90,12 +130,12 @@ def test_a_requested_pitch_moves_the_gimbal_and_every_sighting_states_the_pitch_
     camera = camera_factory(gimbal)
     rig = rig_for(camera)
     sink = Sink()
-    gate = SightingGate(sink, rig.keeper, rig.health, rig.keeper.pitch_at)
+    gate = SightingGate(sink, rig.keeper, rig.health, rig.keeper.stamp)
     rig.keeper.step()
     assert gimbal.pitch == -35.0 and rig.keeper.status()["state"] == "confirmed"
     rig.clock.advance(0.5)
     gate.offer(sighting(rig.clock()))
-    assert sink.offered[-1].camera_pitch_deg == pytest.approx(-35.6)
+    assert sink.offered[-1].camera_pitch_deg is None  # nothing asked for yet: the start pitch, nothing stated
     captured_before = rig.clock()
 
     assert rig.keeper.request_pitch(-45.0) is True
@@ -112,6 +152,7 @@ def test_a_requested_pitch_moves_the_gimbal_and_every_sighting_states_the_pitch_
     rig.clock.advance(0.5)
     gate.offer(sighting(rig.clock()))
     assert sink.offered[-1].camera_pitch_deg == pytest.approx(-45.6)
+    assert rig.keeper.stamp(rig.clock()) == (True, pytest.approx(-45.6))
     assert rig.health.counters["gimbal-retargeted"] == 1
     # The same pitch asked for again moves nothing.
     rig.keeper.request_pitch(-45.0)
@@ -129,13 +170,13 @@ def test_while_the_gimbal_moves_nothing_is_vouched_for_and_a_move_that_fails_deg
     gimbal.tilt = 8.0  # from now on the gimbal ends 8 degrees from whatever is commanded
     rig.keeper.request_pitch(-50.0)
     rig.keeper.step()
-    assert not rig.keeper.confirmed_at(rig.clock()) and rig.keeper.pitch_at(rig.clock()) is None
+    assert not rig.keeper.confirmed_at(rig.clock()) and rig.keeper.stamp(rig.clock()) == (False, None)
     assert rig.keeper.status()["state"] == "unconfirmed" and "gimbal not within 2 deg" in rig.reasons()["gimbal"]
     gimbal.tilt = 0.0  # the retry, after its backoff, succeeds
     rig.clock.advance(1.1)
     rig.keeper.step()
     assert rig.keeper.status()["state"] == "confirmed" and rig.reasons() == {}
-    assert rig.keeper.pitch_at(rig.clock()) == pytest.approx(-50.0)
+    assert rig.keeper.stamp(rig.clock()) == (True, pytest.approx(-50.0))
 
 
 def test_a_pitch_outside_this_drones_bounds_is_never_commanded(
@@ -174,15 +215,16 @@ def test_the_recheck_reads_the_pitch_back_and_points_again_when_it_was_lost(
     gimbal = Gimbal()
     camera = camera_factory(gimbal)
     rig = rig_for(camera)
+    rig.keeper.request_pitch(-35.0)  # the node declares a dynamic tilt and asks for the start pitch
     rig.keeper.step()
     gimbal.pitch = -36.2  # drifted inside the tolerance: the stated pitch follows the reading
     rig.clock.advance(5.1)
     rig.keeper.step()
-    assert rig.keeper.pitch_at(rig.clock()) == pytest.approx(-36.2) and rig.keeper.status()["state"] == "confirmed"
+    assert rig.keeper.stamp(rig.clock()) == (True, pytest.approx(-36.2)) and rig.keeper.status()["state"] == "confirmed"
     gimbal.pitch = -10.0  # pushed, or moved by another controller
     rig.clock.advance(5.1)
     rig.keeper.step()
-    assert rig.keeper.pitch_at(rig.clock()) is None and rig.health.counters["gimbal-pitch-lost"] == 1
+    assert rig.keeper.stamp(rig.clock()) == (False, None) and rig.health.counters["gimbal-pitch-lost"] == 1
     assert "reads pitch -10.0 deg, -35.0 wanted" in rig.reasons()["gimbal"]
     rig.keeper.step()
     assert gimbal.pitch == -35.0 and rig.keeper.status()["state"] == "confirmed" and rig.reasons() == {}
@@ -219,10 +261,11 @@ class Taker:
         self.low, self.high = low, high
         self.asked: list[float] = []
 
-    def request_pitch(self, pitch_deg: float) -> bool:
+    def request_pitch(self, pitch_deg: float, stated: bool = True) -> bool:
         if not self.low <= pitch_deg <= self.high:
             return False
         self.asked.append(pitch_deg)
+        self.stated = stated
         return True
 
 
@@ -265,23 +308,64 @@ def test_without_a_usable_answer_the_pitch_is_held_and_the_status_says_why(node:
     f.step()
     for answer, why in (
             ((503, {"code": "node-restarting", "status": 503}, {}), "node:other"),
-            ((200, {"cameras": [], "convention": {}}, {}), "not-declared"),
             ((200, {"cameras": [{**CAMERA, "mount": {"tilt": {"dynamic": True, "wanted_pitch_deg": "steep"}}}],
                     "convention": {}}, {}), "invalid"),
             ((200, {"cameras": [{**CAMERA, "mount": {"tilt": {"dynamic": True, "wanted_pitch_deg": float("nan")}}}],
                     "convention": {}}, {}), "invalid"),
-            ((200, {"cameras": [CAMERA], "convention": {}}, {}), "not-declared")):  # the node declares it fixed
+            ):
         clock.advance(1.0)
         node.defaults[("GET", "/api/v2/self/cameras")] = answer
         assert f.step() is True
         status = f.status()
         assert (status["following"], status["held"], status["pitch_deg"]) == (False, why, -45.0), why
-    assert taker.asked == [-45.0] and status["age_s"] == 5.0  # how old what the gimbal follows is
+    assert taker.asked == [-45.0] and status["age_s"] == 3.0  # how old what the gimbal follows is
     # The node is back: followed again.
     clock.advance(1.0)
     serve_tilt(node, {"wanted_pitch_deg": -40.0, "state": "tracking"})
     f.step()
     assert taker.asked == [-45.0, -40.0] and f.status()["held"] is None
+
+
+def test_a_node_that_declares_a_fixed_tilt_gets_the_start_pitch_back_and_no_pitch_stated(node: ScriptedNode) -> None:
+    """An older node, or one whose camera is configured for one tilt: the service behaves as with the switch off."""
+    serve_tilt(node, {"wanted_pitch_deg": -45.0, "state": "tracking"})
+    taker = Taker()
+    f, health, clock = follower(node, taker)
+    f.step()
+    assert (taker.asked, taker.stated) == ([-45.0], True)
+    for cameras in ([CAMERA], []):
+        clock.advance(1.0)
+        node.defaults[("GET", "/api/v2/self/cameras")] = (200, {"cameras": cameras, "convention": {}}, {})
+        f.step()
+        status = f.status()
+        assert (status["following"], status["held"], status["pitch_deg"]) == (False, "node-static", -35.0)
+        assert (taker.asked[-1], taker.stated) == (-35.0, False)
+    assert health.snapshot()["reasons"] == {}  # not a fault
+
+
+def test_going_back_to_a_fixed_tilt_is_a_move_nothing_captured_before_it_survives(
+        camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    gimbal = Gimbal()
+    camera = camera_factory(gimbal)
+    rig = rig_for(camera)
+    sink = Sink()
+    gate = SightingGate(sink, rig.keeper, rig.health, rig.keeper.stamp)
+    rig.keeper.request_pitch(-45.0)
+    rig.keeper.step()
+    rig.clock.advance(0.5)
+    at_45 = rig.clock()
+    assert rig.keeper.stamp(at_45) == (True, -45.0)
+    rig.keeper.request_pitch(-35.0, stated=False)
+    rig.keeper.step()
+    gate.offer(sighting(at_45))  # taken at -45: must not go out without a pitch, as if taken at -35
+    assert sink.offered == []
+    rig.clock.advance(0.5)
+    assert gimbal.pitch == -35.0 and rig.keeper.stamp(rig.clock()) == (True, None)
+    # Stating again without a change of pitch is a change all the same.
+    rig.keeper.request_pitch(-35.0, stated=True)
+    rig.keeper.step()
+    rig.clock.advance(0.5)
+    assert rig.keeper.stamp(rig.clock()) == (True, -35.0)
 
 
 def test_a_node_that_cannot_be_reached_holds_the_pitch() -> None:
@@ -332,7 +416,7 @@ def test_no_bearing_unless_node_and_app_agree_on_the_dynamic_tilt(node: Scripted
     on = GimbalTiltConfig(dynamic=True)
     for declared, here, agree in (
             (None, None, True), (None, GimbalTiltConfig(), True), ({"wanted_pitch_deg": -45.0}, on, True),
-            (None, on, False),  # the app would tilt a camera the node turns with one fixed pitch
+            (None, on, True),  # the node keeps one tilt: the app then keeps gimbal.pitch_deg and states nothing
             ({"wanted_pitch_deg": -45.0}, None, False),  # the node would ask, nobody moves, and no pitch is stated
             ({"wanted_pitch_deg": -45.0, "max_deg": 60.0}, on, False),  # the node may ask for -60: not allowed here
             ({"wanted_pitch_deg": -45.0, "min_deg": 20.0}, on, False)):

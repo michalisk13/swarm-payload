@@ -114,9 +114,9 @@ class GuidanceLink:
         self._attempts = 0
         self._last_end: str | None = None
         self._snapshot: dict[str, Any] | None = None
-        # Set by the app when the gimbal's tilt follows the height: the pitch measured for a frame captured at an
-        # instant, None when the gimbal was not confirmed then. None here: the tilt is fixed, nothing is stated.
-        self.pitch_at: Callable[[int], float | None] | None = None
+        # Set by the app when the gimbal's tilt may follow the height (GimbalKeeper.stamp): for a frame captured
+        # at an instant, whether it may be sent and the pitch it must state. None here: nothing is ever stated.
+        self.stamp: Callable[[int], tuple[bool, float | None]] | None = None
 
     def _count(self, name: str) -> None:
         self.health.count(f"guidance:{name}")
@@ -249,12 +249,13 @@ class GuidanceLink:
         except ValueError:
             self._count("dropped:unmappable")
             return
-        if self.pitch_at is not None:
-            pitch = self.pitch_at(frame.capture_mono_ns)
-            if pitch is None:  # the gimbal moved since the frame: its angles belong to no pitch we can state
+        if self.stamp is not None:
+            publish, pitch = self.stamp(frame.capture_mono_ns)
+            if not publish:  # the gimbal moved since the frame: its angles belong to no pitch we can state
                 self._count("dropped:gimbal-pitch-unknown")
                 return
-            obs = replace(obs, camera_pitch_deg=pitch)
+            if pitch is not None:
+                obs = replace(obs, camera_pitch_deg=pitch)
         now = self.now_ns()
         sent = self._send(conn, session.on_frame(obs, now))
         if sent:

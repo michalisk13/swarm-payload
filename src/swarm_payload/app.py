@@ -134,7 +134,7 @@ class App:
             # gimbal.tilt.dynamic: the pitch follows what the node asks for (tilt.py), and every sighting states
             # the pitch the gimbal read back for its frame. Off: one pitch, nothing stated, as before.
             dynamic = cfg.gimbal.tilt.dynamic
-            sink = SightingGate(self.publisher, self.gimbal, self.health, self.gimbal.pitch_at if dynamic else None)
+            sink = SightingGate(self.publisher, self.gimbal, self.health, self.gimbal.stamp if dynamic else None)
             if dynamic:
                 self.tilt = TiltFollower(
                     cfg.gimbal.tilt, cfg.camera.camera_id,
@@ -149,7 +149,7 @@ class App:
         if cfg.guidance.enabled:
             self.guidance = GuidanceLink(cfg, self.tokens, self.context, self.health, self.metrics, now_ns, self.gimbal)
             if self.tilt is not None and self.gimbal is not None:
-                self.guidance.pitch_at = self.gimbal.pitch_at
+                self.guidance.stamp = self.gimbal.stamp
             backend = DetectorTap(backend, self.guidance.show, now_ns)  # inside the video's tap: it goes first
         if self.feed is not None:
             backend = DetectorTap(backend, self._show, now_ns)
@@ -240,6 +240,9 @@ class App:
             gimbal=None if gimbal is None else f"{gimbal.mode} {gimbal.pitch_deg:g} deg",
             tilt="dynamic" if self.tilt is not None else None,
             video_out=(video.udp_target if video.sink == "udp" else video.sink) if self.video is not None else None)
+        if gimbal is not None and gimbal.tilt.inactive:
+            # A follow gimbal whose tilt stays fixed although nothing turns the dynamic tilt off: say why.
+            log(LOG, logging.WARNING, "tilt-not-dynamic", detail=gimbal.tilt.inactive)
         if gimbal is not None and gimbal.mode != "fpv":
             # follow: right when the node declares the camera `stabilised: pitch_roll` (the watcher checks it and
             # publishes nothing otherwise). lock: the heading is held against the earth, no node can turn that.
@@ -264,7 +267,9 @@ class App:
             # None: not configured (the service never talks to the gimbal) / video out is off.
             "gimbal": self.gimbal.status() if self.gimbal is not None else None,
             # None: gimbal.tilt.dynamic is off (one fixed pitch). Else what the node asks for, or why it is held.
-            "tilt": self.tilt.status() if self.tilt is not None else None,
+            "tilt": self.tilt.status() if self.tilt is not None else (
+                {"following": False, "held": "not-dynamic", "why": self.cfg.gimbal.tilt.inactive}
+                if self.cfg.gimbal is not None and self.cfg.gimbal.tilt.inactive else None),
             "video_out": self.video.stats() if self.video is not None else None,
             "guidance": self.guidance.status() if self.guidance is not None else None,
             "detection_log": self.detection_log.stats() if self.detection_log is not None else None,

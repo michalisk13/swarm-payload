@@ -520,13 +520,22 @@ restarts. With `gimbal.tilt.dynamic: true` (follow only) the pitch is no longer 
   is taken when the move is confirmed and again at every re-check (`recheck_s`, 5 s for the first minute); a
   reading that left the tolerance has the gimbal pointed again. It is not read for every frame: the A8's attitude
   rate and delay are not measured.
-- **Held, and said**: the node not answering, no dynamic tilt declared there, a value that is not a number, or one
-  outside `min_pitch_deg..max_pitch_deg` keeps the last pitch (at start `gimbal.pitch_deg`). The status file's
-  `tilt` says which (`held`) and how old what is followed is (`age_s`); `doctor`'s service line shows it. Out of
-  range is also a readiness reason (`tilt:out-of-range`).
-- **Both sides must agree.** `gimbal.pitch_deg` stays the pitch to start at and must still be the mount's and the
-  node's declared `pitch_deg`. The node must declare `mount.tilt` exactly when this switch is on, with a range
-  inside this drone's bounds; otherwise readiness carries `camera-tilt-mismatch` and no bearing is published.
+- **Held, and said**: the node not answering, a value that is not a number, or one outside
+  `min_pitch_deg..max_pitch_deg` keeps the last confirmed pitch (at start `gimbal.pitch_deg`), and what is
+  published still states the pitch read back. The status file's `tilt` says which (`held`) and how old what is
+  followed is (`age_s`); `doctor`'s service line shows it. Out of range is also a readiness reason
+  (`tilt:out-of-range`).
+- **The node's switch is the switch.** A node that declares no `mount.tilt` (an older node, or one with
+  `cameras[].mount.tilt.dynamic: false`) is followed too: the gimbal is taken back to `gimbal.pitch_deg`, no
+  pitch is stated, and the service behaves as it did before (`tilt.held: node-static`, not a fault). Going from
+  one to the other is a move like any other: nothing captured before it is published after it.
+- **Where it cannot work it is not on**: without a `gimbal` section, in `fpv` or `lock`, or with a `pitch_deg`
+  outside the bounds, nothing changes and no file needs editing. A follow gimbal left fixed for that last reason
+  says so (start log `tilt-not-dynamic`, status `tilt.why`). `dynamic: true` written where it cannot work stops
+  the service at start.
+- **What still must agree.** `gimbal.pitch_deg` stays the pitch to start at and must still be the mount's and the
+  node's declared `pitch_deg`. A node that declares `mount.tilt` while `dynamic: false` is written here, or whose
+  range lies outside this drone's bounds: readiness carries `camera-tilt-mismatch` and no bearing is published.
 - **The bounds are this drone's**: `min_pitch_deg` -55 by default because drone 1's own landing leg is in the
   picture at -60.
 

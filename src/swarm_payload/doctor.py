@@ -111,6 +111,8 @@ def check_gimbal(cfg: Config, connect: Callable[[], SiyiClient] | None = None) -
         # The service moves the pitch with what the node asks for: only the mode and the range can be judged here.
         wanted = (f"wanted {g.mode}, pitch following the node within {g.tilt.min_pitch_deg:g}.."
                   f"{g.tilt.max_pitch_deg:g} deg (start {g.pitch_deg:g})")
+    elif g.tilt.inactive:
+        wanted += f" (the pitch does not follow the node: {g.tilt.inactive})"
     try:
         client = connect() if connect is not None else SiyiClient.open(
             g.host, g.port, bind=g.bind, timeout_s=g.timeout_s, retries=g.retries)

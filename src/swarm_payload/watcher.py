@@ -121,7 +121,7 @@ class Watcher:
             return ("the node declares its tilt dynamic (mount.tilt), gimbal.tilt.dynamic is off here"
                     if dynamic else None)
         if not dynamic:
-            return "gimbal.tilt.dynamic is on here, the node declares the camera's tilt fixed (no mount.tilt)"
+            return None  # the node keeps one tilt: tilt.py takes the gimbal to gimbal.pitch_deg and states nothing
         low, high = told.get("max_deg"), told.get("min_deg")  # the node's are below the horizon, positive
         if not all(isinstance(v, int | float) and not isinstance(v, bool) for v in (low, high)):
             return "the node's mount.tilt states no min_deg and max_deg"

@@ -10,8 +10,9 @@ Whenever there is nothing usable to follow, the pitch last accepted is kept (at 
 status says why (`held`):
 
 - `node-unreachable`, `node:<code>`: the node did not answer;
-- `not-declared`: the node lists no such camera, or declares its tilt fixed (the watcher then publishes nothing:
-  `camera-tilt-mismatch`);
+- `node-static`: the node lists no such camera or declares its tilt fixed (an older node, or one configured
+  so). The gimbal is then taken back to `gimbal.pitch_deg`, which is the pitch that node turns bearings with,
+  and no pitch is stated: the service behaves as with the switch off, with no file edited;
 - `invalid`: what the node asks for is not a number;
 - `out-of-range`: it is outside `gimbal.tilt.min_pitch_deg..max_pitch_deg`, this drone's own bounds. Readiness
   reason `tilt:out-of-range`: the node and this configuration disagree on what the gimbal may do.
@@ -43,7 +44,7 @@ NODE_REASONS = frozenset({"standoff", "height-unknown", "low", "max_sight", "min
 class PitchTaker(Protocol):
     """What the follower asks of the gimbal's keeper."""
 
-    def request_pitch(self, pitch_deg: float) -> bool: ...
+    def request_pitch(self, pitch_deg: float, stated: bool = True) -> bool: ...
 
 
 def wanted_pitch(cameras: list[dict[str, Any]], camera_id: str) -> tuple[float | None, dict[str, Any] | None]:
@@ -66,7 +67,7 @@ class TiltFollower:
     def __init__(self, cfg: GimbalTiltConfig, camera_id: str, api: NodeApi, keeper: PitchTaker, health: Health,
                  stop: threading.Event, now_ns: Callable[[], int], start_pitch_deg: float) -> None:
         self.cfg, self.camera_id, self.api, self.keeper, self.health = cfg, camera_id, api, keeper, health
-        self.stop, self.now_ns = stop, now_ns
+        self.stop, self.now_ns, self.start_pitch_deg = stop, now_ns, start_pitch_deg
         self._due_ns = 0
         self._lock = threading.Lock()
         self._status: dict[str, Any] = {"following": False, "held": "starting", "pitch_deg": start_pitch_deg,
@@ -95,7 +96,11 @@ class TiltFollower:
             return True
         pitch, tilt = wanted_pitch(cameras, self.camera_id)
         if tilt is None:
-            self._hold("not-declared")
+            # Back to the one pitch a node with a fixed tilt knows, stating none (it would refuse the field).
+            self.keeper.request_pitch(self.start_pitch_deg, stated=False)
+            with self._lock:
+                self._status.update(pitch_deg=self.start_pitch_deg)
+            self._hold("node-static")
         elif pitch is None:
             self._hold("invalid")
         elif not self.keeper.request_pitch(pitch):

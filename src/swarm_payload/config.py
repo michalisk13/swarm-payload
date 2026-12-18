@@ -221,12 +221,22 @@ GIMBAL_ANGLE_CHECKS = ("off", "warn", "enforce")
 GIMBAL_MOUNT_MARGIN_DEG = 5.0
 
 
+# What `gimbal.tilt.dynamic` is for a gimbal whose configuration does not state it and whose pitch can follow the
+# node (mode follow, `pitch_deg` inside the tilt's bounds). Any other gimbal is never dynamic unless asked.
+TILT_DYNAMIC_BY_DEFAULT = False
+
+
 @dataclass(frozen=True)
 class GimbalTiltConfig:
     """`gimbal.tilt`: the pitch follows what the node asks for (tilt.py; the node works it out from the drone's
-    height, swarm-orchestrator docs/design/camera-dynamic-tilt.md). Off by default: `gimbal.pitch_deg` is then the
-    one pitch the service keeps, as before. On (follow only), `gimbal.pitch_deg` is the pitch to start at and the
-    one kept whenever the node asks for nothing usable.
+    height, swarm-orchestrator docs/design/camera-dynamic-tilt.md).
+
+    `dynamic` not stated in the file: TILT_DYNAMIC_BY_DEFAULT for a gimbal kept in follow whose `pitch_deg` lies
+    inside the bounds below, and off for every other gimbal (fpv, lock, a pitch outside the
+    bounds: `inactive` says why for a follow gimbal), which is then kept exactly as before. `dynamic: false` is
+    the one switch that turns it off: `gimbal.pitch_deg` is then the one pitch the service keeps. `dynamic: true`
+    where it cannot work is refused at start. On, `gimbal.pitch_deg` is the pitch to start at and the one kept
+    whenever the node declares no dynamic tilt or asks for nothing usable.
 
     The bounds are this drone's own (the gimbal's range, the airframe in the picture): a pitch asked for outside
     them is never commanded. Negative is down, so `min_pitch_deg` is the steepest."""
@@ -235,6 +245,7 @@ class GimbalTiltConfig:
     min_pitch_deg: float = -55.0  # drone 1: its own landing leg is in the picture at -60
     max_pitch_deg: float = -30.0
     poll_s: float = 1.0  # how often the node is asked what it wants
+    inactive: str = ""  # why a follow gimbal's tilt is not dynamic although the file does not turn it off
 
 
 @dataclass(frozen=True)
@@ -651,16 +662,23 @@ def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
         tilt=_gimbal_tilt(s.section("tilt")),
     )
     s.done()
-    tilt = out.tilt
-    if tilt.dynamic:
-        if out.mode != "follow":
-            # Only in follow is the pitch against the horizon and its read-back a confirmation (siyi_pointing.py);
-            # the node turns a tilting camera's bearings only for one it declares stabilised.
-            raise ConfigError(f"{s.where}.tilt.dynamic: needs mode follow, not {out.mode}")
-        if not tilt.min_pitch_deg <= out.pitch_deg <= tilt.max_pitch_deg:
-            raise ConfigError(f"{s.where}.pitch_deg: {out.pitch_deg:g} is outside tilt.min_pitch_deg..max_pitch_deg "
-                              f"({tilt.min_pitch_deg:g}..{tilt.max_pitch_deg:g}): it is the pitch to start at and "
-                              "to fall back to")
+    tilt, stated = out.tilt, (s.data.get("tilt") or {}).get("dynamic")
+    problem = ""
+    if out.mode != "follow":
+        # Only in follow is the pitch against the horizon and its read-back a confirmation (siyi_pointing.py);
+        # the node turns a tilting camera's bearings only for one it declares stabilised.
+        problem = f"{s.where}.tilt.dynamic: needs mode follow, not {out.mode}"
+    elif not tilt.min_pitch_deg <= out.pitch_deg <= tilt.max_pitch_deg:
+        problem = (f"{s.where}.pitch_deg: {out.pitch_deg:g} is outside tilt.min_pitch_deg..max_pitch_deg "
+                   f"({tilt.min_pitch_deg:g}..{tilt.max_pitch_deg:g}): it is the pitch to start at and to fall back to")
+    if stated is True and problem:
+        raise ConfigError(problem)
+    if stated is None:
+        # Not stated: on where it can work, and a gimbal it cannot work for is kept as it always was (no file
+        # needs editing after an update). A follow gimbal left static says why (the start log, the status file).
+        on = TILT_DYNAMIC_BY_DEFAULT
+        out = replace(out, tilt=replace(tilt, dynamic=on and not problem,
+                                        inactive=problem if on and out.mode == "follow" else ""))
     mount = camera.mount
     if out.mode in ("fpv", "follow") and abs(mount.pitch_deg - out.pitch_deg) > GIMBAL_MOUNT_MARGIN_DEG:
         # In fpv the camera is fixed to the airframe at the gimbal's pitch; in follow the gimbal holds that pitch
@@ -675,7 +693,7 @@ def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
 
 def _gimbal_tilt(s: _Section) -> GimbalTiltConfig:
     out = GimbalTiltConfig(
-        dynamic=s.flag("dynamic", GimbalTiltConfig.dynamic),
+        dynamic=s.flag("dynamic", False),  # the default when not stated is decided in _gimbal (it needs the mode)
         # Inside the A8 mini's mechanical range, and looking down: a tilt at or above the horizon finds no ground.
         min_pitch_deg=float(s.num("min_pitch_deg", GimbalTiltConfig.min_pitch_deg, -85.0, -5.0)),
         max_pitch_deg=float(s.num("max_pitch_deg", GimbalTiltConfig.max_pitch_deg, -85.0, -5.0)),
