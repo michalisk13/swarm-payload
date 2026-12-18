@@ -20,6 +20,7 @@ from typing import Protocol
 
 from .cameras import CameraCloseTimeout
 from .config import Config
+from .filters import COUNTERS, camera_pitch_deg, verdict
 from .framequeue import FrameQueue
 from .health import Health
 from .logs import log
@@ -199,18 +200,13 @@ class DetectorStage:
         self.retry.reset()
         self.health.recover("detector")
         self.health.count("frames-detected")
-        rc = self.cfg.reports
+        rc, pitch = self.cfg.reports, camera_pitch_deg(self.cfg)
         for d in detections:
-            if not d.valid_for(frame.width, frame.height):
-                self.health.count("dropped:invalid-detection")
+            why = verdict(rc, d, frame.width, frame.height, pitch)
+            if why is not None:
+                self.health.count(COUNTERS[why])
                 continue
-            subject = rc.subjects.get(d.label)
-            if subject is None:
-                self.health.count("ignored:label")
-                continue
-            if d.confidence < rc.min_confidence:
-                self.health.count("ignored:low-confidence")
-                continue
+            subject = rc.subjects[d.label]
             self.health.count("sightings")
             # The sighting's own instant: with a known rolling-shutter readout, its box centre's row.
             capture = frame.capture_at_row((d.y_min + d.y_max) / 2)

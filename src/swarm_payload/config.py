@@ -164,12 +164,50 @@ class PipelineConfig:
     max_frame_age_s: float = 0.5  # a frame waiting longer than this (receipt time) is dropped, counted
 
 
+MAX_MASK_REGIONS = 8
+
+
+@dataclass(frozen=True)
+class MaskRegion:
+    """One part of the picture where the camera sees its own airframe (a landing leg, a propeller guard): a
+    detection whose box centre lies in it is never reported (filters.py, counted `ignored:airframe`).
+
+    `rect` is x0, y0, x1, y1 as fractions of the picture (0, 0: top left; 1, 1: bottom right), so it holds at any
+    stream size. The pitch bounds limit the region to the camera pitches at which the part is in view (the
+    configured `gimbal.pitch_deg`, else `camera.mount.pitch_deg`; negative is down): both None, always."""
+
+    rect: tuple[float, float, float, float]
+    pitch_min_deg: float | None = None
+    pitch_max_deg: float | None = None
+    # True: only a box that also touches the picture's border (within reports.EDGE_PX) is ignored. An airframe
+    # part enters from the border, a target fully in view does not touch it: narrower, and it keeps such targets.
+    touching_edge: bool = False
+
+
+@dataclass(frozen=True)
+class ConfirmConfig:
+    """A sighting is passed to the publisher only when the same subject was also detected in `count - 1` other
+    pictures of the `window_s` before it, each within `gate` frame widths of it (filters.Confirmation, counted
+    `ignored:unconfirmed`). count 1 (the default): off, every sighting passes."""
+
+    count: int = 1
+    window_s: float = 1.0
+    gate: float = 0.1
+
+
 @dataclass(frozen=True)
 class ReportsConfig:
     kind: str = "bearing_sighting.v1"
     subjects: dict[str, str] = field(default_factory=dict)  # detector label -> mission subject
+    # targets_rgb_640 in the flights of 2026-12-18 (README "Which detections are reported"): the 1.5 m sheet scored
+    # 0.62-0.92 within 45 m slant range and 0.30-0.41 at 80 m (about 10 px wide); boxes that were no target scored
+    # 0.30-0.45 and some more. 0.5 keeps the first; a lower floor reaches further and publishes more that is
+    # no target.
     min_confidence: float = 0.5
-    ttl_s: int = 20
+    # How long the swarm keeps a sighting. 60: the node's own default (API v2 section 5.1) and the age up to which
+    # its fusion uses a sighting (swarm/scenarios/landing_pads/fusion.py max_age_s). It was 20 until 2026-12-18:
+    # a decision taken later than that after the last sighting found none left.
+    ttl_s: int = 60
     # API v2 §5.4: a subject reaches the radio about every 4 s; publishing faster only replaces the
     # queued version. 2 s is the procedure's recommended cadence.
     min_interval_s: float = 2.0
@@ -181,6 +219,14 @@ class ReportsConfig:
     pose_wait_ms: int = 300
     max_age_s: float = 5.0  # a sighting older than this (capture time) is never published
     max_retry_s: float = 15.0
+    # Where the camera sees its own airframe: detections there are not reported. Empty (the default): no mask.
+    airframe_mask: tuple[MaskRegion, ...] = ()
+    # No sighting is published while the node's pose at the capture time is below this height above home
+    # (GET /api/v2/pose `position.alt_rel_home_m`): on the ground before take-off and after landing, low in the
+    # climb. None (the default): off. Only publishing: detection, video out, the detection log and the guidance
+    # stream do not look at it, so a bench test still shows every detection.
+    min_height_m: float | None = None
+    confirm: ConfirmConfig = field(default_factory=ConfirmConfig)
 
 
 @dataclass(frozen=True)
@@ -211,6 +257,10 @@ class VideoOutConfig:
     fps: int = 15
     bitrate_kbps: int = 2000
     overlay: bool = True  # false: the camera's picture as it came, no boxes and no header line
+    # Detections that are found but not reported (in the airframe mask, under the confidence floor, a class
+    # that is not a subject) are drawn too, thin and dimmed, with the reason. false: only the reported ones,
+    # as before 2026-12-18.
+    show_ignored: bool = True
     max_file_mb: int = 512  # file: the encoder stops a file at this size (and the disk keeps this much free)
 
 
@@ -518,18 +568,54 @@ def _reports(s: _Section) -> ReportsConfig:
     for label, subject in raw.items():
         if not isinstance(label, str) or not label or not isinstance(subject, str) or not SUBJECT_RE.match(subject):
             raise ConfigError(f"{s.where}.subjects: {label!r} -> {subject!r}: subjects match {SUBJECT_RE.pattern}")
+    c = s.section("confirm")
+    confirm = ConfirmConfig(count=c.num("count", ConfirmConfig.count, 1, 10, integer=True),
+                            window_s=float(c.num("window_s", ConfirmConfig.window_s, 0.1, 10.0)),
+                            gate=float(c.num("gate", ConfirmConfig.gate, 0.01, 1.0)))
+    c.done()
     out = ReportsConfig(
         kind=kind,
         subjects=dict(raw),
-        min_confidence=s.num("min_confidence", 0.5, 0.0, 1.0),
-        ttl_s=s.num("ttl_s", 20, 1, 255, integer=True),
+        min_confidence=s.num("min_confidence", ReportsConfig.min_confidence, 0.0, 1.0),
+        ttl_s=s.num("ttl_s", ReportsConfig.ttl_s, 1, 255, integer=True),
         min_interval_s=s.num("min_interval_s", 2.0, 0.5, 60.0),
         pose_wait_ms=s.num("pose_wait_ms", ReportsConfig.pose_wait_ms, 0, 2000, integer=True),
         max_age_s=s.num("max_age_s", 5.0, 0.5, 60.0),
         max_retry_s=s.num("max_retry_s", 15.0, 1.0, 255.0),
+        airframe_mask=_airframe_mask(s),
+        confirm=confirm,
+        min_height_m=None if s.data.get("min_height_m") is None else float(s.num("min_height_m", 0.0, 0.0, 500.0)),
     )
+    s.used.add("min_height_m")
     s.done()
     return out
+
+
+def _airframe_mask(s: _Section) -> tuple[MaskRegion, ...]:
+    raw = s._get("airframe_mask") or []
+    where = f"{s.where}.airframe_mask"
+    if not isinstance(raw, list) or len(raw) > MAX_MASK_REGIONS:
+        raise ConfigError(f"{where}: must be a list of at most {MAX_MASK_REGIONS} regions")
+    out = []
+    for n, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ConfigError(f"{where}[{n}]: must be a mapping with `rect`")
+        r = _Section(item, f"{where}[{n}]")
+        rect = r._get("rect")
+        if (not isinstance(rect, list) or len(rect) != 4
+                or not all(isinstance(v, int | float) and not isinstance(v, bool) for v in rect)
+                or not (0.0 <= rect[0] < rect[2] <= 1.0 and 0.0 <= rect[1] < rect[3] <= 1.0)):
+            raise ConfigError(f"{r.where}.rect: [x0, y0, x1, y1] as fractions of the picture, "
+                              "0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+        lo = None if r.data.get("pitch_min_deg") is None else float(r.num("pitch_min_deg", 0.0, -90.0, 90.0))
+        hi = None if r.data.get("pitch_max_deg") is None else float(r.num("pitch_max_deg", 0.0, -90.0, 90.0))
+        r.used.update(("pitch_min_deg", "pitch_max_deg"))
+        if lo is not None and hi is not None and lo > hi:
+            raise ConfigError(f"{r.where}: pitch_min_deg is above pitch_max_deg")
+        out.append(MaskRegion((float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])), lo, hi,
+                              r.flag("touching_edge", False)))
+        r.done()
+    return tuple(out)
 
 
 VIDEO_FILE_SUFFIXES = (".ts", ".mp4")
@@ -588,6 +674,7 @@ def _video_out(s: _Section) -> VideoOutConfig:
         fps=s.num("fps", 15, 5, 30, integer=True),
         bitrate_kbps=s.num("bitrate_kbps", 2000, 300, 6000, integer=True),
         overlay=s.flag("overlay", True),
+        show_ignored=s.flag("show_ignored", True),
         max_file_mb=s.num("max_file_mb", 512, 1, 4096, integer=True),
     )
     if out.width % 2 or out.height % 2:

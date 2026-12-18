@@ -5,6 +5,10 @@ app stays well inside API v2's per-client limits whatever the detector produces.
 newest sighting is kept (a bearing is a state kind: the node would coalesce older ones anyway), and a
 subject is published at most every `min_interval_s`, least recently published first.
 
+With `reports.min_height_m` set, a sighting captured while the node's pose was below that height above home
+is skipped and counted (`skipped:below-min-height`; `skipped:height-unknown` when the pose carries no height):
+nothing is published from the ground. The check is on the pose every sighting is already looked up for.
+
 A report is sent with its own Idempotency-Key. A transient refusal (429, 503) or no answer at all is
 retried with the same key and body after the node's `retry_after_ms` (doubling, capped) until the
 report's own deadline; a lost response therefore comes back as `200 replayed`, never as a second
@@ -222,6 +226,22 @@ class Publisher:
         position, attitude = pose.get("position") or {}, pose.get("attitude") or {}
         if not (position.get("valid") and attitude.get("valid")):
             self.health.count("skipped:pose-invalid")
+            return False
+        floor = self.cfg.min_height_m
+        if floor is not None:
+            # On the ground or low in the climb the camera sees the home mat and the people around it, not the
+            # search area (2026-12-18: the mat's red disc, published at 84-92 % before take-off, opened the
+            # mission's decision window). The height is the node's own, at the capture time, above home: the
+            # pose this lookup already fetched, no other source. Unknown is not "high enough".
+            height = position.get("alt_rel_home_m")
+            if isinstance(height, bool) or not isinstance(height, int | float) or not math.isfinite(height):
+                self.health.count("skipped:height-unknown")
+            elif height < floor:
+                self.health.count("skipped:below-min-height")
+            else:
+                return True
+            # Paced like a publish: one pose lookup per subject every min_interval_s while it stands there.
+            self.last_sent_ns[s.subject] = now
             return False
         return True
 

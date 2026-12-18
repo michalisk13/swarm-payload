@@ -219,3 +219,22 @@ def test_a_sighting_is_stamped_at_its_own_row() -> None:
     (s,) = pub.offers
     assert s.capture_mono_ns == f.capture_mono_ns + 12_000_000  # row 240 of 480: half the 24 ms readout
     assert s.basis == "mid_exposure_row" and s.sigma_us is None
+
+
+def test_a_detection_in_the_airframe_mask_is_counted_and_never_offered() -> None:
+    """Flights of 2026-12-18: drone 1's landing leg (a red band at the picture's left border) was published as
+    `red` at up to 93 %."""
+    clock = FakeClock()
+    leg = Detection("target", 0.93, 0, 352, 13, 379)  # the leg's box of the recording, in this 640 x 480 picture
+    sheet = Detection("target", 0.84, 122, 260, 143, 271)
+    det = MockDetector(make_config().detector, lambda f: [leg, sheet])
+    st, queue, pub, health = stage(clock, det, airframe_mask=[{"rect": [0.0, 0.55, 0.08, 1.0]}])
+    queue.put(frame(clock))
+    st.step()
+    assert [s.detection for s in pub.offers] == [sheet]
+    assert health.counters["ignored:airframe"] == 1 and health.counters["sightings"] == 1
+    # Without a mask (the default) both are offered, as before.
+    st, queue, pub, health = stage(clock, det)
+    queue.put(frame(clock))
+    st.step()
+    assert [s.detection for s in pub.offers] == [leg, sheet] and health.counters["ignored:airframe"] == 0

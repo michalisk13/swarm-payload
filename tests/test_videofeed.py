@@ -11,7 +11,7 @@ from conftest import FakeClock, make_config
 from swarm_payload.detectors import MockDetector
 from swarm_payload.health import Health
 from swarm_payload.model import Detection, Frame
-from swarm_payload.overlay import CLASS_COLOURS, header_height
+from swarm_payload.overlay import CLASS_COLOURS, dimmed, header_height
 from swarm_payload.videofeed import REPEAT_AFTER_S, DetectorTap, VideoFeed, reported
 
 np = pytest.importorskip("numpy")
@@ -73,7 +73,15 @@ def test_reported_keeps_exactly_what_the_detector_stage_reports() -> None:
              Detection("tank", 0.9, 100, 100, 150, 150),  # a label with no subject
              Detection("red", 0.9, 200, 100, 900, 150),  # not inside the frame
              Detection("blue", 0.8, 250, 150, 300, 200)]
-    assert reported(rig.cfg.reports, frame, found) == [found[3]]
+    assert reported(rig.cfg, frame, found) == [found[3]]
+
+
+def test_reported_leaves_out_what_lies_in_the_airframe_mask() -> None:
+    cfg = make_config(camera={"width": W, "height": H},
+                      reports={"subjects": {"red": "red"}, "airframe_mask": [{"rect": [0.0, 0.5, 0.1, 1.0]}]})
+    frame = Rig(None).frame()
+    leg, sheet = Detection("red", 0.9, 0, H * 0.7, W * 0.05, H * 0.8), Detection("red", 0.9, W * 0.4, 10, W * 0.5, 40)
+    assert reported(cfg, frame, [leg, sheet]) == [sheet]
 
 
 def test_a_frame_goes_to_the_sink_with_its_boxes_and_the_callers_frame_is_not_drawn_on() -> None:
@@ -85,6 +93,21 @@ def test_a_frame_goes_to_the_sink_with_its_boxes_and_the_callers_frame_is_not_dr
     image = sink.images[0]
     assert image.shape == (H, W, 3) and is_red(image[150, 100]) and not no_detector_bar(image)
     assert not is_red(frame.image[150, 100])  # the detector's own frame stays as the camera gave it
+
+
+def test_what_is_found_but_not_reported_is_drawn_dimmed_unless_turned_off() -> None:
+    low = Detection("red", 0.3, 220, 60, 300, 90)  # under reports.min_confidence
+    for show_ignored, drawn in ((True, True), (False, False)):
+        sink = Sink()
+        rig = Rig(sink, show_ignored=show_ignored)
+        shown = rig.feed.show(rig.frame(), [RED, low], True)
+        assert (shown.kept, shown.extra) == (1, 1)  # the counts do not depend on what is drawn
+        image = sink.images[0]
+        assert is_red(image[150, 100])  # the reported one, as ever
+        edge = tuple(int(v) for v in image[75, 220])
+        assert (edge == dimmed(CLASS_COLOURS["red"])) is drawn and (edge == (32, 32, 32)) is not drawn
+    rig.clock.advance(REPEAT_AFTER_S + 0.1)  # the repeated picture carries the same boxes
+    assert rig.feed.repeat_if_quiet() is True
 
 
 def test_a_frame_no_detector_looked_at_is_marked_and_carries_no_box() -> None:

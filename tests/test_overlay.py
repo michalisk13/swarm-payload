@@ -13,9 +13,11 @@ from swarm_payload.overlay import (
     Header,
     ascii_text,
     colour_for,
+    dimmed,
     draw,
     header_height,
     header_text,
+    ignored_text,
 )
 
 np = pytest.importorskip("numpy")
@@ -158,3 +160,37 @@ def test_an_image_of_another_shape_or_type_is_refused() -> None:
             draw(image, [])
     with pytest.raises(ValueError, match="empty"):
         draw(np.zeros((0, 8, 3), dtype=np.uint8), [])
+
+
+def test_an_ignored_detection_is_drawn_thin_and_dimmed_with_the_reason_and_never_in_the_class_colour() -> None:
+    image = frame()
+    leg = Detection("red", 0.93, 10, 40, 60, 80)
+    out = draw(image, [], ignored=[(leg, "airframe")])
+    diff = changed(out, image)
+    assert diff[40, 15:55].all() and diff[80, 15:55].all() and diff[45:75, 10].all() and diff[45:75, 60].all()
+    assert tuple(int(v) for v in out[60, 10]) == dimmed(CLASS_COLOURS["red"]) != CLASS_COLOURS["red"]
+    assert not diff[60, 11] and not diff[60, 9]  # one pixel wide: a counting box has a wider line and an outline
+    assert not diff[45:75, 15:55].any()  # the inside is the picture
+    assert diff[81:100, 10:100].any() and not diff[20:39, :].any()  # the tag is below the box, not above it
+    assert not (out == np.array(CLASS_COLOURS["red"], dtype=np.uint8)).all(axis=2).any()
+    assert ignored_text(leg, "airframe") == "red 93% ignored: airframe"
+    assert ignored_text(leg, "low-confidence") == "red 93% ignored: low conf"
+    assert ignored_text(Detection("tank", 0.5, 0, 0, 1, 1), "label") == "tank 50% ignored: not a subject"
+
+
+def test_a_counting_box_is_drawn_over_an_ignored_one_and_the_header_counts_both_apart() -> None:
+    same = Detection("red", 0.9, 40, 50, 100, 100)
+    out = draw(frame(), [same], Header(1, 1.0), ignored=[(Detection("red", 0.3, 40, 50, 100, 100), "low-confidence")])
+    assert tuple(int(v) for v in out[75, 40]) == CLASS_COLOURS["red"]
+    assert header_text(Header(1, 1.0), 1, 2) == "AI 1 det +2 ign  #1  age 1 ms"
+    assert header_text(Header(1, 1.0), 1, 0) == "AI 1 det  #1  age 1 ms"
+
+
+def test_ignored_boxes_share_the_bound_on_boxes_and_a_bad_one_is_skipped() -> None:
+    image = frame()
+    bad = [(Detection("red", 0.9, float("nan"), 0, 10, 10), "airframe"), (Detection("red", 0.9, 300, 300, 400, 400),
+                                                                           "airframe")]
+    assert np.array_equal(draw(image, [], ignored=bad), image)
+    many = [Detection("red", 0.9, 40, 50, 100, 100)] * 100
+    out = draw(image, many, ignored=[(Detection("blue", 0.9, 5, 5, 30, 30), "low-confidence")])
+    assert not changed(out, image)[5, 10:25].any()  # the bound is spent on the counting ones

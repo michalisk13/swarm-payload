@@ -132,7 +132,7 @@ class GuidanceLink:
         if self.guard is not None and not self.guard.confirmed_at(frame.capture_mono_ns):
             self._count("dropped:gimbal-unconfirmed")  # its angles are not those of the mount the node applies
             return
-        kept = reported(self.cfg.reports, frame, detections)
+        kept = reported(self.cfg, frame, detections)
         with self._lock:
             superseded, self._slot = self._slot is not None, (frame, kept, done_ns)
         if superseded:

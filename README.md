@@ -59,6 +59,8 @@ flowchart LR
 | `publisher.py` | pose check at the capture time, pacing, retries (same `Idempotency-Key` and body), refusal handling |
 | `watcher.py` | mission subjects, the declared camera and its mount check, the event stream (resumed after every end) |
 | `pipeline.py` | camera and detector stages: each owns, reopens (with backoff) and releases its device; a stalled camera is reopened; failures degrade, never crash |
+| `filters.py` | which detections count, and why not: the one rule of the detector stage, the overlay and the guidance stream ("Which detections are reported") |
+| `replay.py` | `python -m swarm_payload.replay`: detection logs of a flight through the report filters of a configuration, offline |
 | `metrics.py` | per-stage latency histograms (fixed buckets) in the status file |
 | `bench.py` | `python -m swarm_payload.bench`: the real pipeline measured stage by stage (laptop and Pi) |
 | `app.py`, `health.py` | supervision, readiness reasons and counters, status file, sd_notify |
@@ -105,6 +107,12 @@ restart): with a new token publishing resumes at once, with the same one after 2
 from the node are clamped to the known API v2 set (else `other`) before they become counter keys or
 readiness reasons.
 
+A sighting lives `reports.ttl_s` in the swarm: 60 s by default, the node's own default for a report and the age
+up to which its fusion still uses a sighting (`swarm/scenarios/landing_pads/fusion.py` `max_age_s`). The default
+was 20 s until 2026-12-18: in that day's flights the swarm's decision came later than 20 s after the last
+sighting and found none left. A longer life also keeps a wrong sighting longer; the kind's cap is 255 s. The
+retry deadline of one report is not changed by it (`max_retry_s`, 15 s).
+
 Detector labels map to the signed mission's subjects in `reports.subjects` (e.g. `red: red` for the
 targets model). A sighting of a subject the mission does not name is dropped before any request. The
 stock COCO model is refused at `--check` and at start (exit 2): a person would be published as a landing
@@ -122,6 +130,160 @@ test, never in flight.
 `deploy/config.targets_rgb_640.yaml` is the demo configuration for the red/blue/yellow model; it refuses
 to load until its `hef_sha256` placeholder is filled in. The installer never enables or starts the
 service when the check fails.
+
+### Which detections are reported
+
+One rule decides for the publisher, the video overlay and the guidance stream alike (`src/swarm_payload/filters.py`).
+A detection is not reported when, in this order, its box is not inside the picture
+(`dropped:invalid-detection`), its class is not in `reports.subjects` (`ignored:label`), its box centre lies in
+the airframe mask (`ignored:airframe`), or its score is under `reports.min_confidence`
+(`ignored:low-confidence`). The names in brackets are the counters in the status file.
+
+**The airframe mask (`reports.airframe_mask`, default: none).** A camera tilted down sees parts of its own drone.
+Drone 1's left landing leg carries a red band; in the flights of 2026-12-18 the model called it `red` at up to
+93 %, and the node turned each into a bearing far from any target (56 boxes in one recording at 60 degrees down,
+8 at 35). The mask is a list of at most 8 regions; a detection whose **box centre** lies in one is not reported:
+
+```yaml
+reports:
+  airframe_mask:
+    - rect: [0.0, 0.55, 0.08, 1.0]   # x0, y0, x1, y1 as fractions of the picture; 0 0 is the top left
+    - rect: [0.0, 0.40, 0.12, 1.0]
+      pitch_max_deg: -50             # only while the configured camera pitch is -50 or steeper
+```
+
+- `rect` is in fractions of the picture, so it holds at any stream size.
+- `pitch_min_deg`, `pitch_max_deg` (optional): the region applies only while the camera pitch is within them.
+  The pitch is the configured one (`gimbal.pitch_deg`, else `camera.mount.pitch_deg`; negative is down), not a
+  reading from the gimbal.
+- `touching_edge: true` (optional): only boxes clipped by the picture's border are ignored (the report's
+  `edge_clipped` rule, 2 px). An airframe part always enters from the border; a target wholly in view inside the
+  region is then kept. In the recordings about a quarter of the leg's boxes did not touch the border, so the
+  example does not use it.
+- A masked detection is neither a sighting nor a guidance candidate or measurement; on video out it is drawn
+  dimmed with `ignored: airframe`. The detection log still has every box.
+
+The example above is drone 1's, measured from the recordings of 2026-12-18 (1280 x 720, gimbal in follow): the
+band appears at the left border between x 0 and about 165 px and y 430 to 700 px, its boxes are centred at
+x under 95 px. In follow mode the gimbal holds the camera level while the airframe leans, so the leg comes and
+goes with the drone's attitude (in the climb, when it brakes or accelerates) and is larger at a steeper tilt.
+**The cost:** a real target whose centre is in that strip (3 to 7 % of the picture) is not reported while it is
+there; it is reported again as soon as it leaves the strip. Measure another airframe's own regions from a
+recording and its detection log (`python -m swarm_payload.replay`, below) before copying these numbers.
+
+**The confidence floor (`reports.min_confidence`, default 0.5).** What `targets_rgb_640` scored in the flights
+of 2026-12-18 (on-chip threshold 0.2; the drone flew with 0.3):
+
+| What | Score |
+|---|---|
+| The 1.5 m red sheet within 45 m slant range (30 px wide and more) | 0.62 to 0.92 (0.49 once, cut by the picture's border) |
+| The same sheet at 63 to 69 m, flying towards it at 30 m height | 0.56 to 0.75 |
+| The same sheet at 78 to 82 m (about 10 px wide) | 0.30 to 0.41 |
+| Boxes in the air that located no steady point on the ground | half of them under 0.47, some up to 0.87 |
+| One steady object 110 m from the sheet (not identified), seen for 27 s | 0.30 to 0.45, once 0.69 |
+| The landing leg's red band | 0.30 to 0.93 (the mask's work, not the floor's) |
+| The home mat's red disc from the ground | 0.32 to 0.92 (the height's work, not the floor's) |
+
+Of the 197 sightings the node accepted that day, 0.5 would have left 101. 0.5 stays the default: it keeps every
+close view of the sheet and drops most of what was not a target. **The cost is range.** At 0.5 the approach
+above gave its first report at 69 m instead of 82 m, 3.5 s later; at 80 m the sheet (about 10 px wide) scored
+0.30 to 0.41, under the floor. A search flown higher than the model reaches needs a lower floor
+(0.3, with the mask, the height and the node's own fusion to carry the strays) or, better, a flight height at
+which the sheet is 30 px wide. The floor alone does not stop a wrong sighting: the leg and the mat scored as
+high as the sheet.
+
+**Confirmation over time (`reports.confirm`, default: off).** With `count: N` a sighting reaches the publisher
+only when the same subject was also detected in N - 1 other pictures of the `window_s` (1.0) before it, each
+within `gate` (0.1) frame widths of it; the others are counted `ignored:unconfirmed`. Every sighting is judged
+the same way, there is no state to get stuck in.
+
+```yaml
+reports:
+  confirm:
+    count: 2        # 1..10; 1: off
+    window_s: 0.5   # 0.1..10
+    gate: 0.1       # 0.01..1 frame widths between the box centres
+```
+
+Replayed on the recordings of 2026-12-18 (`count: 3`, 1 s): it removed 1.5 to 11 % of a recording's sightings,
+the boxes that show in one or two pictures. It kept 302 of 305 sightings of the sheet in view. It did **not**
+remove the landing leg (in view for up to a second each time) nor the steady object that was not the sheet:
+what stays in the picture is confirmed, whatever it is. Its cost is the first report of a target at long range,
+where the model finds it only in some pictures: 1.3 s later at a floor of 0.3, and 1.1 s and 3 s later at 0.5,
+in the two approaches recorded. It is off by default for that reason; it is not shown on video out (a sighting it holds back is
+drawn as counting) and it does not apply to the guidance stream, which has its own association.
+
+**How often (`reports.min_interval_s`, default 2.0, range 0.5 to 60).** A lower value is accepted by the node:
+a state kind is never refused for its rate, a newer sighting replaces the one the radio has not sent yet (`202`,
+counted `coalesced`). It does not make the swarm decide sooner. The first sighting of a subject is never held
+back by the interval (it goes out after `pose_wait_ms`), and the radio carries about 0.76 reports a second per
+drone for all its subjects together (API v2 section 5.4): on 2026-12-18, at 2.0 s and with `red` sightings only, the node
+already replaced 74 of 197 reports before they were sent. What a lower value buys is that the report the radio
+takes next is at most that much younger. Every report costs two loopback requests (the pose, the publish) of
+`node.requests_per_s` (4): 1.0 s is within it for up to two subjects, 0.5 s for one; beyond that the app's own
+budget paces the reports and nothing is refused.
+
+**Nothing from the ground (`reports.min_height_m`, default: off).** On 2026-12-18 the red disc of the home mat
+was published as `red` at 84 to 92 % while the drone stood on it, 29 s and 69 s before two launches, and in the
+climb the camera saw the launch site: each opened the mission's decision window before the search began. With
+`min_height_m` set, a sighting is published only when the node's pose **at its capture time** is at least that
+high above home:
+
+```yaml
+reports:
+  min_height_m: 10
+```
+
+- The height is `position.alt_rel_home_m` of `GET /api/v2/pose?at_mono_ns=`, the lookup the publisher already
+  makes for every sighting: no new request, no other source, and the node's value, not the app's guess. A pose
+  without a usable height counts as too low (`skipped:height-unknown`).
+- Counters: `skipped:below-min-height`. While the drone stands below the height, one pose lookup per subject
+  every `min_interval_s` is all that happens. Readiness is not touched: standing on the ground is not a fault.
+- **Only publishing.** Detection, video out (the boxes are drawn as counting: the picture does not know the
+  height), the detection log and the guidance stream carry on, so a bench test, `install.sh status` and the
+  preview show every detection. On a bench with a node whose drone stands on the table, set it to off (remove
+  the key) to see reports published.
+- It is height above **home**, not above the ground under the drone: over ground that rises or falls from the
+  home point it is off by that much, and the flight controller's height drifts by a metre or two in a flight.
+  Choose it well above that drift and well below the search height (10 m for a search at 30 m or more).
+- The API's own rule is wider: an app should report only in the mission's search phase
+  (`picture.self.phase`, swarm-orchestrator `docs/api/ai-app-procedure.md`). That is not implemented here; the
+  height is what the pose already carries. A node that refused sightings outside the search would make this
+  setting unnecessary.
+
+**What the video shows.** A reported detection is drawn as before: a thick box in its class colour with class
+and score above it. With `video_out.show_ignored` (default true) a detection that was found but is not reported
+is drawn too, so that the viewer sees why it does not count: a one-pixel box in the class colour mixed with grey
+and, below it, `red 87% ignored: airframe`, `ignored: low conf` or `ignored: not a subject` (a class the model
+knows and `reports.subjects` does not map: with only `red: red` configured, blue and yellow targets appear this
+way). The header counts them apart: `AI 1 det +2 ign`. `show_ignored: false` gives the picture of before
+2026-12-18. The video never shows what the node did with a report (pose, range gate, fusion).
+
+**Drone 1, from the flights of 2026-12-18.** In `/etc/swarm-payload/config.yaml`, under `reports:` (the drone
+flew that day with `min_confidence: 0.3`, `ttl_s: 20` and none of the rest):
+
+```yaml
+reports:
+  min_confidence: 0.5
+  ttl_s: 60
+  min_height_m: 10
+  airframe_mask:
+    - rect: [0.0, 0.55, 0.08, 1.0]
+    - rect: [0.0, 0.40, 0.12, 1.0]
+      pitch_max_deg: -50
+```
+
+Of the 197 sightings the node accepted from drone 1 that day, these settings would have published 40: none of
+the 91 from the ground, none of the 23 centred in the leg's strip (three of those, in one approach with the
+sheet at the picture's left border, may have been the sheet), and 40 of the other 83, the ones at 0.5 and above.
+Not flown with these settings yet. `confirm` stays off.
+
+**Trying settings on a recorded flight.** `python -m swarm_payload.replay --config CONFIG LOG.jsonl ...` runs
+detection logs ("The detection log", below) through the same code with the `reports:` section of a
+configuration and prints, per log, the boxes each check stops, the sightings left and the reports they would
+make at `min_interval_s`. `--heights FILE` ("<monotonic seconds> <metres above home>" per line, from the node's
+flight log) lets it apply `min_height_m` too; `--pitch` overrides the camera pitch the log records. It reads
+files only. It cannot say which box was a real target: look at the recording for that.
 
 ### Cameras
 
@@ -892,7 +1054,8 @@ the boxes drawn are the ones the service would report; the rest are counted (`de
 A detector that is off, cannot open or fails still gives a picture, marked `NO DETECTOR`.
 
 **The overlay** (`overlay.py`): each detection's box, class and confidence on the frame it was detected in;
-red, blue and yellow target pads in their own colours. The header line carries the frame number and age.
+red, blue and yellow target pads in their own colours; detections that are not reported are dimmed, with the
+reason ("Which detections are reported"). The header line carries the frame number and age.
 Its bar turns red with `NO DETECTOR` (no detector looked at this frame) or `STALE` (older than 1 s; when no
 new frame comes the last one is sent again each second with its real age). A picture frozen after it left
 the Pi (a dead encoder or link) cannot be marked: there the frame number stops counting.
@@ -911,6 +1074,7 @@ video_out:
   fps: 15                        # 5..30
   bitrate_kbps: 2000             # 300..6000
   overlay: true                  # false: the camera's picture as it came
+  show_ignored: true             # false: detections that are not reported are not drawn at all
   max_file_mb: 512               # sink: file: a file stops at this size; at most 8 files a run
 ```
 
