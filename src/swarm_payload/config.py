@@ -120,7 +120,8 @@ class BlindConfig:
     # (streamhealth.blind_unless_seen): ground of exactly the decoder's grey flags the picture, a target on it is seen.
     seen_max_mid: float = 0.5
     # ... and holds real colour: this share (seen_chroma_share) of its pixels have a saturation, (max - min) / max of
-    # their channels, of seen_chroma or more (pixels under value 30 do not count). The concealment is colourless, and
+    # their channels, of seen_chroma or more (pixels under value 30 never count as coloured and stay in the share's
+    # denominator). The concealment is colourless, and
     # saturation does not fall with the light as a plain channel difference does (a shadow x0.35 took the real target
     # pad from 0.56 to 0.38 by difference, 0.59 to 0.52 by saturation). Measured on drone 1 (2026-12-18): the real
     # spell's boxes with under 0.5 concealment, 779,947 of them (32 to 96 px, frames 624..674): 0.35 at most (the

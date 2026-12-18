@@ -656,7 +656,7 @@ def _compare_rig(subjects: list[str], sleep_s: float = 0.0) -> tuple[Any, Any, A
     counts: list[str] = []
 
     class Ref:
-        def similarity(self, grey: Any, box: Any, expected: Any) -> float:
+        def similarity(self, grey: Any, box: Any, expected: Any, **_: Any) -> float:
             seen.append(box)
             time.sleep(sleep_s)  # a stranger: 3 to 6 ms median on the laptop (README), more on a Pi
             return 0.2

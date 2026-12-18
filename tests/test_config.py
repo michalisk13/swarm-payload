@@ -232,3 +232,11 @@ def test_the_report_interval_may_be_as_low_as_half_a_second_and_no_lower() -> No
     assert make_config(reports={"min_interval_s": 0.5}).reports.min_interval_s == 0.5
     with pytest.raises(ConfigError, match="min_interval_s"):
         make_config(reports={"min_interval_s": 0.4})
+
+
+def test_the_old_integer_seen_chroma_is_refused_naming_the_key_and_the_new_one_is_read() -> None:
+    """Round 5 migration: `seen_chroma` 50 (a channel difference) became a saturation fraction (0.35)."""
+    with pytest.raises(ConfigError, match="seen_chroma"):
+        make_config(camera={"blind": {"seen_chroma": 50}})
+    cfg = make_config(camera={"blind": {"seen_chroma": 0.4, "seen_chroma_share": 0.5}})
+    assert (cfg.camera.blind.seen_chroma, cfg.camera.blind.seen_chroma_share) == (0.4, 0.5)

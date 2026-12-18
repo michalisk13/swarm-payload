@@ -32,9 +32,21 @@ def to_grey(image: Any) -> Any:
 ROTATIONS_DEG = (10.0, 20.0, 30.0, 45.0, 60.0)  # tried both ways besides 0; a yaw of the drone turns the target pad
 MIN_VISIBLE_AREA = 0.3  # a border-cut box is compared only when it shows this share of the target's full box
 ROTATED_SHIFT = 0.05  # the turned template is searched this close around the box only (a wider search finds strangers)
-# A turned match must beat the others by this: smooth ground matches a small turned crop (strangers of the real frames:
-# median 0.32, p99 0.52, max 0.55), the real target pad turned 0.90..0.94.
-ROTATION_PENALTY = 0.2
+# What a try pays. Trying the template turned and at five sizes (50 tries) lets the best of them match ground, and the
+# smaller the box the more: on 2,217 random ground boxes of 0.7 to 1.4 times a lock's size (drone 1, 2026-12-18, four
+# recordings, round 5) the best of the tries beat the single direct one by this much at the MEDIAN, by native box
+# pixels: 0.47 under 1,200 px (n 767), 0.39 for 1,200..2,500 (n 327), 0.29 above that (n 1,123; 0.285, 0.289, 0.314 in
+# its three classes). A try is made to pay that median, so that on average a stranger gains nothing from searching,
+# whatever the box size; the target pad's own turned score is then lower (README gives it per lock). The old flat 0.2
+# was below the median at every size. Not fitted to make any test pass: the classes were measured on strangers only.
+TRY_PENALTY = ((1200.0, 0.47), (2500.0, 0.39), (float("inf"), 0.29))
+
+
+def try_penalty(native_px: float) -> float:
+    """What a turned or resized try pays, by the box's native pixel count (TRY_PENALTY)."""
+    return next(p for limit, p in TRY_PENALTY if native_px < limit)
+
+
 # The size of the target pad against `expected` (the track's box, an average of boxes): a turned square's box is up to
 # 1.41 times its side, the range changes, and the average lags. Tried in this order, the likeliest first.
 SCALES = (1.0, 0.85, 0.7, 1.2, 1.4)
@@ -42,23 +54,65 @@ GOOD_ENOUGH = 0.75  # a turned match this good ends the search (the target pad f
 ROTATION_SPAN_DEG = 8.0  # with a known rotation: that and this much either side
 
 
+# --- colour: what a flat coloured sheet has that a grey template lacks
+# ----------------------------------------------- Measured on drone 1's recordings of 2026-12-18 (README, round 5):
+# the box-level hue of the coloured pixels (circular mean, OpenCV units 0..179 = 2 degrees each) of the real target
+# pad stays within 1.4 / 0.5 / 11.5 units of its value at the lock over the later frames of three locks (near, mid,
+# far), while ground boxes land within 15 units of red in 0.6 to 0.9 % of cases and green blobs in none. So the hue is
+# compared as ONE number per box, not as a histogram (the histogram of a 27 x 40 px pad was too noisy: its
+# intersection with the lock's fell to 0.70).
+CHROMA = 0.35  # a pixel is coloured when (max - min) / max of its channels is this much (as streamhealth.py)
+MIN_VALUE = 30  # darker pixels are noise
+MIN_COLOURED_PX = 8  # fewer coloured pixels than this and the box has no colour to compare
+HUE_TOLERANCE = 15.0  # units: the largest measured drift of a real target pad (11.5, far lock) rounded up to a 5
+HUE_SPAN = 90.0  # a hue is circular: 180 units round, so the largest difference is 90
+
+
+def colour_features(bgr: Any, clipped: tuple[int, int, int, int]) -> tuple[float, float] | None:
+    """(the circular mean hue of the box's coloured pixels, the coloured share of the box), None when the box has fewer
+    than MIN_COLOURED_PX coloured pixels."""
+    x0, y0, x1, y1 = clipped
+    crop = bgr[y0:y1, x0:x1]
+    high = crop.max(axis=2).astype(np.int16)
+    coloured = (high >= MIN_VALUE) & ((high - crop.min(axis=2)) >= CHROMA * high)
+    n = int(coloured.sum())
+    if n < MIN_COLOURED_PX:
+        return None
+    angle = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[..., 0][coloured].astype(np.float64) * (2.0 * math.pi / 180.0)
+    hue = (math.atan2(float(np.sin(angle).mean()), float(np.cos(angle).mean())) % (2.0 * math.pi)) * 90.0 / math.pi
+    return hue, n / coloured.size
+
+
+def colour_match(own: tuple[float, float] | None, box: tuple[float, float] | None) -> float:
+    """0..1: the box's coloured pixels are the target's colour (the hue within HUE_TOLERANCE of it, falling to 0 at
+    twice that) AND there is enough of it (a coloured sheet turned by a yaw still fills at least half of its box, the
+    square's corners being all that is lost: less than half of the target's share is not it)."""
+    if own is None or box is None or own[1] <= 0:
+        return 0.0
+    away = abs((box[0] - own[0] + HUE_SPAN) % (2 * HUE_SPAN) - HUE_SPAN)
+    hue = 1.0 if away <= HUE_TOLERANCE else max(0.0, 1.0 - (away - HUE_TOLERANCE) / HUE_TOLERANCE)
+    return hue * min(1.0, box[1] / (0.5 * own[1]))
+
+
 class Appearance:
     """One target's template, and the `anchor` it started from (a template that follows the target slowly must not
     be walked away from it by boxes that slide: an update must also look like the anchor)."""
 
-    def __init__(self, grey: Any, box: Box, size: int = 48) -> None:
+    def __init__(self, grey: Any, box: Box, size: int = 48, bgr: Any = None) -> None:
         self.size = size
         self.template: Any = None
         self.anchor: Any = None
+        self.colour: tuple[float, float] | None = None  # colour_features of the box at the lock, kept with the anchor
         self._rotated: dict[float, Any] = {}  # rotated copies of the template, centre crops (cleared with it)
         self._scaled: dict[tuple[float, float], Any] = {}  # and those made larger or smaller
-        self.update(grey, box, 1.0)
+        self.update(grey, box, 1.0, bgr=bgr)
 
     def copy(self) -> Appearance:
         other = Appearance.__new__(Appearance)
         other.size = self.size
         other.template = None if self.template is None else self.template.copy()
         other.anchor = None if self.anchor is None else self.anchor.copy()
+        other.colour = self.colour
         other._rotated = {}
         other._scaled = {}
         return other
@@ -87,7 +141,7 @@ class Appearance:
         return (float(best) if np.isfinite(best) else 0.0), (int(at[0]), int(at[1]))
 
     def update(self, grey: Any, box: Box, alpha: float, min_similarity: float | None = None,
-               shift: float = 0.15) -> bool:
+               shift: float = 0.15, bgr: Any = None) -> bool:
         """Blend the box's content into the template with weight `alpha` (1: replace); True when it was.
 
         A box whose content is a different shape is resized to the template's own, never swapped in for it: one
@@ -105,6 +159,7 @@ class Appearance:
             self.template = cv2.resize(grey[y0:y1, x0:x1], (max(8, round((x1 - x0) * k)), max(8, round((y1 - y0) * k))),
                                        interpolation=cv2.INTER_AREA).astype(np.float32)
             self.anchor = self.template.copy()
+            self.colour = None if bgr is None else colour_features(bgr, clipped)
             self._rotated, self._scaled = {}, {}
             return True
         th, tw = self.template.shape
@@ -143,7 +198,18 @@ class Appearance:
         return self._rotated[angle]
 
     def similarity(self, grey: Any, box: Box, expected: tuple[float, float] | None = None,
-                   shift: float = 0.15, rotation_deg: float | None = None) -> float | None:
+                   shift: float = 0.15, rotation_deg: float | None = None, bgr: Any = None) -> float | None:
+        """The grey structure's similarity (`_grey_similarity`) times, when the colour picture is given and the
+        target's colour was kept, how much the box has of the target's colour (`colour_match`): a flat coloured sheet is
+        told from ground of the same texture by its colour, which grey correlation of a small box cannot (round 5)."""
+        best = self._grey_similarity(grey, box, expected, shift, rotation_deg)
+        if best is None or bgr is None or self.colour is None:
+            return best
+        clipped = self._clip(grey, box)
+        return best * colour_match(self.colour, None if clipped is None else colour_features(bgr, clipped))
+
+    def _grey_similarity(self, grey: Any, box: Box, expected: tuple[float, float] | None = None,
+                         shift: float = 0.15, rotation_deg: float | None = None) -> float | None:
         """Normalised correlation of the box's content with the template, None when either has no content or the
         box says too little to compare.
 
@@ -188,11 +254,12 @@ class Appearance:
         else:
             angles = [rotation_deg + d for d in (-ROTATION_SPAN_DEG, 0.0, ROTATION_SPAN_DEG)]
         angles.sort(key=abs)  # the likeliest first, so that a good match ends the search early
+        pay = try_penalty(bw * bh)
         for angle in angles:
             for scale in SCALES:
                 tpl = self._turned(angle, scale)
                 if region.shape[0] >= tpl.shape[0] and region.shape[1] >= tpl.shape[1]:
-                    best = max(best, self._score(region, tpl)[0] - ROTATION_PENALTY)
+                    best = max(best, self._score(region, tpl)[0] - pay)
             if best >= GOOD_ENOUGH:
                 break
         return best

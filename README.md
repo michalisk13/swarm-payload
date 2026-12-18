@@ -403,7 +403,7 @@ the URL are never logged.
   likely but not proven. The armed-only RAM-ring recorder on branch `fix/recorder-armed-only` removes that SD
   blocking. This app has no evidence of late frames. With this key set it is timed by its timestamp and the offset of the frames before it, whatever
   its arrival: a lag of `LATE_MS` (100 ms) or more is counted (`stream_clock_late`, logged `stream-late-frame`), and is not
-  taken for a clock step unless it lasts 100 frames (the offset is the median of the frames that were not late, so a lag soon after an open cannot drag it onto itself) (4 s; then it cannot be told from one). **While the clock is not
+  taken for a clock step unless it lasts 100 frames (the offset is the median of the frames that were not late, and no time is given until a second of on-time frames is known, so a lag soon after an open, in the first half second too, cannot drag it onto itself; every span of the clock is in seconds and made into frames by the camera's rate: window 10 s, baseline 1 s, step 0.48 s, lag 4 s) (4 s; then it cannot be told from one). **While the clock is not
   known** (the first 25 frames after an open, and after any shift, wrap or reset of the timestamps; GStreamer's
   default buffer mode makes a shift of 19 to 36 ms, 1 to 3 s after opening the A8, the shipped `buffer-mode=none` none
   in 270 s) **the frame is dropped** (`stream_clock_dropped`), not timed from its arrival, for at most 1.8 s; a clock
@@ -523,7 +523,7 @@ view. No number of one frame tells this from the real spell (0.72 falling to 0.1
 either: on such ground consecutive frames move it by 0.13 (tried and dropped). What a concealed picture cannot do
 is show a target on real colour, so **a detection of 32 px and more whose box holds less than `seen_max_mid` (0.5) of the
 concealment's 8 x 8 blocks AND at least `seen_chroma_share` (0.45) of pixels whose saturation, (max - min) / max, is `seen_chroma` (0.35)
-or more (pixels under value 30 do not count) proves the camera sees** (`streamhealth.blind_unless_seen`): that frame is used as a picture (counter
+or more (pixels under value 30 never count as coloured and stay in the share's denominator) proves the camera sees** (`streamhealth.blind_unless_seen`): that frame is used as a picture (counter
 `blind-seen`; the detection log still records the frame's `blind` flag, the signature). The block share alone was
 too loose (third review: from frame 634 of the real spell most boxes hold under 0.5, the picture is still grey noise, so any
 detection, a false one too, cancelled frames 634..674); the concealment is colourless. Measured over the real spell
@@ -533,7 +533,10 @@ a saturation share of **0.35** at most (the airframe's leg); the real target pad
 pads found by colour in 24 recordings: 0.59 to 0.65); a shadow of x0.35 takes it to 0.52 (a plain channel difference, the
 former rule, 0.38: refused); the box at 1.2 times 0.42 and at 1.5 times 0.28, both **refused** (the frame then stays blind and
 the stream silent, the safe side). The threshold 0.45 sits 0.10 above the spell and 0.07 to 0.14 below the pad; the
-synthetic fixtures (share 1.0) say nothing about it. One spell and one drone: not a proof for other ground. A box inside the concealment, or under 32 px, excuses
+synthetic fixtures (share 1.0) say nothing about it. One spell and one drone: not a proof for other ground. **Migration:** `seen_chroma` was an integer channel difference (50) in the
+third review's commit and is now a saturation fraction (0.35), `seen_chroma_share` 0.4 became 0.45; the old value is not
+converted: a configuration that still says `seen_chroma: 50` is refused at start with a `ConfigError` naming the key (the
+range is 0.05 to 1). It was never in a deployed file (the shipped examples have it commented out). A box inside the concealment, or under 32 px, excuses
 nothing; with no detection the flag stands, so on such ground with no target pad
 in view the guidance stream is silent (the node holds, then releases `stale-stream`) instead of saying `visible:
 false`. Limits: a concealed frame with a detection on its still-valid part is used (no such frame occurred in
@@ -1047,21 +1050,48 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   proven. The 25 m spacing of the target pads (site design) is not used: the gate must hold without it.
   **Identity by appearance** (`appearance.py`, `guidance.appearance`, on): a 48 px grey template of the followed
   target (updated with weight 0.3 from accepted detections only, and only from one that looks at least `reacquire_min_similarity` like it, counted `template-update-refused`; a box of another shape is resized to the template's, never swapped in), compared with normalised correlation (the best match within 15 % of the box's size around it, so a box a few pixels off still matches; a box cut by the picture's border is compared by its visible part at the target's scale: measured on synthetic textures 0.56, 0.26, 0.12 for cuts of 10, 25 and 40 px before, 1.0 after, and 0.26 for another object). **The target pad turned** (the drone yawed; third review): the template is also tried turned by 10, 20, 30, 45 and
-  60 degrees either way and at 0.7, 0.85, 1.0, 1.2 and 1.4 times `expected` (round 4: the track's box is an average of
-  boxes and a turned square's box is up to 1.41 times its side, and the range changes; at the lock's size alone the real
-  target pad scored 0.69, 0.72 and 0.74 at 30, 45 and 60 degrees, but only 0.45, 0.43 and 0.47 with the turned box's own size,
-  and 0.39 at 45 degrees with 1.4 times the range), near the box, and a turned match must beat the others by 0.2
-  (smooth ground matches a small turned crop: strangers of the real frames median 0.32, p99 0.52, max 0.55 turned, against
-  0.90 to 0.94 for the real target pad). **Now:** the real target pad, 15 to 60 degrees, at 0.7, 1.0 and 1.4 times the range,
-  with either size held: **0.61 to 0.74** against the 0.45 limit (a sweep every 5 degrees from 5 to 65: 0.61 at the lowest;
-  the 15 degree dip, 0.61 against 0.69 at 30, was a template 5 degrees from both grid angles AND a box of the wrong size at once, not a
-  rule; the scale search closed it, and no denser angle grid raised the minimum: 8, 7.5 and 10 degree grids all give 0.61 to 0.62);
-  past 75 degrees it is not recognised (0.36, 0.32 at 90). Strangers of the real ground at or above 0.45: **0.11 to 0.23 %**
-  (1 to 2 of about 885 boxes at each scale; 0.0 % at 0.6). **Cost** (laptop, 2 cpus, loaded; the Pi 5 not measured):
-  a matching box returns after the first search (0.1 ms), a turned one 5 to 8 ms, a stranger **3.3 to 6.4 ms median, up to 8 ms p95**
-  (50 matches), against 0.13 ms without `expected`. The cost is bounded per frame: at most **6 boxes**, nearest the target's
-  expected place first, and **12 ms** together (`COMPARE_CAP`, `COMPARE_BUDGET_S` in `guidance_link.py`); the others carry no
-  similarity (the gate alone decides) and are counted `appearance-skipped`.
+  60 degrees either way and at 0.7, 0.85, 1.0, 1.2 and 1.4 times `expected` (the track's box is an average of boxes, a
+  turned square's box is up to 1.41 times its side, and the range changes), near the box. **Round 5, what it is and what
+  it is not.** The grey correlation of a small box has too little information to tell a target pad from ground: of the
+  50 tries the best one matches ground, the more so the smaller the box, and the old flat 0.2 per try was below the
+  measured median gain at every size. So the score is the grey correlation **times a colour match**
+  (`appearance.colour_match`: the hue of the box's coloured pixels, one circular mean, within 15 units (30 degrees) of the
+  lock's, falling to 0 at 30, and at least half of the lock's coloured share: a turned sheet fills at least half its box)
+  **and every turned or resized try pays the measured median gain of its box size** (`TRY_PENALTY`: 0.47 under 1,200
+  native pixels, 0.39 under 2,500, 0.29 above; 2,217 random ground boxes of four recordings). Where each constant comes
+  from (all drone 1, 2026-12-18, four recordings; none was moved to make a test pass): hue tolerance 15 = the largest
+  measured drift of a real pad's hue (1.4, 0.5 and 11.5 units at the near, mid and far lock) rounded up to 5; the hue is
+  one number per box because the histogram of a 27 x 40 px pad was too noisy (its intersection with the lock's fell to
+  0.70); `TRY_PENALTY` = the median of (best of all tries minus the single direct try) over strangers, per size class
+  (0.47, 0.39, 0.29; the three large classes 0.285, 0.289, 0.314); `GOOD_ENOUGH` 0.75 only ends a search that has already
+  succeeded (any value above the 0.45 limit decides nothing differently, it saves the cost); `SCALES` and `ROTATIONS_DEG`:
+  a 10 % size error or a 5 degree turn costs the true pad 0.2 to 0.3 of its score near, so the steps are 17 % and 10 to
+  15 degrees and no finer (more tries, more penalty). **Measured per lock** (the real pad red, random ground and green
+  boxes of 0.7 to 1.4 times the lock; `evalr5` method: three recordings, locks 114 x 72, 89 x 82 and 31 x 44 px; "turned"
+  = the real frame yawed 15 to 60 degrees at 0.7, 1.0 and 1.4 times, held at the lock's size and its own; strangers at or
+  above 0.45):
+
+  | lock | ground+green strangers at or above 0.45: 71060fc / 93535dc / now | turned pad: min, p05, below 0.45 (71060fc / 93535dc / now) |
+  |---|---|---|
+  | near 114 x 72 | 6 of 724 / 7 of 724 / **0 of 724** | 0.28, 0.30, 32 of 54 / 0.53, 0.53, 0 / 0.44, 0.44, 5 of 54 |
+  | mid 89 x 82 | 28 of 725 / 56 of 725 / **0 of 725** | 0.31, 0.32, 113 of 216 / 0.52, 0.56, 0 / 0.43, 0.47, 6 of 216 |
+  | far 31 x 44 | 89 of 741 / 208 of 741 / **0 of 741** | 0.33, 0.38, 33 of 162 / 0.43, 0.47, 2 / 0.19, 0.30, 44 of 162 |
+
+  **What colour cannot do, said plainly:** other RED things are not separated by it (a red roof, another red target pad;
+  the "red-other" boxes of the recordings, at or above 0.45: 0 of 37 near, 14 of 32 mid, 1 of 49 far (3 and 11 before), 47
+  of 49 at a 16 x 24 px lock; some of those boxes are plainly red pads like the lock, so this is an upper bound). **The far lock lost
+  recall** against 93535dc (the real pad over its later frames below 0.45: 5 of 15 held at its own size before, 12 of 15 now,
+  11 of 15 at 71060fc): at 31 x 44 px the grey structure carries too little to prove identity once the penalty is the measured one, and
+  below about 1,500 native pixels re-acquisition rests on the position gate; a colour-and-gate identity for small boxes is
+  a backlog provision (C10), not built. Hue was fixed at the lock, so a pad that changes hue (a light change) is not
+  followed by it. The data are one drone, one flight, one red pad colour: green and blue pads were not locked (their
+  hue is compared the same way, untested). **Cost** (laptop, 2 cpus, loaded; not measured on the Pi 5): a matching box returns after the direct try
+  (0.1 ms), a turned one 5 to 8 ms, a stranger **3 to 6 ms median, 8 to 16 ms p95**, against 0.13 ms without `expected`.
+  It is bounded per frame: only boxes of the **followed colour**, the nearest to the expected place first, at most
+  **6 of them** and **30 % of the frame's period** together (`COMPARE_CAP`, `COMPARE_BUDGET_FRAC`, 12 ms at 25 fps; the
+  nearest is always compared). A box left over is **not proven**: it is marked `uncompared`, counted
+  `appearance-skipped`, and never taken on a re-acquisition (`identity-refused:uncompared`; it can be on a later frame);
+  this is not the same as a box with no template at all (no OpenCV), which the gate alone decides.
   `Appearance.similarity(rotation_deg=...)` takes a known rotation (the pose stream, later) and then tries only that and 8
   degrees either side. A template **update** is gated and aligned by the template at the lock (`anchor`), by the best match
   within 15 % of the box (a detector's few pixels of jitter no longer refuse it), so a box that slides off the target pad

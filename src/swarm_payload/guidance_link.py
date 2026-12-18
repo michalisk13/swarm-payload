@@ -308,7 +308,7 @@ class GuidanceLink:
             self._forget_ego()
             return
         if grey is not None:
-            obs = self._compare(obs, session, grey, bridged)
+            obs = self._compare(obs, session, grey, bridged, self._bgr(frame))
         if self.stamp is not None:
             publish, pitch = self.stamp(frame.capture_mono_ns)
             if not publish:  # the gimbal moved since the frame: its angles belong to no pitch we can state
@@ -322,7 +322,7 @@ class GuidanceLink:
         now = self.now_ns()
         sent = self._send(conn, session.on_frame(obs, now))
         if grey is not None:
-            self._learn(session, grey)
+            self._learn(session, grey, self._bgr(frame))
         if sent:
             self.metrics.observe("guidance_detected_to_sent_ms", (now - done_ns) / MS)
             self.metrics.observe("guidance_capture_to_sent_ms", (now - obs.capture_mono_ns) / MS)
@@ -407,7 +407,8 @@ class GuidanceLink:
 
         return sorted(boxed, key=far)
 
-    def _compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None) -> Observation:
+    def _compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None,
+                 bgr: Any = None) -> Observation:
         """Each box's similarity to the template of the target being followed (or of the one lost).
 
         A comparison costs milliseconds (the turned and scaled search), so a frame compares at most COMPARE_CAP boxes
@@ -429,7 +430,7 @@ class GuidanceLink:
                     self._count("appearance-skipped")
                     continue
                 box = obs.targets[i].box_px
-                done[i] = None if box is None else ref.similarity(grey, box, expected)
+                done[i] = None if box is None else ref.similarity(grey, box, expected, bgr=bgr)
         targets = []
         for i, t in enumerate(obs.targets):
             visual = bridged is not None and t.box_px == (bridged.x_min, bridged.y_min, bridged.x_max, bridged.y_max)
@@ -438,7 +439,13 @@ class GuidanceLink:
                                    uncompared=i in late))
         return replace(obs, targets=tuple(targets))
 
-    def _learn(self, session: Session, grey: Any) -> None:
+    @staticmethod
+    def _bgr(frame: Frame) -> Any:
+        """The colour picture when the frame has one (the grey one is made from it)."""
+        image = getattr(frame, "image", None)
+        return image if getattr(image, "ndim", 0) == 3 else None
+
+    def _learn(self, session: Session, grey: Any, bgr: Any = None) -> None:
         """The detection the followed track took becomes part of its template (a find of the template itself never
         does: it would only confirm itself)."""
         taken, track = session.taken, session.track
@@ -453,9 +460,9 @@ class GuidanceLink:
             parent = self._bank.get(track.parent) if track.parent else None
             if parent is not None:
                 mine = self._bank[track.id] = parent.copy()  # a relock inherits what the lost target looked like
-                mine.update(grey, taken.box_px, alpha, g.reacquire_min_similarity)
+                mine.update(grey, taken.box_px, alpha, g.reacquire_min_similarity, bgr=bgr)
             else:
-                self._bank[track.id] = Appearance(grey, taken.box_px)
+                self._bank[track.id] = Appearance(grey, taken.box_px, bgr=bgr)
             # The oldest goes, except the ones a track in play is compared with: the lost lock's template while
             # its prior is alive must outlast the newer ones a flurry of false tracks makes.
             keep = set(session.reference_ids())
