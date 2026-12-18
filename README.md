@@ -460,7 +460,8 @@ camera:
     enabled: true
     mid_value: 130          # the decoder's concealment fill in BGR (Y = U = V = 128)
     mid_tolerance: 3
-    mid_fraction: 0.06      # blind "grey": this share of the examined blocks flat at ONE exact mid value
+    mid_enter_fraction: 0.5 # blind "grey" begins at this share of the examined blocks flat at ONE exact mid value ...
+    mid_fraction: 0.06      # ... and lasts while it stays at this one (the real spell: 0.72 falling to 0.12)
     solid_fraction: 0.90    # blind "flat": this share flat at one exact value of any colour (a blank frame)
     block: 8                # the codec's block; every 3rd block row and column is examined (block_stride)
     gap_ms: 250             # a frame captured this long after the previous one ends a counted gap
@@ -500,9 +501,9 @@ once proven on the Pi with the live stream. The pixel signature stays the always
 
 **Ground of exactly the decoder's grey (second review, 2026-12-18).** A red target pad (160 px) on luma-128 ground with
 noise of sigma 1 to 2, libx265 at 600 kbit/s (`tests/fixtures/target_pad_on_mid_grey_*.mkv`, 20 frames each) has the
-concealment's blocks over 0.36 to 0.96 of every frame, so the signature flagged 20 of 20 with the target pad in plain
+concealment's blocks over 0.34 to 0.96 of every frame, so the per-frame signature flagged 20 of 20 with the target pad in plain
 view. No number of one frame tells this from the real spell (0.72 falling to 0.12), and the share's *rise* does not
-either: on such ground a keyframe moves it by 0.13 and back (tried and dropped). What a concealed picture cannot do
+either: on such ground consecutive frames move it by 0.13 (tried and dropped). What a concealed picture cannot do
 is show a target on real content, so **a detection whose box holds less than `seen_max_mid` (0.5) of the concealment's
 8 x 8 blocks proves the camera sees** (`streamhealth.blind_unless_seen`): that frame is used as a picture
 (counter `blind-seen`; the detection log still records the frame's `blind` flag, the signature). A box inside the
@@ -510,6 +511,8 @@ concealment, or under 2 x 2 blocks, excuses nothing; with no detection the flag 
 in view the guidance stream is silent (the node holds, then releases `stale-stream`) instead of saying `visible:
 false`. Limits: a concealed frame with a detection on its still-valid part is used (no such frame occurred in
 the 51); decoder error lines (above) would remove the ambiguity, and are not wired.
+
+**Smooth grey at the A8's rate (second review, 1.6 Mbit/s).** Luma-128 smooth ground coded at 1.6 Mbit/s reaches a concealment share of 0.10 to 0.33 and was flagged in 11 to 18 of 20 frames by the 0.06 threshold alone. A spell now **begins** at 0.5 (`mid_enter_fraction`; the real one began at 0.72) and lasts while the share stays at 0.06 or more; on 2026-12-18's frames 618..680 that still flags exactly 624..674 (51 of 51) and none of the 12 around them; the two smooth fixtures (`tests/fixtures/grey_ground_*128_1600k.mkv`) give none. The cost: a concealment that begins below 0.5 is not caught until it grows (one event is the whole evidence). The check above (a detection on real content) remains for ground that is grey enough to begin a spell.
 
 **What a blind frame does:** it is still drawn and logged (`blind` in the detection log), its boxes are not
 sightings (`dropped:camera-blind`), and the guidance stream sends nothing for it (above, "Guidance stream").

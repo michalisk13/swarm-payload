@@ -35,9 +35,10 @@ def scan(path: str, width: int, height: int, cfg: BlindConfig) -> dict[str, Any]
     good: list[tuple[float, float]] = []
     bad: list[tuple[float, float]] = []
     n = 0
+    last: str | None = None
     while len(buf := proc.stdout.read(size)) == size:
         image = np.frombuffer(buf, np.uint8).reshape(height, width, 3)
-        reason = blind_reason(image, cfg)
+        reason = last = blind_reason(image, cfg, last == "grey")  # a spell begins at mid_enter_fraction
         if (f := blind_features(image, cfg)) is not None:
             (bad if reason is not None else good).append(f)
         if reason is not None:

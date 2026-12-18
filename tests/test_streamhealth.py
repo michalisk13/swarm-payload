@@ -53,7 +53,8 @@ def scene() -> np.ndarray:
 def test_concealment_grey_is_blind_and_a_picture_is_not() -> None:
     assert blind_reason(concealed(), CFG) == "grey"
     assert blind_reason(concealed(scene_rows=200), CFG) == "grey"  # 28 % of the frame still a picture
-    assert blind_reason(concealed(flat_share=0.12), CFG) == "grey"  # the last concealed frames of 2026-12-18
+    assert blind_reason(concealed(flat_share=0.12), CFG) is None  # alone: a share this low is a scene ...
+    assert blind_reason(concealed(flat_share=0.12), CFG, in_spell=True) == "grey"  # ... the tail of a spell is not
     assert blind_reason(scene(), CFG) is None
 
 
@@ -153,10 +154,10 @@ def test_a_red_target_pad_on_ground_of_the_decoders_own_mid_grey_is_used_not_dro
             break
         seen += 1
         flagged += blind_reason(image, CFG) is not None
-        f = replace(frame(FakeClock(), image), blind=blind_reason(image, CFG))
+        f = replace(frame(FakeClock(), image), blind="grey")  # as if flagged: the detection must decide
         assert blind_unless_seen(f, [_pad_box(image)], CFG) is None, (name, seen)
         assert blind_unless_seen(f, [], CFG) == f.blind  # nothing found: the flag stands
-    assert seen == 20 and flagged >= 19  # the per-frame signature does fire on this ground: the detection decides
+    assert seen == 20 and flagged >= 19 * (name != "sigma1_gradient")  # the signature fires on the flat ones
 
 
 def test_a_detection_inside_the_concealment_does_not_excuse_it() -> None:
@@ -185,6 +186,35 @@ def test_the_pipeline_uses_a_target_found_on_real_content_in_a_flagged_frame() -
     queue.put(Frame(1, clock(), clock(), "arrival", 1280, 720, image, blind="grey"))
     st.step()
     assert len(offers.offers) == 1 and health.counters["blind-seen"] == 1
+
+
+@pytest.mark.parametrize("name", ["sky128_1600k", "flatsky128_1600k"])
+def test_smooth_grey_near_the_decoders_value_at_the_a8s_rate_is_not_a_blind_camera(name: str) -> None:
+    """Review 2: smooth grey of luma 128 coded by libx265 at 1.6 Mbit/s (the A8's rate) was flagged in 18 and 17 of 20
+    frames by a 0.06 share alone; its concealment share is 0.18 and 0.33 at most. Judged as the service judges."""
+    cv2 = pytest.importorskip("cv2")
+    capture = cv2.VideoCapture(str(Path(__file__).with_name("fixtures") / f"grey_ground_{name}.mkv"))
+    clock = FakeClock()
+    stream = StreamHealth(CFG, Health(clock.seconds), clock)
+    seen = 0
+    while True:
+        ok, image = capture.read()
+        if not ok:
+            break
+        seen += 1
+        clock.advance(0.04)
+        assert stream.check(frame(clock, image)).blind is None, (name, seen, blind_features(image, CFG))
+    assert seen == 20
+
+
+def test_a_spell_that_began_high_lasts_down_to_the_low_share_and_ends_below_it() -> None:
+    clock = FakeClock()
+    stream = StreamHealth(CFG, Health(clock.seconds), clock)
+    marks = []
+    for share in (0.0, 0.72, 0.4, 0.12, 0.07, 0.03, 0.12):  # the last: a new low share, no new spell
+        clock.advance(0.04)
+        marks.append(stream.check(frame(clock, scene() if share == 0.0 else concealed(flat_share=share))).blind)
+    assert marks == [None, "grey", "grey", "grey", "grey", None, None]
 
 
 def test_a_gap_in_the_stream_is_counted_and_its_length_kept() -> None:

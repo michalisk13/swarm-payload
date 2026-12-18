@@ -11,7 +11,8 @@ mid-scale, colourless and identical in every such block: BGR (130, 130, 130) aft
 8 x 8 pixels are examined (every third row and column of blocks, all pixels of an examined block), and
 
 - `grey`: the share of examined blocks that are exactly flat at the single most common colourless value within 3 of
-  130 is at least `mid_fraction` (0.06);
+  130 is at least `mid_enter_fraction` (0.5) to begin a spell and stays at least `mid_fraction` (0.06) while it lasts
+  (the real one began at 0.72 and fell to 0.12; smooth grey ground at the A8's 1.6 Mbit/s reaches 0.33 at most);
 - `flat`: the share flat at one single exact value of any colour is at least `solid_fraction` (0.90): a blank frame,
   black, white or one colour such as (0, 135, 0), which a global standard deviation does not catch.
 
@@ -94,7 +95,7 @@ def blind_features(image: Any, cfg: BlindConfig) -> tuple[float, float] | None:
     return mid, solid
 
 
-def blind_reason(image: Any, cfg: BlindConfig) -> str | None:
+def blind_reason(image: Any, cfg: BlindConfig, in_spell: bool = False) -> str | None:
     """`flat` (the picture is one value, any colour), `grey` (the decoder's concealment) or None (a picture). An
     image that is not a colour numpy array (the synthetic source) is None.
 
@@ -104,10 +105,16 @@ def blind_reason(image: Any, cfg: BlindConfig) -> str | None:
     residual is zeroed where the texture is faint), but at the scene's own grey, which varies from block to block
     and is not the decoder's mid-scale, so no single mid value reaches the share (README "Camera blind")."""
     features = blind_features(image, cfg)
-    if features is None:
-        return None
+    return None if features is None else blind_signature(features, cfg, in_spell)
+
+
+def blind_signature(features: tuple[float, float], cfg: BlindConfig, in_spell: bool) -> str | None:
+    """A spell begins at a concealment share of `mid_enter_fraction` and lasts while it stays at `mid_fraction`: the
+    real one began at 0.72 and fell to 0.12 over its 51 frames, while smooth grey ground near the decoder's value at
+    the A8's 1.6 Mbit/s reached 0.10 to 0.33 (review 2: 11..18 of 20 frames flagged by 0.06 alone). A frame that
+    shows the share without a spell in progress is the scene; a blank frame (`flat`) needs no onset."""
     mid, solid = features
-    if mid >= cfg.mid_fraction:
+    if mid >= (cfg.mid_fraction if in_spell else cfg.mid_enter_fraction):
         return "grey"
     if solid >= cfg.solid_fraction:
         return "flat"
@@ -162,7 +169,9 @@ class StreamHealth:
     def check(self, frame: Frame) -> Frame:
         if not self.cfg.enabled:
             return frame
-        reason = blind_reason(frame.image, self.cfg)
+        with self._lock:
+            in_spell = self._blind_since_ns is not None and self._blind_reason == "grey"
+        reason = blind_reason(frame.image, self.cfg, in_spell)
         with self._lock:
             self.frames += 1
             last, self._last_capture_ns = self._last_capture_ns, frame.capture_mono_ns

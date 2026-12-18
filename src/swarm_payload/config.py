@@ -110,7 +110,8 @@ class BlindConfig:
     enabled: bool = True
     mid_value: int = 130  # the decoder's concealment fill in BGR (Y = U = V = 128 after the colour conversion)
     mid_tolerance: int = 3
-    mid_fraction: float = 0.06  # grey: this share of the examined blocks flat at one exact mid value
+    mid_fraction: float = 0.06  # grey, once in a spell: this share of the examined blocks flat at one exact mid value
+    mid_enter_fraction: float = 0.5  # grey, to begin a spell (the real one began at 0.72; smooth grey ground: at most 0.33)
     solid_fraction: float = 0.90  # flat: this share flat at one exact value of any colour (a blank frame)
     block: int = 8  # the codec's block, pixels
     block_stride: int = 3  # every n-th block row and column is examined
@@ -488,6 +489,7 @@ def _blind(s: _Section) -> BlindConfig:
         mid_value=s.num("mid_value", BlindConfig.mid_value, 0, 255, integer=True),
         mid_tolerance=s.num("mid_tolerance", BlindConfig.mid_tolerance, 0, 32, integer=True),
         mid_fraction=float(s.num("mid_fraction", BlindConfig.mid_fraction, 0.005, 1.0)),
+        mid_enter_fraction=float(s.num("mid_enter_fraction", BlindConfig.mid_enter_fraction, 0.005, 1.0)),
         solid_fraction=float(s.num("solid_fraction", BlindConfig.solid_fraction, 0.1, 1.0)),
         block=s.num("block", BlindConfig.block, 4, 32, integer=True),
         block_stride=s.num("block_stride", BlindConfig.block_stride, 1, 16, integer=True),

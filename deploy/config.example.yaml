@@ -59,7 +59,8 @@ camera:
   #   enabled: true
   #   mid_value: 130             # the decoder's concealment writes this one colour (B = G = R = 130) ...
   #   mid_tolerance: 3           # ... counted within this of it, in a colourless block
-  #   mid_fraction: 0.06         # blind when this share of the examined 8 x 8 blocks is flat at that value
+  #   mid_enter_fraction: 0.5    # a blind spell begins when this share of the examined 8 x 8 blocks is flat at that value
+  #   mid_fraction: 0.06         # and lasts while it stays at this share
   #   solid_fraction: 0.90       # or this share is flat at one exact value of any colour (a blank frame)
   #   block: 8
   #   block_stride: 3            # every 3rd block row and column is examined
