@@ -74,15 +74,36 @@ class Appearance:
         self.template = (1.0 - alpha) * self.template + alpha * new
         return True
 
-    def similarity(self, grey: Any, box: Box) -> float | None:
-        """Normalised correlation of the box's content with the template, None when either has no content."""
+    def similarity(self, grey: Any, box: Box, expected: tuple[float, float] | None = None,
+                   shift: float = 0.15) -> float | None:
+        """Normalised correlation of the box's content with the template, None when either has no content.
+
+        Robust to what a detector's box does to the same object: it is a few pixels off (the best match is searched
+        within `shift` of the box's size around it), and where the picture's border cuts it the part that is
+        visible is compared with the same part of the template (`expected`: the target's full box in pixels, which
+        sets the scale; a box shorter than it that touches the border is cut). Review 2 measured 0.465 for a
+        10 px cut, 0.21 for 25 px and 0.25 for a 10 px offset of the same target pad, against 0.45 to refuse it."""
         clipped = self._clip(grey, box)
         if clipped is None or self.template is None:
             return None
         x0, y0, x1, y1 = clipped
-        h, w = self.template.shape
-        crop = cv2.resize(grey[y0:y1, x0:x1], (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
-        value = float(cv2.matchTemplate(crop, self.template, cv2.TM_CCOEFF_NORMED)[0, 0])
+        h, w = grey.shape[:2]
+        th, tw = self.template.shape
+        bw, bh = x1 - x0, y1 - y0
+        touches = x0 <= 0 or y0 <= 0 or x1 >= w or y1 >= h
+        if touches and expected is not None and (bw < 0.9 * expected[0] or bh < 0.9 * expected[1]):
+            k = max(tw, th) / max(1.0, max(expected))
+            cw, ch = max(8, round(bw * k)), max(8, round(bh * k))
+            if cw <= tw and ch <= th:
+                part = cv2.resize(grey[y0:y1, x0:x1], (cw, ch), interpolation=cv2.INTER_AREA).astype(np.float32)
+                value = float(cv2.matchTemplate(self.template, part, cv2.TM_CCOEFF_NORMED).max())
+                return value if np.isfinite(value) else 0.0
+        px, py = round(shift * bw), round(shift * bh)
+        ax0, ay0, ax1, ay1 = max(0, x0 - px), max(0, y0 - py), min(w, x1 + px), min(h, y1 + py)
+        kx, ky = tw / bw, th / bh
+        around = cv2.resize(grey[ay0:ay1, ax0:ax1], (max(tw, round((ax1 - ax0) * kx)), max(th, round((ay1 - ay0) * ky))),
+                            interpolation=cv2.INTER_AREA).astype(np.float32)
+        value = float(cv2.matchTemplate(around, self.template, cv2.TM_CCOEFF_NORMED).max())
         return value if np.isfinite(value) else 0.0  # a flat crop has no correlation: it is not a match
 
     def search(self, grey: Any, centre: tuple[float, float], size: tuple[float, float],

@@ -722,3 +722,20 @@ def test_a_second_acquire_still_follows_the_lost_lock_and_refuses_another_red_ob
     r.node(acquire("req-3"))
     assert r.see(pad(x=1100, y=600)) == []  # still the lost lock's neighbourhood only
     assert r.s.acquire is not None and r.s.acquire.prior is not None
+
+
+def test_a_rival_that_looks_a_little_better_does_not_outrank_the_candidate_the_filter_expects() -> None:
+    """Review 2 (f): inside the gate the better look-alike always won; two same-coloured target pads differ in
+    similarity by chance. Now the look and the place are weighed together."""
+    def taken(sims: dict[int, float]) -> int:
+        r = Rig()
+        r.lock()
+        for _ in range(10):
+            r.see(pad(x=640))
+        r.see()  # one frame unseen: the gate has widened a little, both boxes are inside it
+        _sim(r, sims, pad(x=640), pad(x=670))
+        assert r.s.taken is not None
+        return round(r.s.taken.u * 1280)
+
+    assert taken({640: 0.55, 670: 0.70}) == 640  # looks 0.15 better, 30 px further: the expected one stays
+    assert taken({640: 0.20, 670: 0.95}) == 670  # looks 0.75 better: the look counts

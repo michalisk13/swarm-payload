@@ -86,6 +86,7 @@ ERROR_CODES = frozenset({
 LOCK_REFUSALS = frozenset({"lock-active", "task-not-declared"})
 # A lock that ended because the picture of the target was lost (the node's words) is followed by a relock on that
 # same object. Any other end (the task finished, the operator or the app let go, a failsafe) leaves nothing to follow.
+DISTANCE_WEIGHT = 0.5  # similarity that the gate's edge costs a candidate against one at the filter's prediction
 LOST_RELEASES = frozenset({"lost", "stale-stream"})
 
 Message = dict[str, Any]
@@ -717,7 +718,14 @@ class Session:
             return None
         if len(inside) > 1 and any(t.similarity is not None for _, _, t in inside):
             self.count("identity-by-appearance")
-            return max(inside, key=lambda c: (-2.0 if c[2].similarity is None else c[2].similarity, -c[1]))[0]
+            # Look and place together: the similarity less DISTANCE_WEIGHT of the way to the gate's edge (d2 over the
+            # chi-square threshold). Two same-coloured target pads differ in similarity by 0.2 to 0.3 by chance
+            # (measured: tests/test_appearance.py's strangers 0.26 against 1.0 for the target), so a rival that
+            # merely looks a little better must not outrank the one the filter expects; one that looks more than
+            # DISTANCE_WEIGHT better than a candidate on the gate's edge still does.
+            gate2 = track.motion.threshold
+            return max(inside, key=lambda c: (-2.0 if c[2].similarity is None else c[2].similarity)
+                       - DISTANCE_WEIGHT * min(1.0, c[1] / gate2))[0]
         return min(inside, key=lambda c: c[1])[0]
 
     def _same_object(self, track: Track, t: Target) -> bool:
@@ -729,6 +737,13 @@ class Session:
             self.count("identity-refused:appearance")
             return False
         return True
+
+    def reference_size_px(self, frame_width: int) -> tuple[float, float] | None:
+        """The followed track's (or the lost lock's) box in pixels, the scale a border-cut box is compared at."""
+        track = self.track or self._prior()
+        if track is None or track.size[0] <= 0 or track.size[1] <= 0:
+            return None
+        return track.size[0] * frame_width, track.size[1] * frame_width
 
     def reference_ids(self) -> list[str]:
         """The track ids whose template the next frame's boxes are compared with, best first."""

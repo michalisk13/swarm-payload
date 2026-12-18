@@ -1016,8 +1016,9 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   frames are sent within 100 ms, and no capture-time stamp of the gimbal's yaw exists in this app, so none can be
   proven. The 25 m spacing of the target pads (site design) is not used: the gate must hold without it.
   **Identity by appearance** (`appearance.py`, `guidance.appearance`, on): a 48 px grey template of the followed
-  target (updated with weight 0.3 from accepted detections only, and only from one that looks at least `reacquire_min_similarity` like it, counted `template-update-refused`; a box of another shape is resized to the template's, never swapped in), compared with normalised correlation. Of several
-  candidates inside the gate the best look-alike is taken (`identity-by-appearance`); a target found again after
+  target (updated with weight 0.3 from accepted detections only, and only from one that looks at least `reacquire_min_similarity` like it, counted `template-update-refused`; a box of another shape is resized to the template's, never swapped in), compared with normalised correlation (the best match within 15 % of the box's size around it, so a box a few pixels off still matches; a box cut by the picture's border is compared by its visible part at the target's scale: measured on synthetic textures 0.56, 0.26, 0.12 for cuts of 10, 25 and 40 px before, 1.0 after, and 0.26 for another object). Of several
+  candidates inside the gate the one with the best look and place together is taken (`identity-by-appearance`: the similarity less
+  half the way to the gate's edge, so a rival that looks 0.15 better does not outrank the expected one, one that looks 0.75 better does); a target found again after
   more than 0.3 s without a detection, and every relock, needs a similarity of at least 0.45 and a width within 2.5 times
   the old track's (`identity-refused:appearance`, `identity-refused:size`), so another red object inside the gate
   does not take the lock; a relock inherits the lost track's template. Where the detector gave nothing for the

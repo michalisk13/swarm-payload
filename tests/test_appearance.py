@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -107,3 +109,40 @@ def test_a_box_that_does_not_look_like_the_template_is_not_learnt() -> None:
     assert not a.update(grey, (600, 300, 680, 379), 0.3, 0.45)
     assert np.array_equal(a.template, before)
     assert a.update(grey, (100, 100, 180, 180), 0.3, 0.45)  # the target itself is learnt
+
+
+def _scene(target_at: tuple[int, int], pattern: Any, seed: int = 5) -> Any:
+    """A textured 720 x 1280 grey picture with the 80 x 80 `pattern` pasted with its top-left at `target_at`; a
+    pattern partly outside the picture is cut by the border."""
+    rng = np.random.default_rng(seed)
+    base = cv2.resize(rng.integers(40, 200, (72, 128), dtype=np.uint8), (1280, 720), interpolation=cv2.INTER_CUBIC)
+    x, y = target_at
+    sx, sy = max(0, -x), max(0, -y)
+    part = pattern[sy:, sx:][:720 - max(y, 0), :1280 - max(x, 0)]
+    base[max(y, 0):max(y, 0) + part.shape[0], max(x, 0):max(x, 0) + part.shape[1]] = part
+    return base
+
+
+def _pattern(seed: int) -> Any:
+    rng = np.random.default_rng(seed)
+    return cv2.resize(rng.integers(0, 255, (8, 8), dtype=np.uint8), (80, 80), interpolation=cv2.INTER_CUBIC)
+
+
+def test_the_same_target_is_recognised_off_by_a_few_pixels_and_cut_by_the_border() -> None:
+    """Review 2 (a): 0.465 for a 10 px cut, 0.21 for 25 px and 0.25 for a 10 px offset, on flight 3's frames, against
+    the 0.45 a re-acquisition needs. The visible part is compared for a box the border cut, and the best match is
+    searched within a few pixels."""
+    target, other = _pattern(1), _pattern(2)
+    a = Appearance(_scene((600, 300), target), (600, 300, 680, 380))
+    full = (80.0, 80.0)
+    assert a.similarity(_scene((600, 300), target), (600, 300, 680, 380), full) > 0.95
+    shifted = _scene((610, 306), target)
+    assert a.similarity(shifted, (610, 306, 690, 386), full) > 0.9
+    assert a.similarity(shifted, (600, 300, 680, 380), full) > 0.7  # the detector's box 10 px off the target pad
+    for cut in (10, 25, 40):  # the left border cuts `cut` px off the target pad
+        picture = _scene((-cut, 300), target)
+        assert a.similarity(picture, (0, 300, 80 - cut, 380), full) > 0.8, cut
+    # another object of the same size stays far below the 0.45, offset search or border cut included
+    stranger = _scene((600, 300), other)
+    assert a.similarity(stranger, (600, 300, 680, 380), full) < 0.3
+    assert a.similarity(_scene((-25, 300), other), (0, 300, 55, 380), full) < 0.4

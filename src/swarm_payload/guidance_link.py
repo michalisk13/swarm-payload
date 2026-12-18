@@ -357,10 +357,11 @@ class GuidanceLink:
     def _compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None) -> Observation:
         """Each box's similarity to the template of the target being followed (or of the one lost)."""
         ref = self._reference(session)
+        expected = session.reference_size_px(obs.frame_width or int(self.cfg.camera.width))
         targets = []
         for t in obs.targets:
             visual = bridged is not None and t.box_px == (bridged.x_min, bridged.y_min, bridged.x_max, bridged.y_max)
-            similarity = None if ref is None or t.box_px is None else ref.similarity(grey, t.box_px)
+            similarity = None if ref is None or t.box_px is None else ref.similarity(grey, t.box_px, expected)
             targets.append(replace(t, similarity=None if similarity is None else round(similarity, 3), visual=visual))
         return replace(obs, targets=tuple(targets))
 
