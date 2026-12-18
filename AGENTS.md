@@ -35,3 +35,21 @@ target detector that reports through the swarm node's local API v2. It mirrors t
 - Run (Python 3.13, e.g. in `dev/Dockerfile`): `python -m pytest`, `ruff check .`, `mypy`. For
   deployment changes, run `bash -n deploy/install.sh` and `systemd-analyze verify` where available.
   Document compatibility changes and report what was verified and what was not.
+
+
+## Tests, simulations and scope (owner rules, 2026-12-18)
+
+Tests and simulations must never give a wrong impression or a wrong conclusion. Flight decisions rest on them.
+
+1. **Measured inputs.** Model inputs are measured values with their source (flight run, bench log, datasheet and page). A value that was not measured is marked *assumed*, with its realistic range and the reason for it.
+2. **Realistic first, bad end labelled.** The main runs use the likely values and decide whether something works. A separate, labelled run at the bad end of the realistic range (not an absurd value) shows the risk; it does not block by itself. Report both. Avoid both wrong impressions: an over-optimistic pass, and a design rejected by absurd worst cases.
+3. **No tuning to pass.** Never adjust a model, noise value, threshold or scenario so that your own code passes. A failing test means fixing the code or reporting the failure. Every changed test expectation has its reason in the commit message.
+4. **Say where it was shown.** Every claim names its evidence: unit test, simulator, SITL, replay of real data, or real flight. Only real data or a real flight counts as *proven*; everything else is *simulated, not proven*.
+5. **List what is not modelled** and how it could change the conclusion (for example gimbal timing, wind, the real height reference, SD stalls, radio loss).
+6. **Worst case and failure rate**, not only the mean or the nominal run. The orchestrator's fault-run verdict rule is unchanged: FAIL below its fault floor, PASS (DEGRADED) above it but under a normal stage rule.
+7. **Observable outcomes.** Tests assert what the drone does, what is sent, and what the operator sees, not internals that pass by construction.
+8. **Scope.** A change passes the tests and simulations for the work it owns. A failure in another branch's area is listed as *other owner*, not fixed and not blocking. The full suite and every scenario simulation run on the release branch once the branches are merged; failures there are grouped by owning area.
+9. **No new breakage.** A test that passes on your base must still pass with your change, unless the change is intended and the reason is in the commit. Anything that newly fails because of your change is yours to fix, in any area.
+10. **Provisions, not everything now.** Build what today's missions need, and leave clean provisions for later features without building them. For example, several target pads of one colour are not supported now, but nothing may hard-wire "colour = identity"; target pads are keyed by their own id. Provisions matter most where a later change is expensive: radio messages and stored formats get a version or room to grow. Reviews do not fail a design for a later feature that has its provision; they do flag designs that would block it.
+11. **Best in class, not patches.** Prefer the established, proven method (cite it) over a tuned heuristic. Where a heuristic stays, document how its constants were derived from measured data.
+12. **Honesty check.** Every work report and review ends with a short "Honesty check" covering items 1–6.
