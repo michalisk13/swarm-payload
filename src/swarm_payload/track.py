@@ -32,7 +32,7 @@ gate is wider than the calm-hover noise needs, about 24 px at 25 fps) to keep th
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -55,10 +55,52 @@ class Motion:
     velocity_sigma: float = 0.2  # a new track's velocity 1-sigma, frame widths/s
     gate_probability: float = 0.999  # chi-square, 2 dof
     max_gate: float = 0.15  # frame widths: the Euclidean ceiling on any gate
+    # The image velocity is believed for this long and no longer: the estimate is of a drone's calm hover, and a
+    # turn that began since is not in it (review of 2026-12-18: 10 s of a stale velocity reached a red object
+    # 636 px away). Past it the prediction holds its position and only the uncertainty keeps growing.
+    velocity_horizon_s: float = 0.3
+    # Image motion nothing in the filter explains (the drone turned while the picture was lost), frame widths per
+    # second of the time past the horizon, 1-sigma. 0.05 is about 5 degrees per second of turn at 90 degrees of
+    # field of view. Used when no attitude is known for the interval; with one (`shift`), `attitude_sigma`.
+    drift_sigma: float = 0.05
+    attitude_sigma: float = 0.01  # frame widths: what is left of a rotation compensated from attitude samples
 
     @property
     def threshold(self) -> float:
         return chi2_2dof(self.gate_probability)
+
+
+Attitude = tuple[float, float, float]  # a camera's (yaw, pitch, roll) in degrees: heading clockwise from north,
+# pitch up positive, roll right-wing-down positive. Sampled at an instant, never extrapolated.
+
+
+def _axes(att: Attitude) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    """The camera's right, down and forward axes in a north-east-down world."""
+    yaw, pitch, roll = (math.radians(a) for a in att)
+    f = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), -math.sin(pitch))
+    r0 = (-math.sin(yaw), math.cos(yaw), 0.0)
+    d0 = (f[1] * r0[2] - f[2] * r0[1], f[2] * r0[0] - f[0] * r0[2], f[0] * r0[1] - f[1] * r0[0])  # f x r0
+    c, s = math.cos(roll), math.sin(roll)
+    right = tuple(c * a + s * b for a, b in zip(r0, d0, strict=True))
+    down = tuple(c * b - s * a for a, b in zip(r0, d0, strict=True))
+    return right, down, f  # type: ignore[return-value]
+
+
+def rotation_shift(u: float, v: float, before: Attitude, after: Attitude,
+                   fov_rad: tuple[float, float]) -> tuple[float, float]:
+    """Where a fixed far-away object seen at (u, v) (frame widths, pinhole model) is after the camera turned
+    from `before` to `after`, as the displacement (du, dv). Rotation only: a camera that also moves sees a
+    different shift for near objects, which the gate's uncertainty has to cover."""
+    f = 0.5 / math.tan(fov_rad[0] / 2)  # focal length in frame widths
+    cv = f * math.tan(fov_rad[1] / 2)  # the picture's vertical centre in frame widths
+    x, y = (u - 0.5) / f, (v - cv) / f
+    r0, d0, f0 = _axes(before)
+    r1, d1, f1 = _axes(after)
+    w = tuple(x * a + y * b + c for a, b, c in zip(r0, d0, f0, strict=True))
+    cx, cy, cz = (sum(p * q for p, q in zip(w, axis, strict=True)) for axis in (r1, d1, f1))
+    if cz <= 1e-6:  # the object is now behind the camera plane: no position to give
+        raise ValueError("the rotation takes the object out of the picture")
+    return 0.5 + f * cx / cz - u, cv + f * cy / cz - v
 
 
 class Point(Protocol):
@@ -94,8 +136,15 @@ class _Axis:
         p11 = self.p11 + q2 * dt * dt
         return self.p + self.v * dt, self.v, p00, p01, p11
 
-    def update(self, z: float, dt: float, q: float, r2: float) -> None:
+    def reset(self, position: float, meas_var: float, velocity_var: float) -> None:
+        """Start again from one measurement: the velocity estimate is not carried over a long silence."""
+        self.p, self.v = position, 0.0
+        self.p00, self.p01, self.p11 = meas_var, 0.0, velocity_var
+
+    def update(self, z: float, dt: float, q: float, r2: float, offset: float = 0.0) -> None:
+        """The measurement's update; `offset` is the image shift the camera's own turn caused since the last one."""
         p, v, p00, p01, p11 = self.predict(dt, q)
+        p += offset
         s = p00 + r2
         k0, k1 = p00 / s, p01 / s
         y = z - p
@@ -119,42 +168,77 @@ class Track:
     def _dt(self, t_ns: int) -> float:
         return max(0.0, (t_ns - self.last_ns) / NS)  # a reordered frame is judged at the last update
 
-    def predicted(self, t_ns: int) -> tuple[float, float, float, float]:
-        """Predicted (u, v) at t and the innovation variance of each axis."""
-        dt, q, r2 = self._dt(t_ns), self.motion.accel_sigma, self.motion.meas_sigma ** 2
-        (pu, _, su, _, _), (pv, _, sv, _, _) = (a.predict(dt, q) for a in self._axes)
-        return pu, pv, su + r2, sv + r2
+    def predicted(self, t_ns: int, shift: tuple[float, float] | None = None) -> tuple[float, float, float, float]:
+        """Predicted (u, v) at t and the innovation variance of each axis.
 
-    def distance2(self, point: Point, max_gate: float | None = None) -> float | None:
+        The mean moves with the estimated velocity for at most `velocity_horizon_s`, and the filter's covariance is
+        taken at that time too (its own white-acceleration growth, a^2 dt^4 / 4, is not believed for seconds: it
+        would make the gate span the picture); for the time past the horizon the covariance grows by a stated
+        drift (`drift_sigma`) instead.
+        `shift` is the image displacement the camera's own rotation since the last update causes, from attitude
+        samples at both instants (never extrapolated: None when either is missing); with it the drift term is
+        replaced by the small residual `attitude_sigma`."""
+        m = self.motion
+        dt, q, r2 = self._dt(t_ns), m.accel_sigma, m.meas_sigma ** 2
+        held = min(dt, m.velocity_horizon_s)
+        extra = (m.attitude_sigma ** 2 if shift is not None
+                 else (m.drift_sigma * max(0.0, dt - m.velocity_horizon_s)) ** 2)
+        out: list[float] = []
+        for axis, d in zip(self._axes, shift or (0.0, 0.0), strict=True):
+            at_horizon = axis.predict(held, q)
+            out += [at_horizon[0] + d, at_horizon[2] + extra + r2]
+        return out[0], out[2], out[1], out[3]
+
+    def distance2(self, point: Point, max_gate: float | None = None,
+                  shift: tuple[float, float] | None = None) -> float | None:
         """The squared Mahalanobis distance of a detection of this subject, or None when it is outside the gate.
         `max_gate` replaces the motion's Euclidean ceiling (a relock's own gate)."""
         if point.subject != self.subject:
             return None
-        pu, pv, su, sv = self.predicted(point.capture_mono_ns)
+        pu, pv, su, sv = self.predicted(point.capture_mono_ns, shift)
         d2 = (point.u - pu) ** 2 / su + (point.v - pv) ** 2 / sv
-        near = min(math.hypot(point.u - pu, point.v - pv), math.hypot(point.u - self.u, point.v - self.v))
+        last = (self.u + (shift[0] if shift else 0.0), self.v + (shift[1] if shift else 0.0))
+        near = min(math.hypot(point.u - pu, point.v - pv), math.hypot(point.u - last[0], point.v - last[1]))
         ceiling = self.motion.max_gate if max_gate is None else max_gate
         if d2 > self.motion.threshold or near > ceiling:
             return None
         return d2
 
-    def nearest(self, points: Sequence[Point], max_gate: float | None = None) -> int | None:
-        """Gated nearest neighbour: the index of the detection nearest in d^2 among those within the gate."""
+    def nearest(self, points: Sequence[Point], max_gate: float | None = None,
+                shift: Callable[[int], tuple[float, float] | None] | None = None) -> int | None:
+        """Gated nearest neighbour: the index of the detection nearest in d^2 among those within the gate.
+        `shift(capture_ns)` is the camera-rotation displacement since the last update, when known."""
         best: tuple[float, int] | None = None
         for i, point in enumerate(points):
-            d2 = self.distance2(point, max_gate)
+            d2 = self.distance2(point, max_gate, None if shift is None else shift(point.capture_mono_ns))
             if d2 is not None and (best is None or d2 < best[0]):
                 best = (d2, i)
         return None if best is None else best[1]
 
-    def take(self, point: Point) -> None:
+    def take(self, point: Point, shift: tuple[float, float] | None = None) -> None:
         """The detection is this track's: the filter's update at its capture time."""
         dt, q, r2 = self._dt(point.capture_mono_ns), self.motion.accel_sigma, self.motion.meas_sigma ** 2
-        for axis, z in zip(self._axes, (point.u, point.v), strict=True):
-            axis.update(z, dt, q, r2)
+        for axis, z, d in zip(self._axes, (point.u, point.v), shift or (0.0, 0.0), strict=True):
+            if dt > self.motion.velocity_horizon_s:
+                # The velocity was believed for `velocity_horizon_s` only; what a longer silence leaves of it is a
+                # guess, so the estimate restarts from this measurement rather than learn from a wrong prediction.
+                axis.reset(z, r2, self.motion.velocity_sigma ** 2)
+            else:
+                axis.update(z, dt, q, r2, d)
         self.last_ns = max(self.last_ns, point.capture_mono_ns)
         self.u, self.v, self.missed = point.u, point.v, 0
         self.updates += 1
+
+    @property
+    def position(self) -> tuple[float, float]:
+        """The filter's estimate of the centre at the last update (frame widths): the measurement smoothed with
+        what the track knew, so that boxes of one object that differ by a few pixels do not move it."""
+        return self._axes[0].p, self._axes[1].p
+
+    @property
+    def sigma(self) -> tuple[float, float]:
+        """The 1-sigma of `position`, frame widths."""
+        return math.sqrt(self._axes[0].p00), math.sqrt(self._axes[1].p00)
 
     def unseen_s(self, t_ns: int) -> float:
         """Seconds from the last detection taken to `t_ns`."""

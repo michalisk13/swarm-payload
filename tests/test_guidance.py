@@ -25,13 +25,14 @@ PERIOD_S = 0.04
 
 
 class Rig:
-    def __init__(self, *, welcomed: bool = True, max_missed: int = 3, **welcome_extra: Any) -> None:
+    def __init__(self, *, welcomed: bool = True, max_missed: int = 3, attitude_at: Any = None,
+                 **welcome_extra: Any) -> None:
         self.clock = FakeClock()
         self.counts: Counter[str] = Counter()
         self.sent: list[dict[str, Any]] = []
         self.age_ms, self.sigma_us = 20.0, 500
         self.s = Session(Hello("0.1.0", "front", 25.0, ("blue", "red")), itertools.count(1), self.clock(), gate=0.15,
-                         max_missed=max_missed, count=lambda name: self.counts.update([name]))
+                         max_missed=max_missed, count=lambda name: self.counts.update([name]), attitude_at=attitude_at)
         self._keep(self.s.start(self.clock()))
         if welcomed:
             self.node(welcome(**welcome_extra))
@@ -286,7 +287,8 @@ def test_a_relock_is_free_again_after_its_window() -> None:
     r.clock.advance(16.0)  # relock_window_s 15
     r.node(acquire("req-2"))
     [c] = r.see(pad(x=1100, y=600, confidence=0.99))
-    assert c["type"] == "candidate" and r.s.prior is None
+    assert c["type"] == "candidate" and r.s.acquire is not None and r.s.acquire.prior is None
+    assert r.counts["relock-prior-expired"] == 1
 
 
 def test_the_nearest_of_the_same_colour_is_followed_and_a_far_one_is_not() -> None:
@@ -414,3 +416,130 @@ def test_junk_from_the_node_never_raises_and_never_grows_the_counters() -> None:
             valid(out, "app")
         r.see(pad())
     assert len(r.counts) < 60
+
+
+def test_after_a_normal_release_a_new_acquire_is_free_at_once() -> None:
+    # Review of 2026-12-18: after task-ended the next request for the same colour was refused for 15 s.
+    r = Rig(max_missed=3)
+    r.lock()
+    r.node(released(reason="task-ended"))  # the task finished normally on the target pad at x=640
+    r.node(acquire("req-2"))  # the node asks for red again: another target pad elsewhere
+    [c] = r.see(pad(x=1100, y=600))
+    assert c["type"] == "candidate" and r.counts["relock-refused:outside-gate"] == 0 and r.s.carried is None
+
+
+@pytest.mark.parametrize("reason", ["operator-released", "app-released", "landed", "geofence", "pilot-takeover"])
+def test_no_end_but_a_lost_picture_arms_a_relock(reason: str) -> None:
+    r = Rig(max_missed=3)
+    r.lock()
+    r.node(released(reason=reason))
+    r.node(acquire("req-2"))
+    assert r.see(pad(x=1100, y=600))[0]["type"] == "candidate"
+
+
+@pytest.mark.parametrize("reason", ["lost", "stale-stream"])
+def test_a_lost_picture_arms_the_prior_for_the_next_acquire_only(reason: str) -> None:
+    r = Rig(max_missed=3)
+    r.lock()
+    r.node(released(reason=reason))
+    assert r.s.carried is not None
+    r.node(acquire("req-2"))
+    assert r.see(pad(x=1100, y=600)) == [] and r.counts["relock-refused:outside-gate"] == 1
+    # The request ends unanswered; the one after is a new question, not a relock.
+    r.clock.advance(3.5)
+    r.node(state(None, "idle"))  # the node speaks at 2 Hz: it is not silent
+    r.clock.advance(3.5)  # past the request's 5 s and the grant's grace
+    r.tick()
+    assert r.s.acquire is None
+    r.node(acquire("req-3"))
+    assert r.see(pad(x=1100, y=600))[0]["type"] == "candidate"
+
+
+def test_the_relock_does_not_chase_a_stale_velocity() -> None:
+    # Review: the lock panned at 0.1 frame widths/s for a second, was lost, and 10 s later the old estimate still
+    # moved the prediction 1280 px: any red there was attached. The velocity is believed for 0.3 s only.
+    r = Rig(max_missed=3)
+    r.node(acquire())
+    [c] = r.see(pad(x=400))
+    r.node(granted(c["track_id"]))
+    for i in range(1, 26):
+        r.see(pad(x=400 + 2.56 * i))  # 128 px/s: 0.1 frame widths/s
+    r.node(released(reason="lost"))
+    r.clock.advance(10.0)
+    r.node(acquire("req-2"))
+    assert r.see(pad(x=1100, y=360)) == []  # 636 px from where it was last seen
+    assert r.counts["relock-refused:outside-gate"] == 1
+    [c2] = r.see(pad(x=480, y=370))  # near where the lock was lost: this is the one
+    assert c2["type"] == "candidate" and r.counts["relock-followed"] == 1
+
+
+def _turning(cut: list[int], yaw_after: float | None) -> Any:
+    """An attitude source: level and still until the instant in cut[0], then yawed (None: no sample after it)."""
+    def attitude(t: int) -> tuple[float, float, float] | None:
+        if t <= cut[0]:
+            return (0.0, -40.0, 0.0)
+        return None if yaw_after is None else (yaw_after, -40.0, 0.0)
+    return attitude
+
+
+def _lost_lock_then_acquire(r: Rig, cut: list[int]) -> None:
+    r.lock()
+    r.node(released(reason="lost"))
+    cut[0] = r.clock()  # the camera turns from here on
+    r.clock.advance(2.0)
+    r.node(acquire("req-2"))
+
+
+def test_a_relock_after_a_turn_finds_the_target_where_the_camera_turn_puts_it() -> None:
+    # With the attitude at both instants the prediction moves with the camera: after a 13 degree yaw to the left
+    # the target pad reappears about 0.2 frame widths (256 px) to the right, further than the gate allows without.
+    cut_a, cut_b = [0], [0]
+    with_att = Rig(max_missed=3, attitude_at=_turning(cut_a, -13.0))
+    without = Rig(max_missed=3)
+    _lost_lock_then_acquire(with_att, cut_a)
+    _lost_lock_then_acquire(without, cut_b)
+    shifted = pad(x=640 + 0.2 * 1280)
+    assert with_att.see(shifted)[0]["type"] == "candidate" and with_att.counts["relock-followed"] == 1
+    assert without.see(shifted) == [] and without.counts["relock-refused:outside-gate"] == 1
+
+
+def test_an_attitude_missing_at_either_instant_is_not_extrapolated() -> None:
+    cut = [0]
+    r = Rig(max_missed=3, attitude_at=_turning(cut, None))  # a sample before the turn, none after it
+    _lost_lock_then_acquire(r, cut)
+    assert r.see(pad(x=640 + 0.2 * 1280)) == []  # as without any attitude: the gate only grows with the time unseen
+    assert r.counts["relock-refused:outside-gate"] == 1
+
+
+def test_boxes_of_one_pad_are_merged_and_the_sent_position_is_steady() -> None:
+    r = Rig(max_missed=3)
+    track = r.lock()
+    angles = []
+    for i in range(60):
+        jitter = 10 if i % 2 else -10  # a second, offset box of the same pad: the detector's duplicate
+        [m] = r.see(pad(x=640, confidence=0.9), pad(x=640 + jitter, y=360 + jitter, confidence=0.6, size=70))
+        assert m["track_id"] == track
+        angles.append(m["angle_x_rad"])
+    assert r.counts["ambiguous-target"] == 0
+    assert max(angles[10:]) - min(angles[10:]) < 1e-4  # the pad does not move, the report does not either
+
+
+def test_the_sent_centre_is_the_filtered_one() -> None:
+    r = Rig(max_missed=3)
+    r.lock()
+    for _ in range(50):
+        r.see(pad(x=640))
+    [still] = r.see(pad(x=640))
+    [noisy] = r.see(pad(x=646))  # one box 6 px off: the report moves by a fraction of that
+    assert abs(noisy["angle_x_rad"] - still["angle_x_rad"]) < 0.8 * abs(
+        observe(frame(), [pad(x=646)], MODEL, SUBJECTS).targets[0].angle_x_rad
+        - observe(frame(), [pad(x=640)], MODEL, SUBJECTS).targets[0].angle_x_rad)
+
+
+def test_merge_duplicates_keeps_the_most_confident_and_both_of_two_pads() -> None:
+    a, b = pad(x=300, confidence=0.9), pad(x=1000, confidence=0.8)
+    inside = pad(x=305, y=362, confidence=0.5, size=40)  # in a: contained
+    shifted = pad(x=310, confidence=0.7)  # IoU with a ~0.78
+    other_colour = pad("blue", x=300, confidence=0.4)
+    kept = guidance.merge_duplicates([inside, b, shifted, a, other_colour])
+    assert sorted((d.label, d.confidence) for d in kept) == [("blue", 0.4), ("red", 0.8), ("red", 0.9)]

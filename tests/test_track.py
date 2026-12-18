@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from swarm_payload.track import NS, Motion, Track, chi2_2dof
+from swarm_payload.track import NS, Motion, Track, chi2_2dof, rotation_shift
 
 PERIOD_NS = 40_000_000  # 25 fps
 
@@ -113,10 +113,81 @@ def test_a_moving_target_is_followed_and_its_velocity_learnt() -> None:
         z = P("red", 0.2 + 0.3 * k * PERIOD_NS / NS, 0.3, k * PERIOD_NS)
         assert track.distance2(z) is not None
         track.take(z)
-    pu, _, _, _ = track.predicted(100 * PERIOD_NS + NS // 2)  # half a second ahead, no detection
-    assert pu == pytest.approx(0.2 + 0.3 * (100 * PERIOD_NS / NS + 0.5), abs=0.005)
+    pu, _, _, _ = track.predicted(100 * PERIOD_NS + NS // 10)  # a tenth of a second ahead, no detection
+    assert pu == pytest.approx(0.2 + 0.3 * (100 * PERIOD_NS / NS + 0.1), abs=0.005)
 
 
 def test_a_reordered_detection_is_judged_at_the_last_update() -> None:
     track = Track("t", P("red", 0.5, 0.3, NS), Motion())
     assert track.unseen_s(0) == 0.0 and track.distance2(P("red", 0.5, 0.3, 0)) is not None
+
+
+def _moving_track(speed: float = 0.1) -> tuple[Track, int]:
+    track = Track("t", P("red", 0.3, 0.3, 0), Motion())
+    for k in range(1, 60):
+        track.take(P("red", 0.3 + speed * k * PERIOD_NS / NS, 0.3, k * PERIOD_NS))
+    return track, 59 * PERIOD_NS
+
+
+def test_the_velocity_is_believed_for_a_third_of_a_second_and_no_longer() -> None:
+    track, last = _moving_track()
+    near = track.predicted(last + int(0.3 * NS))[0]
+    assert near == pytest.approx(track.u + 0.1 * 0.3, abs=0.005)
+    for seconds in (1.0, 10.0, 100.0):  # the position is held, however long it has been
+        assert track.predicted(last + int(seconds * NS))[0] == pytest.approx(near, abs=1e-9)
+
+
+def test_a_lost_picture_for_ten_seconds_does_not_reach_a_red_object_636_px_away() -> None:
+    # Review of 2026-12-18: 10 s at 0.1 frame widths/s predicted 1280 px ahead and a red at 636 px was taken.
+    track, last = _moving_track()
+    t = last + 10 * NS
+    far = P("red", track.u + 636 / 1280, 0.3, t)
+    assert track.predicted(t)[0] < track.u + 0.04  # held where it was last seen, not 1280 px on
+    assert track.distance2(far) is None  # and past the ceiling (association_gate) whatever the uncertainty
+    assert track.distance2(P("red", track.u + 0.02, 0.3, t)) is not None  # near the last place: kept
+
+
+def test_the_gate_grows_with_the_stated_drift_past_the_horizon() -> None:
+    track, last = _moving_track(0.0)
+    sigma = [track.predicted(last + int(s * NS))[2] ** 0.5 for s in (0.3, 1.0, 2.0, 4.0)]
+    assert sigma == sorted(sigma)
+    assert sigma[-1] > Motion().drift_sigma * (4.0 - 0.3) * 0.9  # the drift term is in it
+
+
+def test_a_known_rotation_replaces_the_drift_with_its_residual() -> None:
+    track, last = _moving_track(0.0)
+    t = last + 3 * NS
+    plain = track.predicted(t)
+    shifted = track.predicted(t, (0.2, 0.0))
+    assert shifted[0] == pytest.approx(plain[0] + 0.2) and shifted[2] < plain[2] / 5
+    p = P("red", track.u + 0.2, 0.3, t)  # reappears 0.2 away: outside the ceiling as it was, inside as turned
+    assert track.distance2(p) is None and track.distance2(p, shift=(0.2, 0.0)) is not None
+
+
+def test_a_track_silent_past_the_horizon_restarts_its_velocity() -> None:
+    track, last = _moving_track()
+    track.take(P("red", track.u, 0.3, last + 5 * NS))
+    assert track.predicted(last + 5 * NS + PERIOD_NS)[0] == pytest.approx(track.u, abs=0.01)  # not 0.1 fw/s on
+
+
+def test_the_smoothed_position_barely_moves_with_a_box_jitter() -> None:
+    track = Track("t", P("red", 0.5, 0.3, 0), Motion())
+    for k in range(1, 80):
+        track.take(P("red", 0.5 + (0.004 if k % 2 else -0.004), 0.3, k * PERIOD_NS))
+    assert abs(track.position[0] - 0.5) < 0.0025 and track.sigma[0] < 0.003
+
+
+FOV = (math.radians(90), math.radians(60))
+
+
+def test_rotation_shift_has_the_signs_of_a_turned_camera() -> None:
+    cv = 0.5 * math.tan(FOV[1] / 2) / math.tan(FOV[0] / 2)  # the picture's vertical centre in frame widths
+    du, dv = rotation_shift(0.5, cv, (0, 0, 0), (5, 0, 0), FOV)  # yawing right moves a far object left
+    assert du == pytest.approx(-0.0437, abs=0.001) and dv == pytest.approx(0, abs=1e-3)
+    du, dv = rotation_shift(0.5, cv, (0, 0, 0), (0, 5, 0), FOV)  # pitching up moves it down the picture
+    assert dv > 0.04 and du == pytest.approx(0, abs=1e-9)
+    du, dv = rotation_shift(0.9, cv, (0, 0, 0), (0, 0, 5), FOV)  # rolling right-wing-down: the right side goes up
+    assert dv < -0.03
+    assert rotation_shift(0.3, 0.2, (10, -40, 3), (10, -40, 3), FOV) == pytest.approx((0.0, 0.0), abs=1e-12)
+    with pytest.raises(ValueError):
+        rotation_shift(0.5, cv, (0, 0, 0), (120, 0, 0), FOV)

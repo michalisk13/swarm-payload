@@ -198,7 +198,9 @@ class GuidanceLink:
         self.session = Session(self.hello, self._track_ids, now, gate=g.association_gate,
                                max_missed=g.max_missed_frames, count=self._count, note=self._note,
                                propose=self._propose, motion=Motion(g.accel_sigma, g.measurement_sigma,
-                                                                    g.velocity_sigma, g.gate_probability),
+                                                                    g.velocity_sigma, g.gate_probability,
+                                                                    velocity_horizon_s=g.velocity_horizon_s,
+                                                                    drift_sigma=g.drift_sigma),
                                lost_after_s=g.lost_after_s, relock_gate=g.relock_gate,
                                relock_window_s=g.relock_window_s)
         try:

@@ -36,7 +36,7 @@ from typing import Any
 
 from .model import CaptureBasis, Detection, Frame
 from .reports import CameraModel
-from .track import Motion, Track
+from .track import Attitude, Motion, Track, rotation_shift
 
 MS = 1_000_000
 NS = 1_000_000_000
@@ -63,6 +63,8 @@ GRANT_GRACE_S = 1.0  # a grant can cross our local expiry of its acquire
 NODE_SILENT_S = 5.0  # the node sends guidance_state at 2 Hz: this long without a word, it is gone
 SEND_MARGIN_MS = 2.0  # our clock read to the node's receipt, on loopback
 MAX_TARGETS = 64
+DUPLICATE_IOU = 0.5  # boxes of one label overlapping this much (intersection over union) are one object
+DUPLICATE_CONTAINED = 0.8  # or one lying this far inside the other
 MAX_ENDED_LOCKS = 16
 FIT_WINDOW, FIT_OVER = 50, 5  # frames looked back on, and how many over a limit mean the camera cannot meet it
 
@@ -77,6 +79,9 @@ ERROR_CODES = frozenset({
     "unknown-camera", "camera-too-slow", "unknown-label", "not-locked", "wrong-track", "out-of-order", "stale",
     "rate-limited", "out-of-view"})
 LOCK_REFUSALS = frozenset({"lock-active", "task-not-declared"})
+# A lock that ended because the picture of the target was lost (the node's words) is followed by a relock on that
+# same object. Any other end (the task finished, the operator or the app let go, a failsafe) leaves nothing to follow.
+LOST_RELEASES = frozenset({"lost", "stale-stream"})
 
 Message = dict[str, Any]
 Count = Callable[[str], None]
@@ -118,6 +123,10 @@ class Target:
     size_y_rad: float
     u: float  # the box centre in frame widths, both axes: the association's plane
     v: float
+    # Radians of angle per frame width of image at this point (the camera model's local scale): what turns the
+    # smoothed centre of a track back into the angles sent. 0 where unknown: the box is sent as it is.
+    kx: float = 0.0
+    ky: float = 0.0
 
     def fields(self) -> Message:
         return {"confidence_pct": self.confidence_pct, "angle_x_rad": self.angle_x_rad,
@@ -147,6 +156,29 @@ class Observation:
         return out
 
 
+def merge_duplicates(detections: Sequence[Detection], iou_min: float = DUPLICATE_IOU,
+                     contained_min: float = DUPLICATE_CONTAINED) -> list[Detection]:
+    """One box per object: of two boxes of one label that overlap as one object does (IoU of `iou_min`, or one
+    inside the other to `contained_min` of its area), the more confident is kept (non-maximum suppression).
+    A detector that boxes the same target pad twice (a whole pad and its brighter half, two anchors) would
+    otherwise move the reported centre by tens of pixels from frame to frame."""
+    kept: list[Detection] = []
+    for d in sorted(detections, key=lambda d: -d.confidence):
+        if not any(k.label == d.label and _overlap(k, d, iou_min, contained_min) for k in kept):
+            kept.append(d)
+    return kept
+
+
+def _overlap(a: Detection, b: Detection, iou_min: float, contained_min: float) -> bool:
+    w = min(a.x_max, b.x_max) - max(a.x_min, b.x_min)
+    h = min(a.y_max, b.y_max) - max(a.y_min, b.y_min)
+    if w <= 0 or h <= 0:
+        return False
+    inter = w * h
+    area_a, area_b = (a.x_max - a.x_min) * (a.y_max - a.y_min), (b.x_max - b.x_min) * (b.y_max - b.y_min)
+    return inter / (area_a + area_b - inter) >= iou_min or inter / min(area_a, area_b) >= contained_min
+
+
 def observe(frame: Frame, detections: Sequence[Detection], camera: CameraModel, subjects: Mapping[str, str],
             capture_sigma_us: int | None = None) -> Observation:
     """The frame in the stream's terms. `detections` are those the service reports (videofeed.reported);
@@ -157,7 +189,7 @@ def observe(frame: Frame, detections: Sequence[Detection], camera: CameraModel, 
     guess would be worse than the node's flat-ground fallback."""
     sx, sy = camera.width_px / frame.width, camera.height_px / frame.height
     targets = []
-    for d in sorted(detections, key=lambda d: -d.confidence)[:MAX_TARGETS]:
+    for d in sorted(merge_duplicates(detections), key=lambda d: -d.confidence)[:MAX_TARGETS]:
         u, v = (d.x_min + d.x_max) / 2, (d.y_min + d.y_max) / 2
         x0, y0 = camera.normalised(d.x_min * sx, d.y_min * sy)
         x1, y1 = camera.normalised(d.x_max * sx, d.y_max * sy)
@@ -166,8 +198,12 @@ def observe(frame: Frame, detections: Sequence[Detection], camera: CameraModel, 
         if not all(math.isfinite(a) for a in angles):
             raise ValueError("the camera model gives no finite angle")
         ax, ay, size_x, size_y = (round(a, 6) for a in angles)
+        step = 0.01 * frame.width  # a hundredth of the picture's width, for the local scale
+        kx = (math.atan(camera.normalised((u + step) * sx, v * sy)[0]) - math.atan(xc)) / 0.01
+        ky = (math.atan(camera.normalised(u * sx, (v + step) * sy)[1]) - math.atan(yc)) / 0.01
         targets.append(Target(subjects[d.label], round(100 * d.confidence), frame.capture_at_row(v), ax, ay,
-                              size_x, size_y, u / frame.width, v / frame.width))
+                              size_x, size_y, u / frame.width, v / frame.width,
+                              kx if math.isfinite(kx) else 0.0, ky if math.isfinite(ky) else 0.0))
     sigma = capture_sigma_us if capture_sigma_us is not None else frame.sigma_us
     return Observation(frame.capture_mono_ns, frame.basis, sigma, tuple(targets))
 
@@ -290,6 +326,9 @@ class Acquire:
     labels: tuple[str, ...]  # the asked labels we can propose, in the node's order
     deadline_ns: int
     answered: bool = False
+    # The track of a lock that was lost (LOST_RELEASES), for this acquire's relock to follow and for no other: it
+    # lives and dies with this request.
+    prior: Track | None = None
 
 
 @dataclass(frozen=True)
@@ -320,7 +359,8 @@ class Session:
     def __init__(self, hello: Hello, track_ids: Iterator[int], now_ns: int, *, gate: float, max_missed: int,
                  count: Count, note: Note = lambda event, fields: None, propose: bool = False,
                  motion: Motion | None = None, lost_after_s: float = LOST_AFTER_DEFAULT_S,
-                 relock_gate: float | None = None, relock_window_s: float = RELOCK_WINDOW_DEFAULT_S) -> None:
+                 relock_gate: float | None = None, relock_window_s: float = RELOCK_WINDOW_DEFAULT_S,
+                 attitude_at: Callable[[int], Attitude | None] | None = None) -> None:
         self.hello, self.max_missed = hello, max_missed
         # `gate` is the Euclidean ceiling of the association (frame widths); the filter's own gate is inside it.
         self.motion = replace(motion or Motion(), max_gate=gate)
@@ -328,6 +368,10 @@ class Session:
         # Replaced by the node's own lost-after when `welcome` carries it: the locked track coasts that long.
         self.lost_after_s, self.relock_window_s = lost_after_s, relock_window_s
         self.count, self.note = count, note
+        # The camera's attitude at a capture instant (None: none sampled around it). Two samples give the image
+        # displacement the camera's own turn caused, so a track is predicted through a turn instead of guessing a
+        # speed (track.rotation_shift). Without it the gate only grows with the time unseen.
+        self.attitude_at = attitude_at
         self.propose = propose  # propose unasked while idle (the conformance driver only)
         self._track_ids = track_ids
         self.last_tx_ns = self.last_rx_ns = self.last_ping_ns = now_ns
@@ -341,8 +385,11 @@ class Session:
         self.acquire: Acquire | None = None
         self.last_request_id: str | None = None
         self.track: Track | None = None
-        # The last locked track, kept after it ended for a relock to follow (None: no relock is pending).
+        # The track of the lock in force that was lost with it still held (the node's lost-after passed), for the
+        # candidates under that lock; after the lock ends it moves to the next acquire (`Acquire.prior`) or is gone.
         self.prior: Track | None = None
+        # The track of a lock that ended lost (LOST_RELEASES), waiting for the next acquire, which takes it.
+        self.carried: Track | None = None
         self.lock: Lock | None = None
         self.ended_locks: deque[str] = deque(maxlen=MAX_ENDED_LOCKS)
         self.locked_tracks: deque[str] = deque(maxlen=MAX_ENDED_LOCKS)  # ids that were ever under a lock
@@ -434,8 +481,8 @@ class Session:
             return []
         self.count("acquire")
         self.acquire = Acquire(request_id, ours, now_ns + int(min(expires, 60_000.0) * MS))
-        # A new question gets a new track, but one that was locked is kept as the prior a relock must follow.
-        self._retire(self.track)
+        # A new question gets a new track. What a lost lock leaves is this request's to follow, and only its.
+        self.acquire.prior, self.carried = self.carried, None
         self.track = None
         return []  # answered from the next frame, which is newer than any already seen
 
@@ -454,7 +501,7 @@ class Session:
             self.ended_locks.append(lock_id)
             return self._out(now_ns, {"type": "release", "lock_id": lock_id, "reason": "not-proposed"})
         self.lock = Lock(lock_id, track.id, str(m["task"]), track.subject, now_ns)
-        self.prior = None  # the relock happened: this track is the one followed now
+        self.prior = self.carried = None  # the relock happened: this track is the one followed now
         self.locked_tracks.append(track.id)
         self.acquire, self.last_release = None, None
         self.node = NodeState(state="locked")
@@ -503,9 +550,12 @@ class Session:
         assert lock is not None
         self.ended_locks.append(lock.lock_id)
         self.lock, self.last_release = None, reason
+        last = self.track if self.track is not None and self.track.id == lock.track_id else self.prior
         if self.track is not None and self.track.id == lock.track_id:
-            self._retire(self.track)
             self.track = None
+        # Only a lock lost with the target out of sight leaves something to follow. After a task's normal end
+        # (or the operator's, a failsafe's) the next request is a new pad: a prior would refuse it (review 2026-12-18).
+        self.prior, self.carried = None, (last if reason in LOST_RELEASES else None)
         self._sends.clear()
         self.note("guidance-released", {"lock": lock.lock_id, "reason": reason})
 
@@ -546,9 +596,51 @@ class Session:
             return track.unseen_s(obs.capture_mono_ns) > self.lost_after_s
         return track.missed > self.max_missed
 
+    def _shift(self, track: Track) -> Callable[[int], tuple[float, float] | None] | None:
+        """For a capture time: the image displacement the camera's own turn caused since `track`'s last detection,
+        from the camera's attitude at the two instants. None when there is no attitude source, or no sample
+        brackets either instant (an attitude is interpolated, never extrapolated: the gate then only grows with
+        the time unseen)."""
+        source = self.attitude_at
+        if source is None:
+            return None
+
+        def shift(capture_ns: int) -> tuple[float, float] | None:
+            before, after = source(track.last_ns), source(capture_ns)
+            if before is None or after is None:
+                return None
+            try:
+                return rotation_shift(track.u, track.v, before, after, self.fov_rad)
+            except ValueError:
+                return None
+        return shift
+
+    @staticmethod
+    def _smoothed(track: Track, target: Target) -> Target:
+        """The target with the track's filtered centre in place of the raw box centre: the angle is moved by the
+        difference (in frame widths) through the camera model's local scale. The filter's covariance has no
+        field in the stream (contract 1.1); the node is told the filtered position and the box's own size."""
+        u, v = track.position
+        if not (target.kx or target.ky):
+            return target
+        return replace(target, angle_x_rad=round(target.angle_x_rad + (u - target.u) * target.kx, 6),
+                       angle_y_rad=round(target.angle_y_rad + (v - target.v) * target.ky, 6))
+
+    def _prior(self) -> Track | None:
+        """The track a new one must follow: the lost lock's, for the lock in force or the acquire in progress, and
+        for nothing else. Past `relock_window_s` unseen it has expired: a bounded memory, not a standing claim."""
+        if self.lock is not None:
+            prior = self.prior
+        elif self.acquire is not None:
+            prior = self.acquire.prior
+        else:
+            prior = self.carried if self.propose else None
+        return prior
+
     def _follow(self, obs: Observation, now_ns: int) -> Target | None:
         if self.track is not None:
-            index = self.track.nearest(obs.targets)
+            shift = self._shift(self.track)
+            index = self.track.nearest(obs.targets, shift=shift)
             if index is not None:
                 target = obs.targets[index]
                 if self.track.missed:
@@ -556,17 +648,20 @@ class Session:
                     self.note("guidance-track-reattached", {"track": self.track.id, "missed": self.track.missed,
                                                             "unseen_s": round(self.track.unseen_s(
                                                                 target.capture_mono_ns), 3)})
-                self.track.take(target)
-                return target
+                self.track.take(target, None if shift is None else shift(target.capture_mono_ns))
+                return self._smoothed(self.track, target)
             self.track.missed += 1
             if not self._over(self.track, obs):
                 return None
             self.count("track-lost")
             self._retire(self.track)
             self.track = None
-        prior = self.prior
+        prior = self._prior()
         if prior is not None and prior.unseen_s(obs.capture_mono_ns) > self.relock_window_s:
-            self.prior = prior = None
+            self.prior = self.carried = prior = None
+            if self.acquire is not None:
+                self.acquire.prior = None
+            self.count("relock-prior-expired")
         wanted: tuple[str, ...] = ()
         if self.lock is not None:
             wanted = (self.lock.subject,)
@@ -580,7 +675,7 @@ class Session:
                 continue
             if prior is not None and prior.subject == subject:
                 # A relock: the detection nearest the previous lock's prediction, inside the relock gate.
-                index = prior.nearest(seen, self.relock_gate)
+                index = prior.nearest(seen, self.relock_gate, self._shift(prior))
                 if index is None:
                     self.count("relock-refused:outside-gate")
                     continue
@@ -688,7 +783,7 @@ class Session:
             "lock": None if lock is None else {"id": lock.lock_id, "track": lock.track_id, "subject": lock.subject,
                                                "missed": self.track.missed if self.track is not None
                                                and self.track.id == lock.track_id else None},
-            "lost_after_s": self.lost_after_s, "relock_pending": self.prior is not None,
+            "lost_after_s": self.lost_after_s, "relock_pending": self._prior() is not None,
             "last_release": self.last_release, "seq": self.seq,
             "node": {"state": n.state, "gate": n.gate, "reason": n.reason, "rate_hz": n.rate_hz,
                      "accepted": n.accepted, "dropped": dict(n.dropped)},
