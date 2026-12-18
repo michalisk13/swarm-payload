@@ -55,6 +55,11 @@ camera:
   #                                      each sighting is then stamped at its own row (sigma 1 ms, not 20 ms)
   # Corrupt (decoder-concealed grey) and blank frames, and stream gaps: README "Camera blind". On by default
   # with thresholds measured on drone 1's 55,549 frames of 2026-12-18 (no good frame flagged, all 51 concealed).
+  # identity:                          # how a template is told from a stranger, by box size in native pixels; the defaults
+  #   size_boundary_px: 5000            # were measured on the SIYI A8 mini 1280x720 (config.siyi_a8.yaml has its own block):
+  #   try_penalties: [[1200, 0.47], [2500, 0.39], [null, 0.29]]   # recalibrate for another camera with
+  #   veto: 0.15                        # tools/identity_calibrate.py (README "A new camera") and paste its block here
+  #   hue_tolerance: 15
   # blind:
   #   enabled: true
   #   mid_value: 130             # the decoder's concealment writes this one colour (B = G = R = 130) ...

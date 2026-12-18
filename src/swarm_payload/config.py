@@ -7,6 +7,7 @@ There are no environment-variable overrides; the file is the configuration.
 from __future__ import annotations
 
 import ipaddress
+import itertools
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -104,6 +105,31 @@ class RtspConfig:
 
 
 @dataclass(frozen=True)
+class IdentityConfig:
+    """How a template is told from a stranger, by the size of the box: numbers of THE CAMERA (its resolution, optics,
+    compression), so they live in `camera.identity` and not in the code. The defaults were measured on the SIYI A8 mini
+    at 1280 x 720 (drone 1, 2026-12-18, four recordings, round 6; deploy/config.siyi_a8.yaml says how); recalibrate for
+    another camera with tools/identity_calibrate.py (README "A new camera"). Sizes are the box's NATIVE PIXELS (width
+    times
+    height in the camera's own picture): a measure of how much information the box holds, whatever the lens.
+
+    - `size_boundary_px`: from this size up, grey structure is informative and identity is structure times colour;
+      below it identity is colour (against the lock) and the position gate, and structure may only veto.
+    - `try_penalties`: (box pixels below, penalty) pairs, ascending, the last limit None (no limit): what a turned or
+      resized try pays (the measured median gain of the best of the tries over the direct one on ground strangers).
+    - `veto`: below the boundary a box whose best grey correlation (before penalties) is under this is refused.
+    - `hue_tolerance`: units (OpenCV hue, 2 degrees each) the box's hue may differ from the LOCK's: colour is always
+      relative to the pad at lock time, never an absolute hue, so white balance and camera do not matter.
+    - `source`: where the numbers come from (free text, logged)."""
+
+    size_boundary_px: float = 5000.0
+    try_penalties: tuple[tuple[float | None, float], ...] = ((1200.0, 0.47), (2500.0, 0.39), (None, 0.29))
+    veto: float = 0.15
+    hue_tolerance: float = 15.0
+    source: str = "SIYI A8 mini 1280x720, drone 1 recordings of 2026-12-18; recalibrate for another camera"
+
+
+@dataclass(frozen=True)
 class BlindConfig:
     """Corrupt and blank frames and stream gaps: streamhealth.py has the thresholds' evidence."""
 
@@ -158,6 +184,8 @@ class CameraConfig:
     rtsp: RtspConfig | None = None  # required for the rtsp backend; checked, then unused, by the others
     # Corrupt and blank frames, and stream gaps (streamhealth.py: the thresholds and their evidence).
     blind: BlindConfig = field(default_factory=BlindConfig)
+    # Template identity by box size (appearance.py): measured for the A8, to be recalibrated per camera.
+    identity: IdentityConfig = field(default_factory=IdentityConfig)
 
 
 @dataclass(frozen=True)
@@ -523,6 +551,39 @@ def _blind(s: _Section) -> BlindConfig:
     return out
 
 
+def _identity(s: _Section) -> IdentityConfig:
+    raw = s._get("try_penalties")
+    where = f"{s.where}.try_penalties"
+    penalties = IdentityConfig.try_penalties
+    if raw is not None:
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 8:
+            raise ConfigError(f"{where}: a list of 1 to 8 [box pixels below, penalty] pairs")
+        pairs: list[tuple[float | None, float]] = []
+        for n, item in enumerate(raw):
+            if (not isinstance(item, list) or len(item) != 2 or isinstance(item[1], bool)
+                    or not isinstance(item[1], int | float) or not 0.0 <= item[1] <= 1.0
+                    or not (item[0] is None or (isinstance(item[0], int | float) and not isinstance(item[0], bool)
+                                                and item[0] > 0))):
+                raise ConfigError(f"{where}[{n}]: [pixels below (a number, or null for no limit), penalty 0..1]")
+            pairs.append((None if item[0] is None else float(item[0]), float(item[1])))
+        finite = [p[0] for p in pairs[:-1]]
+        if pairs[-1][0] is not None or any(x is None for x in finite):
+            raise ConfigError(f"{where}: only the last limit may (and must) be null, meaning no limit")
+        bounds = [x for x in finite if x is not None]
+        if any(a >= b for a, b in itertools.pairwise(bounds)):
+            raise ConfigError(f"{where}: limits must ascend")
+        penalties = tuple(pairs)
+    out = IdentityConfig(
+        size_boundary_px=float(s.num("size_boundary_px", IdentityConfig.size_boundary_px, 0.0, 1e7)),
+        try_penalties=penalties,
+        veto=float(s.num("veto", IdentityConfig.veto, -1.0, 1.0)),
+        hue_tolerance=float(s.num("hue_tolerance", IdentityConfig.hue_tolerance, 1.0, 45.0)),
+        source=s.text("source", IdentityConfig.source)[:300],
+    )
+    s.done()
+    return out
+
+
 def _camera(s: _Section) -> CameraConfig:
     backend = s.text("backend", "synthetic", ("picamera2", "video", "rtsp", "synthetic"))
     out = CameraConfig(
@@ -544,6 +605,7 @@ def _camera(s: _Section) -> CameraConfig:
         # Like the detector's blocks, checked whenever it is written, whichever backend is selected.
         rtsp=_rtsp(s.section("rtsp")) if s.data.get("rtsp") is not None else None,
         blind=_blind(s.section("blind")),
+        identity=_identity(s.section("identity")),
     )
     s.used.add("rtsp")
     if out.sensor_id is None and out.sensor_model is None:

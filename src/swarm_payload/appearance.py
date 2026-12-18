@@ -20,6 +20,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .config import IdentityConfig
+
 MIN_SIDE_PX = 4  # a box smaller than this has no content to compare
 Box = tuple[float, float, float, float]
 
@@ -32,19 +34,35 @@ def to_grey(image: Any) -> Any:
 ROTATIONS_DEG = (10.0, 20.0, 30.0, 45.0, 60.0)  # tried both ways besides 0; a yaw of the drone turns the target pad
 MIN_VISIBLE_AREA = 0.3  # a border-cut box is compared only when it shows this share of the target's full box
 ROTATED_SHIFT = 0.05  # the turned template is searched this close around the box only (a wider search finds strangers)
-# What a try pays. Trying the template turned and at five sizes (50 tries) lets the best of them match ground, and the
-# smaller the box the more: on 2,217 random ground boxes of 0.7 to 1.4 times a lock's size (drone 1, 2026-12-18, four
-# recordings, round 5) the best of the tries beat the single direct one by this much at the MEDIAN, by native box
-# pixels: 0.47 under 1,200 px (n 767), 0.39 for 1,200..2,500 (n 327), 0.29 above that (n 1,123; 0.285, 0.289, 0.314 in
-# its three classes). A try is made to pay that median, so that on average a stranger gains nothing from searching,
-# whatever the box size; the target pad's own turned score is then lower (README gives it per lock). The old flat 0.2
-# was below the median at every size. Not fitted to make any test pass: the classes were measured on strangers only.
-TRY_PENALTY = ((1200.0, 0.47), (2500.0, 0.39), (float("inf"), 0.29))
+# What a try pays, where identity changes from colour to structure and how far a hue may drift are the CAMERA's numbers:
+# camera.identity (config.IdentityConfig), measured for the A8 and recalibrated per camera with
+# tools/identity_calibrate.py. What they mean: a turned or resized try (50 of them) lets the best match ground, the more
+# so the smaller the box, so each pays the median gain of the best over the direct one measured on ground strangers, by
+# native box pixels; below `size_boundary_px` grey structure cannot prove identity at all (the real pad's recall at the
+# 0.45 limit stays under 95 % while ground strangers pass 5 % or more of the time) and colour against the lock decides.
+DEFAULT_IDENTITY = IdentityConfig()
 
 
-def try_penalty(native_px: float) -> float:
-    """What a turned or resized try pays, by the box's native pixel count (TRY_PENALTY)."""
-    return next(p for limit, p in TRY_PENALTY if native_px < limit)
+def penalised(direct: float, tries: float, pay: float) -> float:
+    """The grey score: the direct try, or the best turned or resized try after it paid `pay`."""
+    return max(direct, tries - pay)
+
+
+def identity_score(native_px: float, direct: float, tries: float, match: float, identity: IdentityConfig) -> float:
+    """The similarity the guidance uses, from a box's evidence: its native pixels, the direct grey correlation, the
+    best correlation of the turned or resized tries before any penalty (never below `direct`), and the colour match.
+    From `identity.size_boundary_px` up: structure times colour. Below it a box holds too little structure to prove
+    identity: the colour against the lock decides (the caller's position gate does the rest) and the structure may
+    only veto, when even the best of its tries is under `identity.veto`. One function for the service and for
+    tools/identity_calibrate.py, so what is calibrated is what runs."""
+    if native_px >= identity.size_boundary_px:
+        return penalised(direct, tries, try_penalty(native_px, identity)) * match
+    return 0.0 if max(direct, tries) < identity.veto else match
+
+
+def try_penalty(native_px: float, identity: IdentityConfig = DEFAULT_IDENTITY) -> float:
+    """What a turned or resized try pays, by the box's native pixel count (`identity.try_penalties`)."""
+    return next(p for limit, p in identity.try_penalties if limit is None or native_px < limit)
 
 
 # The size of the target pad against `expected` (the track's box, an average of boxes): a turned square's box is up to
@@ -64,7 +82,6 @@ ROTATION_SPAN_DEG = 8.0  # with a known rotation: that and this much either side
 CHROMA = 0.35  # a pixel is coloured when (max - min) / max of its channels is this much (as streamhealth.py)
 MIN_VALUE = 30  # darker pixels are noise
 MIN_COLOURED_PX = 8  # fewer coloured pixels than this and the box has no colour to compare
-HUE_TOLERANCE = 15.0  # units: the largest measured drift of a real target pad (11.5, far lock) rounded up to a 5
 HUE_SPAN = 90.0  # a hue is circular: 180 units round, so the largest difference is 90
 
 
@@ -83,14 +100,15 @@ def colour_features(bgr: Any, clipped: tuple[int, int, int, int]) -> tuple[float
     return hue, n / coloured.size
 
 
-def colour_match(own: tuple[float, float] | None, box: tuple[float, float] | None) -> float:
-    """0..1: the box's coloured pixels are the target's colour (the hue within HUE_TOLERANCE of it, falling to 0 at
+def colour_match(own: tuple[float, float] | None, box: tuple[float, float] | None,
+                 hue_tolerance: float = DEFAULT_IDENTITY.hue_tolerance) -> float:
+    """0..1: the box's coloured pixels are the target's colour (the hue within `hue_tolerance` of it, falling to 0 at
     twice that) AND there is enough of it (a coloured sheet turned by a yaw still fills at least half of its box, the
     square's corners being all that is lost: less than half of the target's share is not it)."""
     if own is None or box is None or own[1] <= 0:
         return 0.0
     away = abs((box[0] - own[0] + HUE_SPAN) % (2 * HUE_SPAN) - HUE_SPAN)
-    hue = 1.0 if away <= HUE_TOLERANCE else max(0.0, 1.0 - (away - HUE_TOLERANCE) / HUE_TOLERANCE)
+    hue = 1.0 if away <= hue_tolerance else max(0.0, 1.0 - (away - hue_tolerance) / hue_tolerance)
     return hue * min(1.0, box[1] / (0.5 * own[1]))
 
 
@@ -98,8 +116,10 @@ class Appearance:
     """One target's template, and the `anchor` it started from (a template that follows the target slowly must not
     be walked away from it by boxes that slide: an update must also look like the anchor)."""
 
-    def __init__(self, grey: Any, box: Box, size: int = 48, bgr: Any = None) -> None:
+    def __init__(self, grey: Any, box: Box, size: int = 48, bgr: Any = None,
+                 identity: IdentityConfig = DEFAULT_IDENTITY) -> None:
         self.size = size
+        self.identity = identity
         self.template: Any = None
         self.anchor: Any = None
         self.colour: tuple[float, float] | None = None  # colour_features of the box at the lock, kept with the anchor
@@ -113,6 +133,7 @@ class Appearance:
         other.template = None if self.template is None else self.template.copy()
         other.anchor = None if self.anchor is None else self.anchor.copy()
         other.colour = self.colour
+        other.identity = self.identity
         other._rotated = {}
         other._scaled = {}
         return other
@@ -202,16 +223,47 @@ class Appearance:
         """The grey structure's similarity (`_grey_similarity`) times, when the colour picture is given and the
         target's colour was kept, how much the box has of the target's colour (`colour_match`): a flat coloured sheet is
         told from ground of the same texture by its colour, which grey correlation of a small box cannot (round 5)."""
-        best = self._grey_similarity(grey, box, expected, shift, rotation_deg)
-        if best is None or bgr is None or self.colour is None:
+        scores = self._grey_scores(grey, box, expected, shift, rotation_deg)
+        if scores is None:
+            return None
+        best, raw = scores
+        if bgr is None or self.colour is None:
             return best
         clipped = self._clip(grey, box)
-        return best * colour_match(self.colour, None if clipped is None else colour_features(bgr, clipped))
+        match = colour_match(self.colour, None if clipped is None else colour_features(bgr, clipped),
+                             self.identity.hue_tolerance)
+        native = 0 if clipped is None else (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+        if native >= self.identity.size_boundary_px:
+            return best * match
+        return identity_score(native, raw, raw, match, self.identity)
+
+    def evidence(self, grey: Any, box: Box, expected: tuple[float, float] | None,
+                 bgr: Any) -> tuple[float, ...] | None:
+        """What the identity decision is made of, for calibration (tools/identity_calibrate.py): (the box's native
+        pixels,
+        the direct grey correlation, the best correlation of the turned and resized tries before any penalty, the colour
+        match, the hue's distance from the lock's in units), None when the box cannot be compared."""
+        clipped = self._clip(grey, box)
+        direct = self._grey_scores(grey, box, None)
+        tries = self._grey_scores(grey, box, expected, pay=0.0)
+        if clipped is None or direct is None or tries is None or self.colour is None:
+            return None
+        features = colour_features(bgr, clipped)
+        away = -1.0 if features is None else abs((features[0] - self.colour[0] + 90.0) % 180.0 - 90.0)
+        return ((clipped[2] - clipped[0]) * (clipped[3] - clipped[1]), direct[0], max(direct[0], tries[1]),
+                colour_match(self.colour, features, self.identity.hue_tolerance), away)
 
     def _grey_similarity(self, grey: Any, box: Box, expected: tuple[float, float] | None = None,
                          shift: float = 0.15, rotation_deg: float | None = None) -> float | None:
-        """Normalised correlation of the box's content with the template, None when either has no content or the
-        box says too little to compare.
+        """The grey score alone (`_grey_scores`, the penalised one)."""
+        scores = self._grey_scores(grey, box, expected, shift, rotation_deg)
+        return None if scores is None else scores[0]
+
+    def _grey_scores(self, grey: Any, box: Box, expected: tuple[float, float] | None = None,
+                     shift: float = 0.15, rotation_deg: float | None = None,
+                     pay: float | None = None) -> tuple[float, float] | None:
+        """(the score, the best score before any try paid its penalty): normalised correlation of the box's content
+        with the template, None when either has no content or the box says too little to compare.
 
         Robust to what a detector's box does to the same object: it is a few pixels off (the best match is searched
         within `shift` of the box's size around it); where the picture's border cuts it, the visible part is
@@ -235,10 +287,11 @@ class Appearance:
             cw, ch = max(8, round(bw * k)), max(8, round(bh * k))
             if cw <= tw and ch <= th:
                 part = cv2.resize(grey[y0:y1, x0:x1], (cw, ch), interpolation=cv2.INTER_AREA).astype(np.float32)
-                return self._score(self.template, part)[0]
+                visible = self._score(self.template, part)[0]
+                return visible, visible
         best = self._score(self._around(grey, clipped, shift), self.template)[0]
         if expected is None or best >= GOOD_ENOUGH:
-            return best  # (a match as good as that needs no turned search)
+            return best, best  # (a match as good as that needs no turned search)
         # The target pad turned: look for the template turned, near the box, at the scales of SCALES times `expected`
         # (the box of a turned square is larger than the square, the track's size is an average, the range changes).
         k = max(tw, th) / max(1.0, *expected)
@@ -247,22 +300,24 @@ class Appearance:
         rx0, ry0 = max(0, int(cx - half)), max(0, int(cy - half))
         rx1, ry1 = min(w, int(cx + half)), min(h, int(cy + half))
         if rx1 - rx0 < MIN_SIDE_PX or ry1 - ry0 < MIN_SIDE_PX:
-            return best
+            return best, best
         region = cv2.resize(grey[ry0:ry1, rx0:rx1], None, fx=k, fy=k, interpolation=cv2.INTER_AREA).astype(np.float32)
         if rotation_deg is None:
             angles = [s * a for a in ROTATIONS_DEG for s in (1.0, -1.0)]
         else:
             angles = [rotation_deg + d for d in (-ROTATION_SPAN_DEG, 0.0, ROTATION_SPAN_DEG)]
         angles.sort(key=abs)  # the likeliest first, so that a good match ends the search early
-        pay = try_penalty(bw * bh)
+        pay = try_penalty(bw * bh, self.identity) if pay is None else pay
+        raw = best
         for angle in angles:
             for scale in SCALES:
                 tpl = self._turned(angle, scale)
                 if region.shape[0] >= tpl.shape[0] and region.shape[1] >= tpl.shape[1]:
-                    best = max(best, self._score(region, tpl)[0] - pay)
+                    tried = self._score(region, tpl)[0]
+                    raw, best = max(raw, tried), max(best, tried - pay)
             if best >= GOOD_ENOUGH:
                 break
-        return best
+        return best, raw
 
     def search(self, grey: Any, centre: tuple[float, float], size: tuple[float, float],
                radius: float) -> tuple[float, float, float] | None:

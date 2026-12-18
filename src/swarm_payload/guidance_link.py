@@ -462,7 +462,7 @@ class GuidanceLink:
                 mine = self._bank[track.id] = parent.copy()  # a relock inherits what the lost target looked like
                 mine.update(grey, taken.box_px, alpha, g.reacquire_min_similarity, bgr=bgr)
             else:
-                self._bank[track.id] = Appearance(grey, taken.box_px, bgr=bgr)
+                self._bank[track.id] = Appearance(grey, taken.box_px, bgr=bgr, identity=self.cfg.camera.identity)
             # The oldest goes, except the ones a track in play is compared with: the lost lock's template while
             # its prior is alive must outlast the newer ones a flurry of false tracks makes.
             keep = set(session.reference_ids())

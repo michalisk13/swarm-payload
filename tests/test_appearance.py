@@ -11,6 +11,7 @@ import pytest
 
 cv2 = pytest.importorskip("cv2")
 from swarm_payload.appearance import Appearance, to_grey  # noqa: E402
+from swarm_payload.config import IdentityConfig  # noqa: E402
 
 W, H = 1280, 720
 RNG = np.random.default_rng(5)
@@ -304,3 +305,39 @@ def test_a_try_pays_the_measured_median_by_box_size() -> None:
     from swarm_payload.appearance import try_penalty  # noqa: PLC0415
 
     assert [try_penalty(px) for px in (400, 1199, 1200, 2499, 2500, 30000)] == [0.47, 0.47, 0.39, 0.39, 0.29, 0.29]
+    custom = IdentityConfig(try_penalties=((100.0, 0.5), (None, 0.1)))
+    assert [try_penalty(px, custom) for px in (50, 99, 100, 5000)] == [0.5, 0.5, 0.1, 0.1]
+
+
+def test_the_far_pad_is_recognised_by_colour_when_its_grey_structure_cannot_say() -> None:
+    """Round 6, real data (drone 1, 2026-12-18, recording 8_video-002-00002, the pad at 31 x 44 px = 1,364 native px,
+    tests/fixtures/real_pad_locks.npz): 2b97c81 multiplied a grey score that a box this small cannot make reliable by
+    the colour match, and refused the real pad's own later frames (0.29 on the fourth), so a lost far lock could not
+    take its pad back for up to 15 s. Under 5,000 px identity is the colour against the lock (the position gate does
+    the rest); the A8's measured numbers come from camera.identity. The strangers that were accepted by grey
+    structure alone stay rejected (the test above); a box with the wrong colour is still refused."""
+    d = _locks()
+    picture, box = _crop(d, "8_2_lock")
+    size = (box[2] - box[0], box[3] - box[1])
+    appearance = Appearance(to_grey(picture), box, bgr=picture)
+    later = [k for k in d.files if k.startswith("8_2_real") and not k.endswith("_box")]
+    assert len(later) == 4
+    for key in later:
+        crop, b = _crop(d, key)
+        for held in (size, (b[2] - b[0], b[3] - b[1])):
+            assert (appearance.similarity(to_grey(crop), b, held, bgr=crop) or 0.0) >= 0.45, key
+    crop, b = _crop(d, later[0])
+    blue = crop[..., ::-1].copy()  # the same pixels with red and blue swapped: structure intact, colour wrong
+    assert (appearance.similarity(to_grey(blue), b, size, bgr=blue) or 0.0) < 0.45
+
+
+def test_identity_is_structure_times_colour_from_the_boundary_up_and_colour_with_a_veto_below() -> None:
+    """The decision rule on its own (`identity_score`), with a camera whose boundary is 5,000 px."""
+    from swarm_payload.appearance import identity_score  # noqa: PLC0415
+
+    cfg = IdentityConfig(size_boundary_px=5000.0, veto=0.2)
+    assert identity_score(9000, 0.8, 0.9, 1.0, cfg) == pytest.approx(0.8)  # the direct try; 0.9 pays 0.29 (> 5000)
+    assert identity_score(9000, 0.3, 0.9, 0.5, cfg) == pytest.approx(0.305)  # the turned try, 0.9 - 0.29, times colour
+    assert identity_score(1000, 0.05, 0.1, 0.9, cfg) == 0.0  # small: the best try under the veto refuses
+    assert identity_score(1000, 0.05, 0.3, 0.9, cfg) == pytest.approx(0.9)  # small: colour decides, structure agrees
+    assert identity_score(1000, 0.05, 0.3, 0.0, cfg) == 0.0  # small and the wrong colour

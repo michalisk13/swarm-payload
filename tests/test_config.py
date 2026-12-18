@@ -240,3 +240,19 @@ def test_the_old_integer_seen_chroma_is_refused_naming_the_key_and_the_new_one_i
         make_config(camera={"blind": {"seen_chroma": 50}})
     cfg = make_config(camera={"blind": {"seen_chroma": 0.4, "seen_chroma_share": 0.5}})
     assert (cfg.camera.blind.seen_chroma, cfg.camera.blind.seen_chroma_share) == (0.4, 0.5)
+
+
+def test_camera_identity_is_validated_and_the_a8_numbers_are_shipped() -> None:
+    from swarm_payload.config import IdentityConfig  # noqa: PLC0415
+
+    a8 = load(EXAMPLE.parent / "config.siyi_a8.yaml").camera.identity
+    assert a8.size_boundary_px == 1e7 and a8.veto == 0.15 and "tools/identity_calibrate.py" in a8.source
+    assert a8.try_penalties == ((1200.0, 0.45), (2500.0, 0.41), (None, 0.31))
+    assert IdentityConfig().size_boundary_px == 5000.0  # the code's default is not the A8's: it is conservative
+    good = {"size_boundary_px": 3000, "veto": 0.1, "try_penalties": [[100, 0.2], [None, 0.1]]}
+    assert make_config(camera={"identity": good}).camera.identity.try_penalties == ((100.0, 0.2), (None, 0.1))
+    for bad in ({"try_penalties": [[100, 0.2]]}, {"try_penalties": [[None, 0.2], [None, 0.1]]},
+                {"try_penalties": [[200, 0.2], [100, 0.1], [None, 0.1]]}, {"try_penalties": [[100, 1.5], [None, 0.1]]},
+                {"hue_tolerance": 99}, {"size_boundary_px": -1}, {"unknown": 1}):
+        with pytest.raises(ConfigError, match=r"camera\.identity"):
+            make_config(camera={"identity": bad})
