@@ -139,3 +139,13 @@ def test_a_timestamp_wrap_or_reset_is_not_stamped_from_the_old_offset() -> None:
     out = run(clock, frames)
     assert clock.bad_timestamps >= 1 and clock.steps >= 1
     assert out[100:100 + MIN_FRAMES - 1] == [None] * (MIN_FRAMES - 1)
+
+
+@pytest.mark.parametrize("before", [30, 60, 120])
+def test_a_lag_soon_after_an_open_does_not_drag_the_offset_onto_itself(before: int) -> None:
+    """Round 4: with a short window the median moved onto the lagged frames (60 frames, then 99 of 1.8 s late: 40
+    frames mis-timed by up to 1800 ms). The offset is held over the frames that were not late."""
+    clock, series, out = late_run(1800.0, 99, at=before, n=before + 99 + 50)
+    lagged = [(p, t) for (p, _), t in zip(series[before:before + 99], out[before:before + 99], strict=True)]
+    assert clock.steps == 0
+    assert all(t is not None and abs(t - (START + p)) < 2.0 for p, t in lagged)

@@ -43,6 +43,9 @@ class StreamClock:
 
     def __init__(self, fps: float) -> None:
         self._period_ms = 1000.0 / fps
+        # The offsets of the frames that were not late: the median is taken over these only, so a lag cannot drag the
+        # offset onto itself while the window is still short (the first seconds after an open).
+        self._good: deque[float] = deque(maxlen=WINDOW)
         self._offsets: deque[float] = deque(maxlen=WINDOW)  # arrival - PTS, ms, relative to the first frame's
         self._base_ns = 0  # the first frame's arrival - PTS: keeps the floats small and exact
         self._last_pts: float | None = None
@@ -68,10 +71,15 @@ class StreamClock:
         raw_ns = arrival_ns - round(pts_ms * NS_PER_MS)
         if not self._offsets:
             self._base_ns = raw_ns
-        self._offsets.append((raw_ns - self._base_ns) / NS_PER_MS)
+        now = (raw_ns - self._base_ns) / NS_PER_MS
+        self._offsets.append(now)
+        if len(self._good) < MIN_FRAMES:
+            self._good.append(now)  # no baseline yet: nothing can be called late
+        elif now - median(self._good) <= LATE_MS:
+            self._good.append(now)
         if len(self._offsets) < MIN_FRAMES:
             return None
-        offset = median(self._offsets)
+        offset = median(self._good)
         recent = [o - offset for o in list(self._offsets)[-STEP_FRAMES:]]
         self.late_ms = max(0.0, self._offsets[-1] - offset)
         tail = list(self._offsets)[-LAG_FRAMES:]
@@ -83,9 +91,11 @@ class StreamClock:
             kept = list(self._offsets)[-STEP_FRAMES:]
             self._restart()
             self._offsets.extend(kept)
+            self._good.extend(kept)
             return None
         return raw_ns - round((self._offsets[-1] - offset) * NS_PER_MS) + round(pts_ms * NS_PER_MS)
 
     def _restart(self) -> None:
         self._offsets.clear()
+        self._good.clear()
         self.steps += 1
