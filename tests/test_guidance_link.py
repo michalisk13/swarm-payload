@@ -58,8 +58,8 @@ class Guard:
 class Rig:
     def __init__(self, server: FakeWsServer, now_ns: Callable[[], int] = time.monotonic_ns,
                  token_file: Path | None = None, camera: bool = True) -> None:
-        self.cfg = make_config(node={"url": server.url}, guidance={"enabled": True, "max_missed_frames": 3, "confirm_hits": 1,
-                                         "confirm_window": 1},
+        guidance = {"enabled": True, "max_missed_frames": 3, "confirm_hits": 1, "confirm_window": 1}
+        self.cfg = make_config(node={"url": server.url}, guidance=guidance,
                                camera={"width": 1280, "height": 720, "fps": 25},
                                reports={"subjects": {"red": "red", "blue": "blue"}})
         self.health = Health(lambda: now_ns() / 1e9)

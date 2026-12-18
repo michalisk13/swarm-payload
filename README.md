@@ -849,8 +849,11 @@ the node's run record), and every box with its label and score, also those below
 nothing in them, and `blind` on a corrupt or blank picture ("Camera blind"). Every report sent to the node adds an
 audit line (`t: r`): the subject, capture time, box and centre in pixels, the angles sent (`angle_x_rad` right,
 `angle_y_rad` down, from the optical axis), the camera pitch stated with it (null: the node's declared tilt
-applies) and the gimbal's last read-back attitude with the configured pitch, so every ray the node was given can
-be drawn again and checked after a flight. Every 10 s it adds the service's status with wall and monotonic time
+applies) and the gimbal's last read-back attitude with the configured pitch. **The read-back is not from the
+report's moment:** it is the one of the last pointing or re-check (every `recheck_s`, 5 s apart at first), so the
+line carries `read_mono_ns` (when it was read, the Pi's monotonic clock) and `read_age_ms` (how old it is when the
+line is written); a reader judges the angle's age from them. Every ray the node was given can then be drawn
+again and checked after a flight. Every 10 s it adds the service's status with wall and monotonic time
 together. With the raw recording
 this is enough to draw the boxes again after a flight; line the two up by time (`pictures-*.txt`), not by picture number.
 
@@ -921,7 +924,9 @@ guidance:
   max_missed_frames: 25   # 0..300: looked-at frames without it after which an UNLOCKED track is over
   lost_after_s: 3.0       # a locked track coasts this long; the node's welcome limits.lost_after_ms wins
   relock_gate: 0.15       # frame widths: a relock takes only a detection this near the previous lock
-  relock_window_s: 15.0   # how long after a lock ends a relock must follow it
+  relock_window_s: 15.0   # how long a LOST lock's track is followed (by the next acquire only)
+  velocity_horizon_s: 0.3 # the image velocity is believed this long; past it the position is held
+  drift_sigma: 0.05       # frame widths per second of gate growth past the horizon
 ```
 
 The address is `node.url`, the token `node.token_file`: the node takes the client that the token belongs to as
@@ -938,14 +943,35 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   distance to the prediction is within the chi-square gate of 2 degrees of freedom at `gate_probability`
   (13.8 at 0.999) **and** within `association_gate` of the predicted or last measured position; of those, the
   nearest in that distance is taken (gated nearest neighbour), never the most confident. Missed frames are
-  `visible: false` and the filter coasts: its covariance grows with the time since the last detection, so the
-  gate widens up to its ceiling. **A locked track lives until the node's own lost-after** (`welcome`
+  `visible: false` and the filter coasts. **The velocity is believed for `velocity_horizon_s` (0.3 s) only:** the
+  prediction then holds its position (the estimate is of a calm hover, and a turn since is not in it; in the
+  first version 10 s at 0.1 frame widths/s predicted 1280 px ahead and a red object 636 px away was taken), the
+  covariance is the filter's at that time, and for the time past it the gate grows by the stated `drift_sigma`
+  (0.05 frame widths per second, about 5 degrees/s of turn at 90 degrees of field of view), always inside
+  `association_gate`. A track that was silent past the horizon restarts its velocity from the next detection.
+  **A locked track lives until the node's own lost-after** (`welcome`
   `limits.lost_after_ms`, 3 s; `lost_after_s` until a node says), so a target pad that comes back while the node
   still holds the lock is measured under the same track id (`track-reattached`); an unlocked track is over after
-  `max_missed_frames`. Over, a locked track becomes the **prior of the next lock**: for `relock_window_s` the next
-  track of its subject is the detection nearest the prior's prediction within `relock_gate`
-  (`relock-followed`); one outside is not proposed (`relock-refused:outside-gate`). Only a first acquisition (no
-  prior) proposes the most confident of the colour.
+  `max_missed_frames`.
+  **A relock follows only a lost lock.** When the node releases a lock as `lost` or `stale-stream` its track
+  becomes the prior of the **next acquire and of no other**: that request's candidate is the detection nearest
+  the prior's prediction within `relock_gate` (`relock-followed`); one outside is not proposed
+  (`relock-refused:outside-gate`); the prior is dropped after `relock_window_s` without it (`relock-prior-expired`)
+  and with the request that took it. After any other end (`task-ended`, the operator, a failsafe) nothing is
+  followed: the next request is a new target pad and takes the most confident of the colour (the first version
+  refused it for 15 s). **Through a turn:** `Session` takes an optional source of the camera's attitude at an
+  instant; with it at the last detection and at the new frame (never extrapolated: a missing one gives none) the
+  prediction is moved by the image shift the rotation causes (`track.rotation_shift`, pinhole, far objects),
+  and the gate keeps only a small residual. **Not wired on the drone:** the node answers a pose only for a past
+  instant (about 0.5 s later, API v2 section 4.3) and the frames are sent within 100 ms, so no attitude at a
+  live frame exists in this app; the source is tested with injected attitudes and stays off until the node
+  offers one (backlog C8). Without it only the time unseen widens the gate. The 25 m spacing of the target pads
+  (site design) is not used: the gate must hold without it.
+  **Duplicate boxes are merged** before association (`merge_duplicates`: of two boxes of one label with IoU of 0.5 or
+  more, or one 80 % inside the other, the more confident is kept), and **the position sent is the filter's**
+  (the measurement smoothed with the track's history, moved through the camera model's local scale), not the raw
+  box centre. The filter's covariance has no field in stream 1.1 (a gap for the node's 1.2, backlog C9); the node
+  receives the filtered angles and the box's own size.
   **Why (drone 1, 2026-12-18, flight 3):** the stream went blind for 2.0 s; after 25 frames (1 s) the track was
   given up, the target pad came back 2 px from where it was under a new id, the lock got `visible: false` until
   the node released it as `lost`, and the relock took the most confident red in frame. Replayed through this
