@@ -634,13 +634,28 @@ def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
     )
     s.done()
     mount = camera.mount
-    if out.mode == "fpv" and abs(mount.pitch_deg - out.pitch_deg) > GIMBAL_MOUNT_MARGIN_DEG:
-        # In fpv the camera is fixed to the airframe at the gimbal's pitch, and the mount is what the node
-        # turns every bearing with: the two describing different angles is a wrong bearing without an error.
+    if out.mode in ("fpv", "follow") and abs(mount.pitch_deg - out.pitch_deg) > GIMBAL_MOUNT_MARGIN_DEG:
+        # In fpv the camera is fixed to the airframe at the gimbal's pitch; in follow the gimbal holds that pitch
+        # against the horizon and the node must declare the mount as stabilised (gimbal_stabilisation). Either
+        # way the mount is what the node turns every bearing with: the two describing different angles is a
+        # wrong bearing without an error.
         raise ConfigError(f"{s.where}.pitch_deg: {out.pitch_deg:g} but camera.mount.pitch_deg is "
-                          f"{mount.pitch_deg:g}: in fpv the gimbal's pitch is the camera's mount pitch (within "
+                          f"{mount.pitch_deg:g}: in {out.mode} the gimbal's pitch is the camera's mount pitch (within "
                           f"{GIMBAL_MOUNT_MARGIN_DEG:g} deg)")
     return out
+
+
+def gimbal_stabilisation(gimbal: GimbalConfig | None) -> str:
+    """What the node must declare as this camera's `mount.stabilised` (GET /api/v2/self/cameras) for its bearings to
+    be right with the gimbal as this service keeps it.
+
+    - no `gimbal:` section, or `fpv`: "none", the camera is fixed to the airframe (the node's default);
+    - `follow`: "pitch_roll", pitch and roll are held against the horizon and the heading follows the airframe;
+    - `lock`: "lock", which no node declares: the gimbal also holds its heading against the earth, the node cannot
+      know where the camera points, so no bearing is published in that mode (video and detection carry on)."""
+    if gimbal is None or gimbal.mode == "fpv":
+        return "none"
+    return "pitch_roll" if gimbal.mode == "follow" else "lock"
 
 
 MAX_GUIDANCE_LABELS = 32  # the stream's bound on hello.labels

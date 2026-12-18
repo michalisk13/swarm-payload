@@ -109,7 +109,7 @@ status:
 # service is not ready and publishes no sighting. Remove this section to leave the gimbal alone.
 # Owner, 2026-12-15: fpv (the camera fixed to the airframe: it looks where the drone looks), 40 degrees down.
 gimbal:
-  mode: fpv                            # lock | follow | fpv (bearings assume fpv: a camera fixed to the airframe)
+  mode: fpv                            # lock | follow | fpv (follow: the node must declare the camera stabilised: pitch_roll)
   pitch_deg: -40                       # negative is down; in fpv against the airframe (-90..25)
   host: 192.168.144.25                 # the camera's SDK address (UDP)
   port: 37260

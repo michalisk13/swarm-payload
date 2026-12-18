@@ -38,7 +38,7 @@ from typing import Any
 
 from . import thermal
 from .cameras import make_source
-from .config import Config
+from .config import Config, gimbal_stabilisation
 from .detectionlog import DetectionLog, default_directory
 from .detectors import make_detector
 from .framequeue import FrameQueue
@@ -118,7 +118,7 @@ class App:
             NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s, lambda: now_ns() / 1e9),
             self.context, self.health, now_ns, run_id, self.metrics, cfg.camera.fps)
         self.watcher = Watcher(NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s),
-                               cfg.camera, self.context, self.health, self.stop)
+                               cfg.camera, self.context, self.health, self.stop, gimbal_stabilisation(cfg.gimbal))
         self.camera = CameraStage(source or make_source(cfg.camera), self.queue, self.health, self.stop, now_ns,
                                   cfg.camera.fps, self.metrics)
         sink: SightingSink = self.publisher
@@ -225,10 +225,13 @@ class App:
             gimbal=None if gimbal is None else f"{gimbal.mode} {gimbal.pitch_deg:g} deg",
             video_out=(video.udp_target if video.sink == "udp" else video.sink) if self.video is not None else None)
         if gimbal is not None and gimbal.mode != "fpv":
-            # lock and follow hold the camera against the horizon, while the node turns every bearing with a
-            # mount fixed to the airframe: the bearing is then off by the drone's own pitch and roll.
+            # follow: right when the node declares the camera `stabilised: pitch_roll` (the watcher checks it and
+            # publishes nothing otherwise). lock: the heading is held against the earth, no node can turn that.
             log(LOG, logging.WARNING, "gimbal-mode-not-airframe-fixed", mode=gimbal.mode,
-                detail="bearings assume a camera fixed to the airframe (fpv)")
+                node_must_declare=gimbal_stabilisation(gimbal),
+                detail=("no bearing is published in lock: the node cannot know the camera's heading"
+                        if gimbal.mode == "lock" else
+                        "bearings are published only while the node declares this camera stabilised: pitch_roll"))
         sd_notify("READY=1")
 
     def status(self) -> dict[str, Any]:

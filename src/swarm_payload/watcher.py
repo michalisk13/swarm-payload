@@ -28,8 +28,11 @@ MAX_EVENT_BYTES = 64 * 1024
 
 class Watcher:
     def __init__(self, api: NodeApi, camera: CameraConfig, context: NodeContext, health: Health,
-                 stop: threading.Event) -> None:
+                 stop: threading.Event, stabilised: str = "none") -> None:
         self.api, self.cfg, self.context, self.health, self.stop = api, camera, context, health, stop
+        # What the gimbal, as this service keeps it, holds against the horizon (config.gimbal_stabilisation): the
+        # node's declaration of the camera must say the same, or it turns every bearing in the wrong frame.
+        self.stabilised = stabilised
         self.camera_id = camera.camera_id
         self._wait = 0.0
         self._failure = ""  # the readiness reason of the last failed refresh
@@ -86,6 +89,17 @@ class Watcher:
                                 f"{m.roll_deg}/{m.pitch_deg}/{m.yaw_deg}")
             return None
         self.health.recover("camera-mount-mismatch")
+        # The node turns the angles with the airframe's whole attitude for a fixed camera and with its heading alone
+        # for one it declares `stabilised: pitch_roll` (absent: fixed, also on a node that does not know the field).
+        # In the other frame the pad's ground point moves by metres per degree of the drone's pitch (flight of
+        # 2026-12-17: a camera in follow declared fixed, the standoff froze 33 times). So no bearing then.
+        told = mount.get("stabilised", "none")
+        if told != self.stabilised:
+            self.health.degrade("camera-stabilisation-mismatch", f"node declares {self.camera_id} as stabilised "
+                                f"{told!r}, the gimbal as kept here gives {self.stabilised!r} (fpv: none, follow: "
+                                "pitch_roll, lock: never matches)")
+            return None
+        self.health.recover("camera-stabilisation-mismatch")
         if self.cfg.intrinsics.source == "config":
             return CameraModel.from_config(self.camera_id, self.cfg.intrinsics)
         return CameraModel.from_api(declared)
