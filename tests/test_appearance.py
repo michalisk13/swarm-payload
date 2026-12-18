@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -125,7 +126,7 @@ def _scene(target_at: tuple[int, int], pattern: Any, seed: int = 5) -> Any:
 
 def _pattern(seed: int) -> Any:
     rng = np.random.default_rng(seed)
-    return cv2.resize(rng.integers(0, 255, (8, 8), dtype=np.uint8), (80, 80), interpolation=cv2.INTER_CUBIC)
+    return cv2.resize(rng.integers(0, 255, (16, 16), dtype=np.uint8), (80, 80), interpolation=cv2.INTER_CUBIC)
 
 
 def test_the_same_target_is_recognised_off_by_a_few_pixels_and_cut_by_the_border() -> None:
@@ -146,3 +147,53 @@ def test_the_same_target_is_recognised_off_by_a_few_pixels_and_cut_by_the_border
     stranger = _scene((600, 300), other)
     assert a.similarity(stranger, (600, 300, 680, 380), full) < 0.3
     assert a.similarity(_scene((-25, 300), other), (0, 300, 55, 380), full) < 0.4
+
+
+def _turned(pattern: Any, deg: float) -> tuple[Any, tuple[float, float, float, float]]:
+    """The scene turned by `deg` about the target pad's centre, and the detector's box (the turned square's bounds)."""
+    scene = _scene((600, 300), pattern)
+    m = cv2.getRotationMatrix2D((640.0, 340.0), deg, 1.0)
+    turned = cv2.warpAffine(scene, m, (1280, 720), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    half = 40 * (abs(math.cos(math.radians(deg))) + abs(math.sin(math.radians(deg))))
+    return turned, (640 - half, 340 - half, 640 + half, 340 + half)
+
+
+def test_the_target_pad_turned_by_a_yaw_is_recognised_and_a_stranger_turned_is_not() -> None:
+    """Review 3: 0.43 at 30 degrees against the 0.45 a re-acquisition needs refused a lock lost in a turn for the whole
+    relock window. The template is also tried turned by 10 to 60 degrees either way."""
+    target, other = _pattern(1), _pattern(2)
+    a = Appearance(_scene((600, 300), target), (600, 300, 680, 380))
+    full = (80.0, 80.0)
+    same, strangers = [], []
+    for deg in (0, 5, 10, 20, 30, 45, 60, -30, -60):
+        picture, box = _turned(target, deg)
+        same.append(a.similarity(picture, box, full))
+        picture, box = _turned(other, deg)
+        strangers.append(a.similarity(picture, box, full))
+    assert min(s for s in same if s is not None) > 0.55, same  # the limit is 0.45
+    assert max(s for s in strangers if s is not None) < 0.45, strangers
+    # With the rotation known (the pose stream, later) only that angle and 8 degrees either side are tried.
+    picture, box = _turned(target, 40)
+    assert a.similarity(picture, box, full, rotation_deg=40.0) > 0.55
+    assert a.similarity(picture, box, full, rotation_deg=-40.0) < 0.45
+
+
+def test_a_sliver_of_the_picture_border_is_not_compared() -> None:
+    target = _pattern(1)
+    a = Appearance(_scene((600, 300), target), (600, 300, 680, 380))
+    assert a.similarity(_scene((-70, 300), target), (0, 300, 10, 380), (80.0, 80.0)) is None  # 12 % of the box
+    assert a.similarity(_scene((-40, 300), target), (0, 300, 40, 380), (80.0, 80.0)) > 0.8
+
+
+def test_a_box_sliding_off_the_target_pad_by_a_pixel_a_frame_does_not_walk_the_template_with_it() -> None:
+    """Review 3: an exact-alignment gate refused a 5 px offset of the target pad, and no anchor let a 1 px/frame slide be
+    learnt (199 of 199 accepted, then the true target pad matched at 0.16)."""
+    target = _pattern(1)
+    first = _scene((600, 300), target)
+    a = Appearance(first, (600, 300, 680, 380))
+    assert a.update(_scene((605, 300), target), (605, 300, 685, 380), 0.3, 0.45)  # 5 px of jitter: learnt
+    accepted = 0
+    for i in range(1, 100):  # the target pad stays; the detector's box slides off it
+        accepted += a.update(first, (600 + i, 300, 680 + i, 380), 0.3, 0.45)
+    assert accepted < 30  # the slide stops being learnt once it is off the anchor (HEAD: 99 of 99)
+    assert a.similarity(first, (600, 300, 680, 380)) > 0.8  # the template still is the target pad

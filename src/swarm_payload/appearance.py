@@ -14,6 +14,7 @@ Needs OpenCV and numpy; imported only by the guidance link, on its worker's thre
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import cv2
@@ -28,17 +29,30 @@ def to_grey(image: Any) -> Any:
     return image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
 
+ROTATIONS_DEG = (10.0, 20.0, 30.0, 45.0, 60.0)  # tried both ways besides 0; a yaw of the drone turns the target pad
+MIN_VISIBLE_AREA = 0.3  # a border-cut box is compared only when it shows this share of the target's full box
+ROTATED_SHIFT = 0.05  # the turned template is searched this close around the box only (a wider search finds strangers)
+ROTATION_PENALTY = 0.2  # a turned match must beat the others by this: smooth ground matches a small turned crop (median 0.32, p99 0.52, max 0.55 on strangers of the real frames), the turned target pad 0.90..0.94
+ROTATION_SPAN_DEG = 8.0  # with a known rotation: that and this much either side
+
+
 class Appearance:
-    """One target's template."""
+    """One target's template, and the `anchor` it started from (a template that follows the target slowly must not
+    be walked away from it by boxes that slide: an update must also look like the anchor)."""
 
     def __init__(self, grey: Any, box: Box, size: int = 48) -> None:
         self.size = size
         self.template: Any = None
+        self.anchor: Any = None
+        self._rotated: dict[float, Any] = {}  # rotated copies of the template, centre crops (cleared with it)
         self.update(grey, box, 1.0)
 
     def copy(self) -> Appearance:
         other = Appearance.__new__(Appearance)
-        other.size, other.template = self.size, None if self.template is None else self.template.copy()
+        other.size = self.size
+        other.template = None if self.template is None else self.template.copy()
+        other.anchor = None if self.anchor is None else self.anchor.copy()
+        other._rotated = {}
         return other
 
     @staticmethod
@@ -48,41 +62,81 @@ class Appearance:
         x1, y1 = min(w, round(box[2])), min(h, round(box[3]))
         return (x0, y0, x1, y1) if x1 - x0 >= MIN_SIDE_PX and y1 - y0 >= MIN_SIDE_PX else None
 
-    def update(self, grey: Any, box: Box, alpha: float, min_similarity: float | None = None) -> bool:
+    def _around(self, grey: Any, clipped: tuple[int, int, int, int], shift: float) -> Any:
+        """The box and `shift` of its size around it, at the template's scale (never smaller than the template)."""
+        x0, y0, x1, y1 = clipped
+        h, w = grey.shape[:2]
+        th, tw = self.template.shape
+        bw, bh = x1 - x0, y1 - y0
+        px, py = round(shift * bw), round(shift * bh)
+        ax0, ay0, ax1, ay1 = max(0, x0 - px), max(0, y0 - py), min(w, x1 + px), min(h, y1 + py)
+        size = (max(tw, round((ax1 - ax0) * tw / bw)), max(th, round((ay1 - ay0) * th / bh)))
+        return cv2.resize(grey[ay0:ay1, ax0:ax1], size, interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    @staticmethod
+    def _score(image: Any, template: Any) -> tuple[float, tuple[int, int]]:
+        _, best, _, at = cv2.minMaxLoc(cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED))
+        return (float(best) if np.isfinite(best) else 0.0), at
+
+    def update(self, grey: Any, box: Box, alpha: float, min_similarity: float | None = None,
+               shift: float = 0.15) -> bool:
         """Blend the box's content into the template with weight `alpha` (1: replace); True when it was.
 
         A box whose content is a different shape is resized to the template's own, never swapped in for it: one
         wrong box must move the template by `alpha` only, whatever its aspect. With `min_similarity` a box that
-        does not look like the template (normalised correlation below it) is left out altogether: a detection
-        of another object must not teach the target's look."""
+        does not look like the ANCHOR (the template at the start; normalised correlation below it, the best match
+        within `shift` of the box's size, so a detector's few pixels of jitter do not refuse it) is left out
+        altogether, and the content that is blended in is the one aligned to the anchor: a detector whose boxes
+        slide off the target pad by a pixel a frame cannot walk the template with them."""
         clipped = self._clip(grey, box)
         if clipped is None:
             return False
         x0, y0, x1, y1 = clipped
-        crop = grey[y0:y1, x0:x1]
         if self.template is None or alpha >= 1.0:
             k = self.size / max(x1 - x0, y1 - y0)
-            self.template = cv2.resize(crop, (max(8, round((x1 - x0) * k)), max(8, round((y1 - y0) * k))),
+            self.template = cv2.resize(grey[y0:y1, x0:x1], (max(8, round((x1 - x0) * k)), max(8, round((y1 - y0) * k))),
                                        interpolation=cv2.INTER_AREA).astype(np.float32)
+            self.anchor = self.template.copy()
+            self._rotated = {}
             return True
-        h, w = self.template.shape
-        new = cv2.resize(crop, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
-        if min_similarity is not None:
-            value = float(cv2.matchTemplate(new, self.template, cv2.TM_CCOEFF_NORMED)[0, 0])
-            if not np.isfinite(value) or value < min_similarity:
+        th, tw = self.template.shape
+        if min_similarity is None:
+            new = cv2.resize(grey[y0:y1, x0:x1], (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32)
+        else:
+            around = self._around(grey, clipped, shift)
+            value, (ax, ay) = self._score(around, self.anchor)
+            if value < min_similarity:
                 return False
+            new = around[ay:ay + th, ax:ax + tw]
         self.template = (1.0 - alpha) * self.template + alpha * new
+        self._rotated = {}
         return True
 
+    def _rotation(self, angle: float) -> Any:
+        """The template turned by `angle` degrees, cut to the part that is still all target (no corners)."""
+        if angle not in self._rotated:
+            th, tw = self.template.shape
+            turned = cv2.warpAffine(self.template, cv2.getRotationMatrix2D((tw / 2, th / 2), angle, 1.0), (tw, th),
+                                    borderMode=cv2.BORDER_REFLECT)
+            rad = math.radians(abs(angle))
+            f = 1.0 / (abs(math.cos(rad)) + abs(math.sin(rad)))
+            cw, ch = max(8, round(tw * f)), max(8, round(th * f))
+            x, y = (tw - cw) // 2, (th - ch) // 2
+            self._rotated[angle] = turned[y:y + ch, x:x + cw]
+        return self._rotated[angle]
+
     def similarity(self, grey: Any, box: Box, expected: tuple[float, float] | None = None,
-                   shift: float = 0.15) -> float | None:
-        """Normalised correlation of the box's content with the template, None when either has no content.
+                   shift: float = 0.15, rotation_deg: float | None = None) -> float | None:
+        """Normalised correlation of the box's content with the template, None when either has no content or the
+        box says too little to compare.
 
         Robust to what a detector's box does to the same object: it is a few pixels off (the best match is searched
-        within `shift` of the box's size around it), and where the picture's border cuts it the part that is
-        visible is compared with the same part of the template (`expected`: the target's full box in pixels, which
-        sets the scale; a box shorter than it that touches the border is cut). Review 2 measured 0.465 for a
-        10 px cut, 0.21 for 25 px and 0.25 for a 10 px offset of the same target pad, against 0.45 to refuse it."""
+        within `shift` of the box's size around it); where the picture's border cuts it, the visible part is
+        compared with the same part of the template (`expected`: the target's full box in pixels, which sets the
+        scale), and a sliver under `MIN_VISIBLE_AREA` of it is not compared at all (it matches strangers); and the
+        target pad may be turned (the drone yawed): with `expected` the template is also tried turned by
+        `ROTATIONS_DEG` either way, or, when the rotation is known (`rotation_deg`, from the pose stream), by that
+        and `ROTATION_SPAN_DEG` either side."""
         clipped = self._clip(grey, box)
         if clipped is None or self.template is None:
             return None
@@ -92,19 +146,34 @@ class Appearance:
         bw, bh = x1 - x0, y1 - y0
         touches = x0 <= 0 or y0 <= 0 or x1 >= w or y1 >= h
         if touches and expected is not None and (bw < 0.9 * expected[0] or bh < 0.9 * expected[1]):
+            if bw * bh < MIN_VISIBLE_AREA * expected[0] * expected[1]:
+                return None
             k = max(tw, th) / max(1.0, *expected)
             cw, ch = max(8, round(bw * k)), max(8, round(bh * k))
             if cw <= tw and ch <= th:
                 part = cv2.resize(grey[y0:y1, x0:x1], (cw, ch), interpolation=cv2.INTER_AREA).astype(np.float32)
-                value = float(cv2.matchTemplate(self.template, part, cv2.TM_CCOEFF_NORMED).max())
-                return value if np.isfinite(value) else 0.0
-        px, py = round(shift * bw), round(shift * bh)
-        ax0, ay0, ax1, ay1 = max(0, x0 - px), max(0, y0 - py), min(w, x1 + px), min(h, y1 + py)
-        kx, ky = tw / bw, th / bh
-        size = (max(tw, round((ax1 - ax0) * kx)), max(th, round((ay1 - ay0) * ky)))
-        around = cv2.resize(grey[ay0:ay1, ax0:ax1], size, interpolation=cv2.INTER_AREA).astype(np.float32)
-        value = float(cv2.matchTemplate(around, self.template, cv2.TM_CCOEFF_NORMED).max())
-        return value if np.isfinite(value) else 0.0  # a flat crop has no correlation: it is not a match
+                return self._score(self.template, part)[0]
+        best = self._score(self._around(grey, clipped, shift), self.template)[0]
+        if expected is None:
+            return best
+        # The target pad turned: look for the template turned, at the target's own scale (the detector's box of a
+        # turned square is larger than the square, so the box's scale is not the template's).
+        k = max(tw, th) / max(1.0, *expected)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        half = max(bw, bh, *expected) * (0.5 + ROTATED_SHIFT) + 2
+        rx0, ry0, rx1, ry1 = max(0, int(cx - half)), max(0, int(cy - half)), min(w, int(cx + half)), min(h, int(cy + half))
+        if rx1 - rx0 < MIN_SIDE_PX or ry1 - ry0 < MIN_SIDE_PX:
+            return best
+        region = cv2.resize(grey[ry0:ry1, rx0:rx1], None, fx=k, fy=k, interpolation=cv2.INTER_AREA).astype(np.float32)
+        if rotation_deg is None:
+            angles = [s * a for a in ROTATIONS_DEG for s in (1.0, -1.0)]
+        else:
+            angles = [rotation_deg + d for d in (-ROTATION_SPAN_DEG, 0.0, ROTATION_SPAN_DEG)]
+        for angle in angles:
+            tpl = self._rotation(angle)
+            if region.shape[0] >= tpl.shape[0] and region.shape[1] >= tpl.shape[1]:
+                best = max(best, self._score(region, tpl)[0] - ROTATION_PENALTY)
+        return best
 
     def search(self, grey: Any, centre: tuple[float, float], size: tuple[float, float],
                radius: float) -> tuple[float, float, float] | None:
