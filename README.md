@@ -259,6 +259,25 @@ knows and `reports.subjects` does not map: with only `red: red` configured, blue
 way). The header counts them apart: `AI 1 det +2 ign`. `show_ignored: false` gives the picture of before
 2026-12-18. The video never shows what the node did with a report (pose, range gate, fusion).
 
+**Drone 1, from the flights of 2026-12-18.** In `/etc/swarm-payload/config.yaml`, under `reports:` (the drone
+flew that day with `min_confidence: 0.3`, `ttl_s: 20` and none of the rest):
+
+```yaml
+reports:
+  min_confidence: 0.5
+  ttl_s: 60
+  min_height_m: 10
+  airframe_mask:
+    - rect: [0.0, 0.55, 0.08, 1.0]
+    - rect: [0.0, 0.40, 0.12, 1.0]
+      pitch_max_deg: -50
+```
+
+Of the 197 sightings the node accepted from drone 1 that day, these settings would have published 40: none of
+the 91 from the ground, none of the 23 centred in the leg's strip (three of those, in one approach with the
+sheet at the picture's left border, may have been the sheet), and 40 of the other 83, the ones at 0.5 and above.
+Not flown with these settings yet. `confirm` stays off.
+
 **Trying settings on a recorded flight.** `python -m swarm_payload.replay --config CONFIG LOG.jsonl ...` runs
 detection logs ("The detection log", below) through the same code with the `reports:` section of a
 configuration and prints, per log, the boxes each check stops, the sightings left and the reports they would
