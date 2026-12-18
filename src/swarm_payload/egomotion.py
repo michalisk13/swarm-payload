@@ -15,8 +15,8 @@ a frame at 0.4 / 200 features (error 0.04 px median, 1.7 px p95), 4.3 ms median 
 p95), `guidance.ego_scale` and `ego_max_features`. Not measured on the Pi 5. The link skips it while nothing is tracked.
 It is one source of the camera's motion, behind `GuidanceLink._measure_ego`, which returns an `EgoResult` (a matrix
 or none): a source that predicts it from the camera's attitude at the capture instant can replace it behind the same
-result, with this one kept as the fallback. When too few features survive (a blind or blank frame, a featureless scene, a gap of
-seconds between the two frames) there is no result, never a guess: `__call__` returns a result with
+result, with this one kept as the fallback. When too few features survive (a blind or blank frame, a featureless
+scene, a gap of seconds between the two frames) there is no result, never a guess: `__call__` returns a result with
 `h=None`, and the track widens its uncertainty instead of moving.
 
 Written for this app. The method is the one the owner's reference lock of Marios (v4 yolo_lock.py) uses; none

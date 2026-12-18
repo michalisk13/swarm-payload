@@ -92,7 +92,7 @@ class Appearance:
         bw, bh = x1 - x0, y1 - y0
         touches = x0 <= 0 or y0 <= 0 or x1 >= w or y1 >= h
         if touches and expected is not None and (bw < 0.9 * expected[0] or bh < 0.9 * expected[1]):
-            k = max(tw, th) / max(1.0, max(expected))
+            k = max(tw, th) / max(1.0, *expected)
             cw, ch = max(8, round(bw * k)), max(8, round(bh * k))
             if cw <= tw and ch <= th:
                 part = cv2.resize(grey[y0:y1, x0:x1], (cw, ch), interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -101,8 +101,8 @@ class Appearance:
         px, py = round(shift * bw), round(shift * bh)
         ax0, ay0, ax1, ay1 = max(0, x0 - px), max(0, y0 - py), min(w, x1 + px), min(h, y1 + py)
         kx, ky = tw / bw, th / bh
-        around = cv2.resize(grey[ay0:ay1, ax0:ax1], (max(tw, round((ax1 - ax0) * kx)), max(th, round((ay1 - ay0) * ky))),
-                            interpolation=cv2.INTER_AREA).astype(np.float32)
+        size = (max(tw, round((ax1 - ax0) * kx)), max(th, round((ay1 - ay0) * ky)))
+        around = cv2.resize(grey[ay0:ay1, ax0:ax1], size, interpolation=cv2.INTER_AREA).astype(np.float32)
         value = float(cv2.matchTemplate(around, self.template, cv2.TM_CCOEFF_NORMED).max())
         return value if np.isfinite(value) else 0.0  # a flat crop has no correlation: it is not a match
 

@@ -191,7 +191,7 @@ class Track:
         r2, v2 = motion.meas_sigma ** 2, motion.velocity_sigma ** 2
         self._axes = (_Axis(first.u, r2, v2), _Axis(first.v, r2, v2))
         self.last_ns = first.capture_mono_ns  # the instant the filter's state is at: the last detection or coast
-        self.seen_ns = first.capture_mono_ns  # capture time of the last real detection taken (a template find is not one)
+        self.seen_ns = first.capture_mono_ns  # the last real detection taken (a template find is not one)
         self.coasted_s = 0.0  # seconds the state has been moved on without a detection (coast)
         # A frame passed whose camera motion could not be measured (coast with no matrix): a detection after it moved
         # by the camera's turn as well as the target's, so the velocity it would teach is partly the camera's.

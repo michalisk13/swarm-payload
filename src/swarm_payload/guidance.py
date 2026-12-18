@@ -429,7 +429,9 @@ class Session:
         self.last_request_id: str | None = None
         self.track: Track | None = None
         # The track of the lock in force that was lost with it still held (the node's lost-after passed), for the
-        # candidates under that lock; after the lock ends it is followed by the acquires after it (`Acquire.prior`) until it expires or a lock is granted.
+        # candidates under that lock; after the lock ends it is followed by the acquires after it
+        # (`Acquire.prior`) until it expires
+        # or a lock is granted.
         self.prior: Track | None = None
         # The track of a lock that ended lost (LOST_RELEASES), kept for the acquires within `relock_window_s`.
         self.carried: Track | None = None
@@ -739,7 +741,7 @@ class Session:
         return True
 
     def tracking(self) -> bool:
-        """Is any track held (followed, a lost lock's, or waiting for an acquire) that the camera's motion would carry."""
+        """Is any track held (followed, a lost lock's, or waiting for an acquire) for the camera's motion to carry."""
         return any(t is not None for t in (self.track, self.prior, self.carried,
                                            self.acquire.prior if self.acquire else None))
 

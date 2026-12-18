@@ -135,7 +135,7 @@ def blind_unless_seen(frame: Frame, detections: Sequence[Detection], cfg: BlindC
     claiming `visible: false`."""
     if frame.blind is None or not detections:
         return frame.blind
-    image = getattr(frame, "image", None)
+    image: Any = frame.image
     shape = getattr(image, "shape", None)
     if shape is None or len(shape) != 3:
         return frame.blind

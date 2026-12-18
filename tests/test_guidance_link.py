@@ -6,6 +6,7 @@ checked against the contract's schema. The node's own session code is exercised 
 from __future__ import annotations
 
 import itertools
+import math
 import socket
 import threading
 import time
@@ -524,3 +525,88 @@ def test_no_track_no_picture_motion_is_measured(server: FakeWsServer, rig: Rig) 
     session.holds = True
     rig.link._measure_ego(replace(frame(2), image=_picture(None)), session)  # type: ignore[arg-type]
     assert calls == [0, 1]
+
+
+def _world() -> Any:
+    """A 2200 x 720 textured ground with two red target pads of different patterns: A (the one locked) at x 900 and a
+    second red object B 120 px to its right (inside the association gate)."""
+    np = pytest.importorskip("numpy")
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(21)
+    world = cv2.resize(rng.integers(60, 190, (72, 220, 3), dtype=np.uint8), (2200, 720), interpolation=cv2.INTER_CUBIC)
+    for cx, seed in ((900, 1), (1020, 2)):
+        pat = np.random.default_rng(seed).integers(0, 90, (8, 8, 1), dtype=np.uint8)
+        pad_img = np.repeat(cv2.resize(pat, (80, 80), interpolation=cv2.INTER_NEAREST)[:, :, None], 3, axis=2)
+        pad_img[:, :, 2] = 190 + pad_img[:, :, 2] // 3  # red
+        world[320:400, cx - 40:cx + 40] = pad_img
+    return world
+
+
+def test_pixels_through_a_turn_a_missed_stretch_and_a_blind_spell_keep_the_lock_on_its_own_target_pad(
+        server: FakeWsServer) -> None:
+    """The replay gate with real pixels (review 2): the link's A1 (picture motion) and A2 (appearance) run on a
+    synthetic flight: a lock on target pad A with a second red object B 120 px away, a turn of 10 px a frame, 0.8 s
+    in which the detector sees only B, and a 1 s blind spell. Every visible measurement is A's, to 0.03 rad;
+    the check is able to fail: B is 0.15 rad from A, five times the tolerance."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from swarm_payload.model import Frame  # noqa: PLC0415
+
+    clock = FakeClock()
+    rig = Rig(server, clock).run()
+    try:
+        conn = open_stream(server, rig)
+        world = _world()
+        seq = [0]
+        results: list[tuple[int, dict[str, Any]]] = []
+
+        def step(cam: int, boxes: list[Any], blind: str | None = None, concealed: bool = False) -> None:
+            clock.advance(0.04)
+            seq[0] += 1
+            image = np.full((720, 1280, 3), 130, np.uint8) if concealed else world[:, cam:cam + 1280].copy()
+            f = Frame(seq[0], clock() - 20_000_000, clock(), "arrival", 1280, 720, image, 0, 500, blind)
+            before = len(conn.messages("measurement"))
+            rig.link.show(f, boxes, True, clock(), clock())
+            if blind is not None:
+                wait_for(lambda: rig.counter(f"dropped:camera-blind:{blind}") >= 1)
+                return
+            if rig.link.session is not None and rig.link.session.lock is None:
+                time.sleep(0.15)  # the candidate is being answered
+                return
+            wait_for(lambda: len(conn.messages("measurement")) == before + 1)
+            m = conn.messages("measurement")[-1]
+            results.append((cam, m))
+
+        def pads(cam: int, a: bool = True) -> list[Any]:
+            return ([pad(x=900 - cam, y=360)] if a else []) + [pad(x=1020 - cam, y=360)]
+
+        play(conn, acquire())
+        wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
+        for _ in range(3):
+            step(0, [pad(x=900, y=360)])  # only A in view at first: it is the one proposed
+        track = str(conn.next(kind="candidate")["track_id"])
+        play(conn, granted(track, "L1"))
+        wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+        cam = 0
+        for _ in range(20):
+            step(cam, pads(cam))
+        for _ in range(30):  # the turn
+            cam += 10
+            step(cam, pads(cam))
+        for _ in range(20):  # 0.8 s with the detector seeing only B
+            cam += 10
+            step(cam, pads(cam, a=False))
+        for _ in range(25):  # blind: the stream's own concealed frames, nothing is sent
+            step(cam, [], blind="grey", concealed=True)
+        for _ in range(20):
+            cam += 10
+            step(cam, pads(cam))
+        visible = [(c, m) for c, m in results if m["visible"]]
+        assert len(visible) > 60 and {m["track_id"] for _, m in visible} == {track}
+        for c, m in visible:
+            truth_a = math.atan((900 - c - 640) / 640)
+            assert abs(m["angle_x_rad"] - truth_a) < 0.03, (c, m["angle_x_rad"], truth_a)
+        assert abs(math.atan((1020 - 640) / 640) - math.atan((900 - 640) / 640)) > 0.14  # B: five times the tolerance
+        assert rig.counter("track-lost") == 0
+    finally:
+        rig.end()

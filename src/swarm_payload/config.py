@@ -111,7 +111,7 @@ class BlindConfig:
     mid_value: int = 130  # the decoder's concealment fill in BGR (Y = U = V = 128 after the colour conversion)
     mid_tolerance: int = 3
     mid_fraction: float = 0.06  # grey, once in a spell: this share of the examined blocks flat at one exact mid value
-    mid_enter_fraction: float = 0.5  # grey, to begin a spell (the real one began at 0.72; smooth grey ground: at most 0.33)
+    mid_enter_fraction: float = 0.5  # grey, to begin a spell (real: 0.72; smooth grey: 0.33 at most)
     solid_fraction: float = 0.90  # flat: this share flat at one exact value of any colour (a blank frame)
     block: int = 8  # the codec's block, pixels
     block_stride: int = 3  # every n-th block row and column is examined
