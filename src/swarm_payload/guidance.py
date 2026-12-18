@@ -141,6 +141,9 @@ class Target:
     # when nothing was compared; and whether the box is the template's own find (a bridge over a missed detection).
     similarity: float | None = None
     visual: bool = False
+    # The box was not compared although a template exists (the frame's comparison cap or time budget): identity is
+    # NOT proven for it, unlike a box with no template to compare with (similarity None, uncompared False).
+    uncompared: bool = False
 
     def fields(self) -> Message:
         return {"confidence_pct": self.confidence_pct, "angle_x_rad": self.angle_x_rad,
@@ -742,6 +745,9 @@ class Session:
         if old > 0 and t.width > 0 and max(old / t.width, t.width / old) > self.size_ratio_max:
             self.count("identity-refused:size")
             return False
+        if t.uncompared:
+            self.count("identity-refused:uncompared")  # not proven: it may be one on a later frame
+            return False
         if t.similarity is not None and t.similarity < self.reacquire_min_similarity:
             self.count("identity-refused:appearance")
             return False
@@ -751,6 +757,11 @@ class Session:
         """Is any track held (followed, a lost lock's, or waiting for an acquire) for the camera's motion to carry."""
         return any(t is not None for t in (self.track, self.prior, self.carried,
                                            self.acquire.prior if self.acquire else None))
+
+    def reference_subject(self) -> str | None:
+        """The subject (colour) of the followed track, else the lost lock's: the one the template belongs to."""
+        track = self.track or self._prior()
+        return None if track is None else track.subject
 
     def reference_size_px(self, frame_width: int) -> tuple[float, float] | None:
         """The followed track's (or the lost lock's) box in pixels, the scale a border-cut box is compared at."""

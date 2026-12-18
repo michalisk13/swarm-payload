@@ -648,42 +648,50 @@ def test_the_link_sets_opencv_to_the_configured_thread_count(server: FakeWsServe
     assert cv2.getNumThreads() == 1
 
 
-def test_only_the_boxes_nearest_the_expected_place_are_compared_and_the_rest_are_counted() -> None:
-    from types import SimpleNamespace  # noqa: PLC0415
-
-    from swarm_payload.guidance_link import COMPARE_CAP, GuidanceLink  # noqa: PLC0415
-
-    boxes = [(100.0 * i, 10.0, 100.0 * i + 50, 60.0) for i in range(12)]
-    obs = SimpleNamespace(targets=[SimpleNamespace(box_px=b) for b in boxes], frame_width=1280)
-    near = GuidanceLink._nearest(obs, SimpleNamespace(exclude_box=lambda w: (1000.0, 10.0, 1050.0, 60.0)))  # type: ignore[arg-type]
-    assert len(near) == COMPARE_CAP and 10 in near and 0 not in near
-    few = SimpleNamespace(targets=obs.targets[:3], frame_width=1280)
-    assert GuidanceLink._nearest(few, SimpleNamespace(exclude_box=lambda w: None)) == {0, 1, 2}  # type: ignore[arg-type]
-
-
-def test_the_comparisons_of_a_frame_stop_at_their_time_budget_and_the_rest_are_counted(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+def _compare_rig(subjects: list[str], sleep_s: float = 0.0) -> tuple[Any, Any, Any, list[str], list[Any]]:
+    """A link's `_compare` over boxes of the given subjects (detector order), the followed one at x 1000."""
     import swarm_payload.guidance_link as gl  # noqa: PLC0415
 
-    seen: list[int] = []
+    seen: list[Any] = []
     counts: list[str] = []
 
     class Ref:
         def similarity(self, grey: Any, box: Any, expected: Any) -> float:
-            seen.append(1)
-            return 0.9
+            seen.append(box)
+            time.sleep(sleep_s)  # a stranger: 3 to 6 ms median on the laptop (README), more on a Pi
+            return 0.2
 
-    boxes = [(100.0 * i, 10.0, 100.0 * i + 50, 60.0) for i in range(5)]
-    targets = tuple(SimpleNamespace(box_px=b, similarity=None, visual=False) for b in boxes)
+    boxes = [(100.0 * i, 10.0, 100.0 * i + 50, 60.0) for i in range(len(subjects) - 1)] + [(1000.0, 10.0, 1050.0, 60.0)]
+    targets = tuple(SimpleNamespace(box_px=b, subject=sub, similarity=None, visual=False, uncompared=False)
+                    for b, sub in zip(boxes, subjects, strict=True))
     obs = SimpleNamespace(targets=targets, frame_width=1280)
-    me = SimpleNamespace(_reference=lambda s: Ref(), _count=counts.append, cfg=SimpleNamespace(
-        camera=SimpleNamespace(width=1280)), _nearest=lambda o, s: {0, 1, 2, 3, 4})
-    session = SimpleNamespace(reference_size_px=lambda w: (50.0, 50.0))
+    session = SimpleNamespace(reference_size_px=lambda w: (50.0, 50.0), reference_subject=lambda: "red",
+                              exclude_box=lambda w: (1000.0, 10.0, 1050.0, 60.0))
+    me = SimpleNamespace(_reference=lambda s: Ref(), _count=counts.append, _order=gl.GuidanceLink._order,
+                         cfg=SimpleNamespace(camera=SimpleNamespace(width=1280, fps=25.0)))
+    return gl, me, (obs, session), counts, seen
+
+
+def test_the_followed_colour_is_compared_nearest_first_and_a_box_left_over_is_marked_not_proven(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 5: the budget ran in detector order and boxes of other colours spent it, so the box nearest the target
+    went uncompared (and was then taken, as 'no similarity' passed the appearance check)."""
+    gl, me, (obs, session), counts, seen = _compare_rig(["blue", "blue", "red", "red", "red", "red"], sleep_s=0.004)
     monkeypatch.setattr(gl, "replace", lambda o, **kw: SimpleNamespace(**{**o.__dict__, **kw}))
-    monkeypatch.setattr(gl, "COMPARE_BUDGET_S", -1.0)  # spent before the first comparison
-    out = gl.GuidanceLink._compare(me, obs, session, None, None)  # type: ignore[arg-type]
-    assert seen == [] and counts == ["appearance-skipped"] * 5 and all(t.similarity is None for t in out.targets)
-    monkeypatch.setattr(gl, "COMPARE_BUDGET_S", 10.0)
-    counts.clear()
-    out = gl.GuidanceLink._compare(me, obs, session, None, None)  # type: ignore[arg-type]
-    assert len(seen) == 5 and counts == [] and all(t.similarity == 0.9 for t in out.targets)
+    monkeypatch.setattr(gl, "COMPARE_BUDGET_FRAC", 0.0)  # spent as soon as one box has been compared (>= 0)
+    monkeypatch.setattr(gl, "COMPARE_CAP", 6)
+    out = gl.GuidanceLink._compare(me, obs, session, None, None)
+    nearest = out.targets[-1]
+    assert nearest.similarity == 0.2 and not nearest.uncompared  # the nearest red box was compared first
+    assert [t.uncompared for t in out.targets] == [False, False, True, True, True, False]  # the other reds: not proven
+    assert out.targets[0].similarity is None and not out.targets[0].uncompared  # blue: never compared, nothing owed
+    assert counts == ["appearance-skipped"] * 3 and len(seen) == 1
+
+
+def test_a_cap_marks_the_boxes_beyond_it_not_proven(monkeypatch: pytest.MonkeyPatch) -> None:
+    gl, me, (obs, session), _, seen = _compare_rig(["red"] * 12)
+    monkeypatch.setattr(gl, "replace", lambda o, **kw: SimpleNamespace(**{**o.__dict__, **kw}))
+    monkeypatch.setattr(gl, "COMPARE_BUDGET_FRAC", 10.0)
+    out = gl.GuidanceLink._compare(me, obs, session, None, None)
+    assert len(seen) == gl.COMPARE_CAP and sum(t.uncompared for t in out.targets) == 12 - gl.COMPARE_CAP
+    assert out.targets[-1].similarity == 0.2  # the nearest one is among those compared

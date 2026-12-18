@@ -6,7 +6,10 @@ import random
 
 import pytest
 
-from swarm_payload.streamclock import MIN_FRAMES, STEP_FRAMES, StreamClock
+from swarm_payload.streamclock import StreamClock
+
+MIN_FRAMES = StreamClock(25).min_frames  # 25: the spans are in seconds, these are their frames at 25 fps
+STEP_FRAMES = StreamClock(25).step_frames  # 12
 
 START = 5_000_000.0  # the Pi's clock when the stream's timestamps are 0
 
@@ -149,3 +152,17 @@ def test_a_lag_soon_after_an_open_does_not_drag_the_offset_onto_itself(before: i
     lagged = [(p, t) for (p, _), t in zip(series[before:before + 99], out[before:before + 99], strict=True)]
     assert clock.steps == 0
     assert all(t is not None and abs(t - (START + p)) < 2.0 for p, t in lagged)
+
+
+@pytest.mark.parametrize("fps", [25, 50])
+def test_a_lag_in_the_first_half_second_after_an_open_is_never_timed_by_the_lag(fps: int) -> None:
+    """Round 5: a lag that began 12 frames after an open (87 frames of 1.8 s) was still taken into the offset, as only
+    25 frames were needed and fewer than that were on time: 87 frames came out 1.8 s wrong. A frame is now given a time
+    only when the offset rests on a second of on-time frames; spans are in seconds, so 50 fps gets the same ones."""
+    period = 1000.0 / fps
+    series = [(period * i, START + period * i + (1800.0 if fps // 2 <= i < fps // 2 + 87 else 0.0)) for i in range(600)]
+    out = run(StreamClock(fps), series)
+    pairs = enumerate(zip(series, out, strict=True))
+    wrong = [i for i, ((p, _), t) in pairs if t is not None and abs(t - START - p) > 2.0]
+    assert wrong == []
+    assert out[-1] is not None  # and it recovers once a second of on-time frames is known

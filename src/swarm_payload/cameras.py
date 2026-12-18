@@ -21,7 +21,7 @@ from typing import Any
 from .config import CameraConfig, RtspConfig
 from .logs import log
 from .model import CaptureBasis, Frame, FrameSource
-from .streamclock import LATE_MS, MIN_FRAMES, StreamClock
+from .streamclock import LATE_MS, MIN_S, StreamClock
 
 LOG = logging.getLogger("swarm_payload.camera")
 # A sensor stamp further than this from the arrival time is not trusted as CLOCK_MONOTONIC.
@@ -671,7 +671,10 @@ class RtspSource:
                 self._note_late(clock.late_ms)
             return typical - self._latency_ns, steps, late
         state.unsure_since = arrival if state.unsure_since is None else state.unsure_since
-        if arrival - state.unsure_since <= state.unsure_ns:
+        # Past UNSURE_DROP_S the arrival is used only when the TIMESTAMPS are in doubt (they do not tick evenly): a
+        # clock that is merely not sure yet (a lag in the first seconds keeps the on-time frames too few) goes on
+        # dropping, as a camera with no on-time frames is a camera the stage should reopen.
+        if arrival - state.unsure_since <= state.unsure_ns or clock.grid_run >= clock.min_frames:
             self._drop_unsure(arrival, steps)
             return None
         if not state.unusable:
@@ -698,7 +701,7 @@ class RtspSource:
         expected = (self.cfg.height, self.cfg.width, 3)
         failures = 0
         clock = StreamClock(self.cfg.fps) if self.rtsp.stream_clock_sigma_ms is not None else None  # new for each open
-        state = _ClockState(round(max(UNSURE_DROP_S, (MIN_FRAMES + 10) / self.cfg.fps) * 1e9))
+        state = _ClockState(round(max(UNSURE_DROP_S, MIN_S + 0.4) * 1e9))
         while not session.stop.is_set():
             ok, image = cap.read()
             arrival = self.now_ns()

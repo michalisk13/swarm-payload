@@ -757,3 +757,24 @@ def test_a_frame_captured_no_later_than_the_last_is_refused_before_the_track_see
     assert r.counts["dropped:out-of-order-frame"] == 1 and r.s.track.position[0] == before  # type: ignore[union-attr]
     r.see(pad(x=640))  # the next frame in order is taken as ever
     assert r.counts["dropped:out-of-order-frame"] == 1
+
+
+def test_a_box_that_was_not_compared_is_not_proven_and_is_never_taken_on_a_re_acquisition() -> None:
+    """Round 5: a stranger at 0.1 was refused, the same box skipped by the comparison budget was taken."""
+    out = {}
+    for mode in ("compared", "uncompared"):
+        r = Rig()
+        track = r.lock()
+        for _ in range(10):
+            r.see(pad(x=640))
+        for _ in range(20):
+            r.see()
+        r.clock.advance(PERIOD_S)
+        f = frame(age_ms=r.age_ms, now_ns=r.clock(), sigma_us=r.sigma_us)
+        obs = observe(f, [pad(x=635)], MODEL, SUBJECTS)
+        obs = replace(obs, targets=tuple(replace(t, similarity=0.1 if mode == "compared" else None,
+                                                 uncompared=mode == "uncompared") for t in obs.targets))
+        [m] = r._keep(r.s.on_frame(obs, r.clock()))
+        out[mode] = m["visible"] and m.get("track_id") == track
+    assert out == {"compared": False, "uncompared": False}
+    assert r.counts["identity-refused:uncompared"] == 1
