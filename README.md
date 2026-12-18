@@ -170,6 +170,34 @@ goes with the drone's attitude (in the climb, when it brakes or accelerates) and
 there; it is reported again as soon as it leaves the strip. Measure another airframe's own regions from a
 recording and its detection log before copying these numbers.
 
+**Nothing from the ground (`reports.min_height_m`, default: off).** On 2026-12-18 the red disc of the home mat
+was published as `red` at 84 to 92 % while the drone stood on it, 29 s and 69 s before two launches, and in the
+climb the camera saw the launch site: each opened the mission's decision window before the search began. With
+`min_height_m` set, a sighting is published only when the node's pose **at its capture time** is at least that
+high above home:
+
+```yaml
+reports:
+  min_height_m: 10
+```
+
+- The height is `position.alt_rel_home_m` of `GET /api/v2/pose?at_mono_ns=`, the lookup the publisher already
+  makes for every sighting: no new request, no other source, and the node's value, not the app's guess. A pose
+  without a usable height counts as too low (`skipped:height-unknown`).
+- Counters: `skipped:below-min-height`. While the drone stands below the height, one pose lookup per subject
+  every `min_interval_s` is all that happens. Readiness is not touched: standing on the ground is not a fault.
+- **Only publishing.** Detection, video out (the boxes are drawn as counting: the picture does not know the
+  height), the detection log and the guidance stream carry on, so a bench test, `install.sh status` and the
+  preview show every detection. On a bench with a node whose drone stands on the table, set it to off (remove
+  the key) to see reports published.
+- It is height above **home**, not above the ground under the drone: over ground that rises or falls from the
+  home point it is off by that much, and the flight controller's height drifts by a metre or two in a flight.
+  Choose it well above that drift and well below the search height (10 m for a search at 30 m or more).
+- The API's own rule is wider: an app should report only in the mission's search phase
+  (`picture.self.phase`, swarm-orchestrator `docs/api/ai-app-procedure.md`). That is not implemented here; the
+  height is what the pose already carries. A node that refused sightings outside the search would make this
+  setting unnecessary.
+
 **What the video shows.** A reported detection is drawn as before: a thick box in its class colour with class
 and score above it. With `video_out.show_ignored` (default true) a detection that was found but is not reported
 is drawn too, so that the viewer sees why it does not count: a one-pixel box in the class colour mixed with grey

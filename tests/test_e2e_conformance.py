@@ -128,6 +128,35 @@ def test_reports_reach_the_leader_and_faults_are_ridden_out(system: tuple[Any, A
     assert all(app.status()["workers_alive"].values())
 
 
+def test_nothing_is_published_on_the_ground_and_publishing_starts_in_the_air() -> None:
+    """reports.min_height_m against the node's real pose (GET /api/v2/pose position.alt_rel_home_m)."""
+    policy = AppsPolicy({APP_ID: AppGrant(publish_kinds=("bearing_sighting.v1",))},
+                        subjects=(conformance.parse_subject("landing_pad.v1:red:size_m=2,capacity=2"),), explicit=True)
+    node = conformance.ConformanceNode(policy, pose_hz=20.0,
+                                       cameras=(NodeCamera(id="front", pitch_deg=0.0, hfov_deg=90.0, vfov_deg=60.0,
+                                                           width_px=1280, height_px=720),))
+    node.set_pose(conformance.ScriptedPose(alt_rel_home_m=0.3, alt_amsl_m=580.3))
+    log = RequestLog()
+    node.middleware = log
+    node.start()
+    try:
+        cfg = make_config(node={"url": node.base_url}, camera={"fps": 10},
+                          reports={"min_interval_s": 0.5, "min_height_m": 5.0})
+        app = App(cfg, token=node.tokens[APP_ID])
+        app.start()
+        try:
+            c = app.health.counters
+            wait_for(lambda: c["skipped:below-min-height"] >= 3)
+            assert log.count("POST", "/api/v2/reports") == 0 and c["accepted"] == 0
+            assert app.supervise_once()["ready"]  # standing on the ground is not a fault
+            node.set_pose(conformance.ScriptedPose(alt_rel_home_m=30.0, alt_amsl_m=610.0))
+            wait_for(lambda: c["accepted"] >= 2)
+        finally:
+            assert app.shutdown(), "a worker did not stop"
+    finally:
+        node.stop()
+
+
 def test_at_the_nodes_default_5_hz_pose_few_sightings_are_skipped_and_reports_are_geolocated() -> None:
     """The node's built-in attitude rate is 5 Hz (pose.py DEFAULT_HZ) and it waits at most 60 ms for the
     sample after a capture: the app's default pose wait must cover that (review M1; bench test T9 < 5 %)."""

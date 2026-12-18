@@ -191,3 +191,12 @@ def test_a_sighting_lives_as_long_as_the_nodes_fusion_uses_it_by_default() -> No
     # swarm-orchestrator swarm/scenarios/landing_pads/fusion.py max_age_s and swarm/apps/reports.py DEFAULT_TTL_S.
     assert make_config().reports.ttl_s == 60
     assert make_config(reports={"ttl_s": 20}).reports.ttl_s == 20
+
+
+def test_the_minimum_height_is_off_by_default_and_checked_when_given() -> None:
+    assert make_config().reports.min_height_m is None
+    assert make_config(reports={"min_height_m": 10}).reports.min_height_m == 10.0
+    assert make_config(reports={"min_height_m": 0}).reports.min_height_m == 0.0  # on: a negative height is refused
+    for bad in (-1, 501, "10", True):
+        with pytest.raises(ConfigError, match="min_height_m"):
+            make_config(reports={"min_height_m": bad})

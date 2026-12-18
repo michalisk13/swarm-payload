@@ -206,6 +206,11 @@ class ReportsConfig:
     max_retry_s: float = 15.0
     # Where the camera sees its own airframe: detections there are not reported. Empty (the default): no mask.
     airframe_mask: tuple[MaskRegion, ...] = ()
+    # No sighting is published while the node's pose at the capture time is below this height above home
+    # (GET /api/v2/pose `position.alt_rel_home_m`): on the ground before take-off and after landing, low in the
+    # climb. None (the default): off. Only publishing: detection, video out, the detection log and the guidance
+    # stream do not look at it, so a bench test still shows every detection.
+    min_height_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -557,7 +562,9 @@ def _reports(s: _Section) -> ReportsConfig:
         max_age_s=s.num("max_age_s", 5.0, 0.5, 60.0),
         max_retry_s=s.num("max_retry_s", 15.0, 1.0, 255.0),
         airframe_mask=_airframe_mask(s),
+        min_height_m=None if s.data.get("min_height_m") is None else float(s.num("min_height_m", 0.0, 0.0, 500.0)),
     )
+    s.used.add("min_height_m")
     s.done()
     return out
 

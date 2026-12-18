@@ -93,6 +93,11 @@ reports:
   pose_wait_ms: 300                    # >= one node attitude period (200 ms at 5 Hz) + link latency - 60 ms
   max_age_s: 5
   max_retry_s: 15
+  # Nothing is published while the node's pose is below this height above home (on the ground before take-off
+  # and after landing, low in the climb): counted skipped:below-min-height. Default: off. Detection, video
+  # out, the detection log and the guidance stream are not affected. 2026-12-18: the home mat's red disc was
+  # published at 84-92 % before take-off.
+  # min_height_m: 10
   # Where this camera sees the drone itself: a detection whose box centre lies in a region is not reported
   # (counted ignored:airframe; drawn dimmed on video out). rect: [x0, y0, x1, y1] as fractions of the picture,
   # 0 0 top left. Optional per region: pitch_min_deg / pitch_max_deg (the region applies only while the

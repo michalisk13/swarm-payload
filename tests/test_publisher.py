@@ -88,6 +88,56 @@ def test_pose_unavailable_skips_and_counts(node: ScriptedNode) -> None:
     assert health.counters["skipped:pose-unavailable:after-history"] == 1
 
 
+def pose_at_height(height: object) -> tuple[int, dict[str, object], dict[str, str]]:
+    return 200, {"position": {"valid": True, "lat": -35.0, "lon": 149.0, "alt_rel_home_m": height},
+                 "attitude": {"valid": True}}, {}
+
+
+def test_nothing_is_published_from_below_the_minimum_height_and_publishing_starts_above_it(
+        node: ScriptedNode) -> None:
+    """2026-12-18: the home mat's red disc was published at 84-92 % with the drone standing on it, 29 s and 69 s
+    before take-off, and opened the mission's decision window."""
+    clock = FakeClock()
+    pub, health = make(node, clock, min_height_m=5.0)
+    node.script("GET", POSE, *[pose_at_height(0.4)] * 3, pose_at_height(4.99))
+    for _ in range(80):  # 8 s on the mat, a sighting in every picture
+        offer(pub, clock)
+        pub.step()
+        clock.advance(0.1)
+    assert not node.calls("POST", REPORTS)
+    assert health.counters["skipped:below-min-height"] == 4  # one lookup per min_interval_s (2 s), not per picture
+    assert len(node.calls("GET", POSE)) == 4
+    node.defaults[("GET", POSE)] = pose_at_height(5.0)  # the bound itself is high enough
+    clock.advance(2.0)
+    offer(pub, clock)
+    clock.advance(0.3)
+    drain(pub, clock, 0.3)
+    assert len(node.calls("POST", REPORTS)) == 1 and health.counters["accepted"] == 1
+
+
+@pytest.mark.parametrize("height", [None, "12", True, float("nan")])
+def test_a_pose_without_a_usable_height_is_not_high_enough(node: ScriptedNode, height: object) -> None:
+    clock = FakeClock()
+    pub, health = make(node, clock, min_height_m=5.0)
+    answer = pose_at_height(height)
+    if height is None:
+        del answer[1]["position"]["alt_rel_home_m"]  # type: ignore[attr-defined]
+    node.defaults[("GET", POSE)] = answer
+    offer(pub, clock)
+    clock.advance(0.3)
+    drain(pub, clock, 0.5)
+    assert not node.calls("POST", REPORTS) and health.counters["skipped:height-unknown"] == 1
+
+
+def test_without_a_minimum_height_the_pose_needs_no_height(node: ScriptedNode) -> None:
+    clock = FakeClock()
+    pub, health = make(node, clock)  # the default: off; the fixture's pose carries no height at all
+    offer(pub, clock)
+    clock.advance(0.3)
+    drain(pub, clock, 0.3)
+    assert len(node.calls("POST", REPORTS)) == 1 and health.counters["skipped:below-min-height"] == 0
+
+
 def test_no_lease_503_is_retried_after_retry_after_with_the_same_key(node: ScriptedNode) -> None:
     clock = FakeClock()
     pub, health = make(node, clock)
