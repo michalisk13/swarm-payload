@@ -87,7 +87,10 @@ def test_a_camera_that_restarts_its_clock_starts_again() -> None:
     assert clock.steps == 1 and out[0] is None and out[-1] == pytest.approx(START + 9000 + 40 * 39)
 
 
-def late_run(lag_ms: float, frames: int, at: int = 300, n: int = 420) -> tuple[StreamClock, list[tuple[float, float]], list[float | None]]:
+Run = tuple[StreamClock, list[tuple[float, float]], list[float | None]]
+
+
+def late_run(lag_ms: float, frames: int, at: int = 300, n: int = 420) -> Run:
     """Regular frames; `frames` of them from index `at` arrive `lag_ms` late (a stall or a decoder's backlog)."""
     series = [(40.0 * i, START + 40.0 * i + (lag_ms if at <= i < at + frames else 0.0)) for i in range(n)]
     clock = StreamClock(25)
@@ -115,7 +118,8 @@ def test_a_backlog_flushed_at_once_is_timed_by_its_stream_timestamps() -> None:
     clock = StreamClock(25)
     out = run(clock, frames)
     assert clock.steps == 0
-    assert all(t is not None and abs(t - (START + pts)) < 2.0 for (pts, _), t in zip(frames[300:420], out[300:], strict=True))
+    pairs = zip(frames[300:420], out[300:], strict=True)
+    assert all(t is not None and abs(t - (START + pts)) < 2.0 for (pts, _), t in pairs)
 
 
 def test_a_lag_that_does_not_end_is_in_the_end_a_new_offset_and_the_frames_in_between_are_not_mis_timed() -> None:
@@ -123,13 +127,15 @@ def test_a_lag_that_does_not_end_is_in_the_end_a_new_offset_and_the_frames_in_be
     assert clock.steps == 1
     # The first LAG_FRAMES are timed true; then the lag is taken for the new offset (it cannot be told from one) and
     # the frames after it are timed by it, 500 ms behind, after the 24 that are not timed at all.
-    assert all(t is not None and abs(t - (START + pts)) < 2.0 for (pts, _), t in zip(series[300:399], out[300:399], strict=True))
+    pairs = zip(series[300:399], out[300:399], strict=True)
+    assert all(t is not None and abs(t - (START + pts)) < 2.0 for (pts, _), t in pairs)
     assert out[400:400 + MIN_FRAMES - 1].count(None) >= MIN_FRAMES - 1 - STEP_FRAMES
 
 
 def test_a_timestamp_wrap_or_reset_is_not_stamped_from_the_old_offset() -> None:
     clock = StreamClock(25)
-    frames = jittered(100) + [(40.0 * i, START + 40.0 * (100 + i)) for i in range(60)]  # the timestamps start again at 0
+    # the timestamps start again at 0
+    frames = jittered(100) + [(40.0 * i, START + 40.0 * (100 + i)) for i in range(60)]
     out = run(clock, frames)
     assert clock.bad_timestamps >= 1 and clock.steps >= 1
     assert out[100:100 + MIN_FRAMES - 1] == [None] * (MIN_FRAMES - 1)

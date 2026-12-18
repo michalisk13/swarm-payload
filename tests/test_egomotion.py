@@ -109,3 +109,19 @@ def test_the_airframe_fixed_to_the_camera_does_not_outvote_a_featureless_backgro
     right = masked(b)
     assert wrong is not None and wrong.h is not None and abs(apply_h(wrong.h, 800, 300)[0] - 800) < 5  # "no motion"
     assert right is None or right.h is None or abs(apply_h(right.h, 800, 300)[0] - 830) < 3  # never the leg's vote
+
+
+def test_a_measure_that_has_used_its_budget_is_abandoned_between_stages_and_counted() -> None:
+    """The Pi's p99 is 8 ms and its worst 41 ms: a frame that overruns gives no result (the tracks widen), not a
+    late one. A fake clock that moves 30 ms a reading against a 25 ms budget."""
+    ticks = iter(range(0, 10_000, 30))
+    a = scene()
+    b, _ = warp(a, 12, -7, 0)
+    ego = EgoMotion(budget_ms=25.0, clock=lambda: next(ticks) / 1e3)
+    assert ego(a) is None
+    result = ego(b)
+    assert result is not None and result.h is None and result.overrun and ego.overruns >= 1
+    free = EgoMotion(budget_ms=0.0)
+    free(a)
+    done = free(b)
+    assert done is not None and done.h is not None and not done.overrun  # no budget: as before

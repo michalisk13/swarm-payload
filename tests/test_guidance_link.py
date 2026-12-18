@@ -612,3 +612,30 @@ def test_pixels_through_a_turn_a_missed_stretch_and_a_blind_spell_keep_the_lock_
         assert rig.counter("track-lost") == 0
     finally:
         rig.end()
+
+
+def test_an_overrunning_motion_measure_is_counted_and_gives_a_result_without_a_matrix(server: FakeWsServer,
+                                                                                  rig: Rig) -> None:
+    pytest.importorskip("cv2")
+    from swarm_payload.egomotion import EgoResult  # noqa: PLC0415
+
+    class Slow:
+        def __call__(self, image: Any, exclude: Any) -> EgoResult:
+            return EgoResult(None, overrun=True)
+
+        def reset(self) -> None:
+            pass
+
+    rig.link._ego = Slow()  # type: ignore[assignment]
+    session = _Ref([], "t", (0, 0, 1, 1))
+    session.exclude_box = lambda w: None  # type: ignore[attr-defined]
+    result = rig.link._measure_ego(replace(frame(1), image=_picture(None)), session)  # type: ignore[arg-type]
+    assert result is not None and result.h is None and rig.counter("ego-motion-overrun") == 1
+    assert rig.cfg.guidance.opencv_threads == 1
+
+
+def test_the_link_sets_opencv_to_the_configured_thread_count(server: FakeWsServer) -> None:
+    cv2 = pytest.importorskip("cv2")
+    cv2.setNumThreads(4)
+    Rig(server)  # builds the link: default opencv_threads is 1
+    assert cv2.getNumThreads() == 1

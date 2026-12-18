@@ -173,7 +173,7 @@ def test_a_detection_inside_the_concealment_does_not_excuse_it() -> None:
 
 
 def test_no_detection_anywhere_in_the_real_concealment_excuses_it() -> None:
-    """Review 3: from frame 634 of the real spell most boxes hold under 0.5 concealment blocks (the picture is still grey
+    """Review 3, frame 634 of the real spell most boxes hold under 0.5 concealment blocks (the picture is still grey
     noise), so any detection, a false one too, cancelled the flag. Real crops of frames 634 to 674 (tests/fixtures,
     128 px, the ones with most colour and least concealment of each frame): a box of 32 px and more anywhere in them
     is not seen. The target pad on mid-grey fixtures still are (above); over whole frames 624..674 and 160 000 boxes

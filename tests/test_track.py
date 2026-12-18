@@ -243,4 +243,4 @@ def test_a_scene_whose_motion_is_never_measured_keeps_learning_the_velocity_from
         track.take(P("red", 0.2 + 0.01 * i, 0.5, i * PERIOD_NS), None)
     for i in range(30, 34):  # four frames without a detection, the matrix still failing
         track.coast(i * PERIOD_NS, None, width)
-    assert track.position[0] == pytest.approx(0.2 + 0.01 * 33, abs=0.008)  # HEAD: held at the last detection, 0.04 behind
+    assert track.position[0] == pytest.approx(0.2 + 0.01 * 33, abs=0.008)  # HEAD: 0.04 behind

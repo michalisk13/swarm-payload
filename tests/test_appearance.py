@@ -186,7 +186,7 @@ def test_a_sliver_of_the_picture_border_is_not_compared() -> None:
 
 
 def test_a_box_sliding_off_the_target_pad_by_a_pixel_a_frame_does_not_walk_the_template_with_it() -> None:
-    """Review 3: an exact-alignment gate refused a 5 px offset of the target pad, and no anchor let a 1 px/frame slide be
+    """Review 3, an exact-alignment gate refused a 5 px offset of the target pad,, no anchor let a 1 px/frame slide be
     learnt (199 of 199 accepted, then the true target pad matched at 0.16)."""
     target = _pattern(1)
     first = _scene((600, 300), target)

@@ -74,7 +74,8 @@ class StreamClock:
         offset = median(self._offsets)
         recent = [o - offset for o in list(self._offsets)[-STEP_FRAMES:]]
         self.late_ms = max(0.0, self._offsets[-1] - offset)
-        lagged = len(self._offsets) >= LAG_FRAMES and all(o - offset > LATE_MS for o in list(self._offsets)[-LAG_FRAMES:])
+        tail = list(self._offsets)[-LAG_FRAMES:]
+        lagged = len(tail) == LAG_FRAMES and all(o - offset > LATE_MS for o in tail)
         # A step toward earlier arrivals, or a small one toward later, is a clock re-set at once; a large one toward
         # later (over LATE_MS) is a lag until it has lasted LAG_FRAMES.
         level = max(recent) - min(recent) <= 3 * STEP_MS  # a step is a level; a backlog flushing is a ramp down

@@ -125,11 +125,19 @@ class GuidanceLink:
         self._bank: dict[str, Any] = {}  # appearance.Appearance by track id, newest last, a few only
         self._appearance_ok = cfg.guidance.appearance
         self._ego: Any = None  # egomotion.EgoMotion, on the worker's thread; None: off or OpenCV missing
+        if cfg.guidance.ego_motion or cfg.guidance.appearance:
+            try:
+                import cv2  # noqa: PLC0415
+
+                cv2.setNumThreads(cfg.guidance.opencv_threads)  # process-wide: the Pi is shared with the VIO
+            except ImportError:
+                pass
         if cfg.guidance.ego_motion:
             try:
                 from .egomotion import EgoMotion  # noqa: PLC0415
 
                 self._ego = EgoMotion(cfg.guidance.ego_scale, cfg.guidance.ego_max_features,
+                                      budget_ms=cfg.guidance.ego_budget_ms,
                                       masks=(cfg.guidance.ego_mask if cfg.guidance.ego_mask is not None
                                              else tuple(r.rect for r in cfg.reports.airframe_mask)))
             except ImportError:
@@ -433,7 +441,11 @@ class GuidanceLink:
             self._count("ego-motion-error")
             self._ego.reset()
             return EgoResult(None)
-        return EgoResult(None) if result is None else result
+        if result is None:
+            return EgoResult(None)
+        if result.overrun:
+            self._count("ego-motion-overrun")  # abandoned: the tracks widen by the no-matrix variance this frame
+        return result
 
     def _forget_ego(self) -> None:
         if self._ego is not None:

@@ -197,7 +197,9 @@ guidance:
   velocity_horizon_s: 0.3              # the image velocity is believed this long; past it the position is held
   drift_sigma: 0.05                    # frame widths per second of the gate's growth past it
   ego_scale: 0.25                      # picture scale of the motion measure: 0.25 with 100 features, 4 to 5 ms (laptop core); 0.4 / 200 is 8 to 11 ms, p95 error 1.7 px vs 2.0
-  ego_max_features: 100
+  ego_max_features: 100                # Pi 5, measured on drone 1's bench (2026-12-18, 696 frames): 0.25 / 100 median 6.25 ms, p99 8.0, max 41 (4 threads; 8.2 single); 0.4 / 200 9.8 ms (16.0 single)
+  ego_budget_ms: 25                    # a motion measure that used this much between two stages gives no result for the frame (counted ego-motion-overrun)
+  opencv_threads: 1                    # cv2.setNumThreads at start: the app shares the Pi with the VIO and the node
   # ego_mask: [[0.0, 0.83, 0.31, 1.0]]  # regions kept out of the motion measure's features (the airframe); default: reports.airframe_mask.
   #                                      Drone 1's zone is NOT agreed yet (open on the orchestrator's fix/ray-gate-and-decision): none is set here.
   ego_motion: true                     # the camera's own motion from the picture carries a track through a turn

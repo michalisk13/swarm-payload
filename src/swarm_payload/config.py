@@ -120,8 +120,8 @@ class BlindConfig:
     # (streamhealth.blind_unless_seen): ground of exactly the decoder's grey flags the picture, a target on it is seen.
     seen_max_mid: float = 0.5
     # ... and holds real colour: this share of its pixels differ by this much between their channels (the concealment is
-    # colourless; real spell: 0.28 at most over every box of 24 px and more of frames 624..674 (the airframe's red leg), a
-    # target pad box 1.0).
+    # colourless; real spell: 0.28 at most over every box of 24 px and more of frames 624..674, the airframe's red leg;
+    # a target pad box 1.0).
     seen_chroma: int = 50
     seen_chroma_share: float = 0.4
 
@@ -383,12 +383,18 @@ class GuidanceConfig:
     # OpenCV is there; frames without pixels (the synthetic source) have none.
     ego_motion: bool = True
     # The picture is reduced to this before its motion is measured (cost ~ scale^2): 0.25 with 100 features measured
-    # 4.3 to 5.3 ms median on a laptop core, p95 error 2.0 px against 1.7 at 0.4 / 200 (8 to 11 ms).
+    # 4.3 to 5.3 ms median on a laptop core, 6.25 ms on the Pi 5 (measured on drone 1's bench, 4 threads; 8.2 ms with
+    # one), p95 error 2.0 px against 1.7 at 0.4 / 200 (8 to 11 ms laptop, 9.8 Pi 5 with 4 threads, 16.0 with one).
     ego_scale: float = 0.25
     ego_max_features: int = 100
     # Regions (fractions x0, y0, x1, y1) kept out of the motion measure's features: the airframe, which does not move
     # with the background. None: the regions of `reports.airframe_mask`. Drone 1's zone is not agreed yet.
     ego_mask: tuple[tuple[float, float, float, float], ...] | None = None
+    # A measure that has used this much between two of its stages gives no result for the frame (counted): a call
+    # cannot be cut short, so one slow stage costs its own time and the rest is not spent. Pi 5: p99 8 ms, max 41.
+    ego_budget_ms: float = 25.0
+    # OpenCV's thread count for the whole process (cv2.setNumThreads): the app shares the Pi with the VIO and the node.
+    opencv_threads: int = 1
     # Identity by appearance (appearance.py): a grey template of the followed target, compared with candidates;
     # a re-acquisition needs `reacquire_min_similarity`; and where the detector gave nothing, the template is
     # looked for near the expected place for at most `bridge_s` seconds (0: never).
@@ -932,6 +938,8 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         ego_scale=float(s.num("ego_scale", GuidanceConfig.ego_scale, 0.1, 1.0)),
         ego_max_features=s.num("ego_max_features", GuidanceConfig.ego_max_features, 30, 1000, integer=True),
         ego_mask=_rects(s._get("ego_mask"), f"{s.where}.ego_mask"),
+        ego_budget_ms=float(s.num("ego_budget_ms", GuidanceConfig.ego_budget_ms, 0.0, 200.0)),
+        opencv_threads=s.num("opencv_threads", GuidanceConfig.opencv_threads, 1, 16, integer=True),
         appearance=s.flag("appearance", GuidanceConfig.appearance),
         reacquire_min_similarity=float(s.num("reacquire_min_similarity", GuidanceConfig.reacquire_min_similarity,
                                              -1.0, 1.0)),

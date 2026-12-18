@@ -32,7 +32,9 @@ def to_grey(image: Any) -> Any:
 ROTATIONS_DEG = (10.0, 20.0, 30.0, 45.0, 60.0)  # tried both ways besides 0; a yaw of the drone turns the target pad
 MIN_VISIBLE_AREA = 0.3  # a border-cut box is compared only when it shows this share of the target's full box
 ROTATED_SHIFT = 0.05  # the turned template is searched this close around the box only (a wider search finds strangers)
-ROTATION_PENALTY = 0.2  # a turned match must beat the others by this: smooth ground matches a small turned crop (median 0.32, p99 0.52, max 0.55 on strangers of the real frames), the turned target pad 0.90..0.94
+# A turned match must beat the others by this: smooth ground matches a small turned crop (strangers of the real frames:
+# median 0.32, p99 0.52, max 0.55), the real target pad turned 0.90..0.94.
+ROTATION_PENALTY = 0.2
 ROTATION_SPAN_DEG = 8.0  # with a known rotation: that and this much either side
 
 
@@ -76,7 +78,7 @@ class Appearance:
     @staticmethod
     def _score(image: Any, template: Any) -> tuple[float, tuple[int, int]]:
         _, best, _, at = cv2.minMaxLoc(cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED))
-        return (float(best) if np.isfinite(best) else 0.0), at
+        return (float(best) if np.isfinite(best) else 0.0), (int(at[0]), int(at[1]))
 
     def update(self, grey: Any, box: Box, alpha: float, min_similarity: float | None = None,
                shift: float = 0.15) -> bool:
@@ -161,7 +163,8 @@ class Appearance:
         k = max(tw, th) / max(1.0, *expected)
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         half = max(bw, bh, *expected) * (0.5 + ROTATED_SHIFT) + 2
-        rx0, ry0, rx1, ry1 = max(0, int(cx - half)), max(0, int(cy - half)), min(w, int(cx + half)), min(h, int(cy + half))
+        rx0, ry0 = max(0, int(cx - half)), max(0, int(cy - half))
+        rx1, ry1 = min(w, int(cx + half)), min(h, int(cy + half))
         if rx1 - rx0 < MIN_SIDE_PX or ry1 - ry0 < MIN_SIDE_PX:
             return best
         region = cv2.resize(grey[ry0:ry1, rx0:rx1], None, fx=k, fy=k, interpolation=cv2.INTER_AREA).astype(np.float32)
