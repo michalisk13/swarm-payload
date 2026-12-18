@@ -272,12 +272,17 @@ class GuidanceLink:
             self._count("dropped:no-camera-model")
             return
         grey, bridged = self._grey(frame), None
+        # The camera's motion since the previous frame the session took is measured first, because the template is
+        # looked for where the target is *now* (the track's place moved through it), not where it was. A frame
+        # dropped below was nevertheless the one it was measured from, so the chain restarts there.
+        ego = self._measure_ego(frame, session)
         if grey is not None:
-            kept, bridged = self._bridge(session, frame, grey, kept)
+            kept, bridged = self._bridge(session, frame, grey, kept, ego)
         try:
             obs = observe(frame, kept, camera, self.cfg.reports.subjects, self.cfg.camera.capture_sigma_us)
         except ValueError:
             self._count("dropped:unmappable")
+            self._forget_ego()
             return
         if grey is not None:
             obs = self._compare(obs, session, grey, bridged)
@@ -285,12 +290,12 @@ class GuidanceLink:
             publish, pitch = self.stamp(frame.capture_mono_ns)
             if not publish:  # the gimbal moved since the frame: its angles belong to no pitch we can state
                 self._count("dropped:gimbal-pitch-unknown")
+                self._forget_ego()
                 return
             if pitch is not None:
                 obs = replace(obs, camera_pitch_deg=pitch)
-        # Last before the session: the camera's motion is measured from the previous frame the session took, so a
-        # frame dropped above must not be the one it was measured from.
-        obs = self._with_ego(obs, frame, session)
+        if ego is not None:
+            obs = replace(obs, ego=ego, frame_width=frame.width)
         now = self.now_ns()
         sent = self._send(conn, session.on_frame(obs, now))
         if grey is not None:
@@ -320,8 +325,8 @@ class GuidanceLink:
                 return self._bank[track_id]
         return None
 
-    def _bridge(self, session: Session, frame: Frame, grey: Any,
-                kept: list[Detection]) -> tuple[list[Detection], Detection | None]:
+    def _bridge(self, session: Session, frame: Frame, grey: Any, kept: list[Detection],
+                ego: Any = None) -> tuple[list[Detection], Detection | None]:
         """Where the detector gave nothing for the locked target, the template is looked for near the expected place
         (at most `bridge_s` since the last detection): a find is a detection of lesser weight (`visual`)."""
         g = self.cfg.guidance
@@ -330,6 +335,10 @@ class GuidanceLink:
         if expected is None or ref is None:
             return kept, None
         subject, cx, cy, w, h = expected
+        if ego is not None and ego.h is not None:
+            from .egomotion import apply_h  # noqa: PLC0415
+
+            cx, cy = apply_h(ego.h, cx, cy)  # the track's place is that of the last frame: it moves with the picture
         labels = [label for label, mapped in self.cfg.reports.subjects.items() if mapped == subject]
         if not labels or any(d.label in labels and abs((d.x_min + d.x_max) / 2 - cx) < max(w, h)
                              and abs((d.y_min + d.y_max) / 2 - cy) < max(w, h) for d in kept):
@@ -373,25 +382,38 @@ class GuidanceLink:
                 mine.update(grey, taken.box_px, alpha, g.reacquire_min_similarity)
             else:
                 self._bank[track.id] = Appearance(grey, taken.box_px)
+            # The oldest goes, except the ones a track in play is compared with: the lost lock's template while
+            # its prior is alive must outlast the newer ones a flurry of false tracks makes.
+            keep = set(session.reference_ids())
             while len(self._bank) > MAX_TEMPLATES:
-                self._bank.pop(next(iter(self._bank)))
+                oldest = next((k for k in self._bank if k not in keep), None)
+                if oldest is None:
+                    break
+                self._bank.pop(oldest)
             return
         if not mine.update(grey, taken.box_px, alpha, g.reacquire_min_similarity):
             self._count("template-update-refused")  # looks nothing like the target: not learnt, whoever took it
 
-    def _with_ego(self, obs: Observation, frame: Frame, session: Session) -> Observation:
+    def _measure_ego(self, frame: Frame, session: Session) -> Any:
         """The camera's motion since the previous frame this worker saw, from the picture. A frame without pixels
-        has none; a failure of the measure is counted and means no result, never a guess."""
+        has none; a failure of the measure is counted and, like the first frame after a restart of the chain, is a
+        result without a matrix: the tracks then widen by the no-matrix variance instead of staying as they were."""
+        from .egomotion import EgoResult  # noqa: PLC0415
+
         image = frame.image
         if self._ego is None or getattr(image, "ndim", 0) < 2:
-            return obs
+            return None
         try:
             result = self._ego(image, session.exclude_box(frame.width))
         except Exception:  # OpenCV raises its own error types: a frame it cannot use is no result
             self._count("ego-motion-error")
             self._ego.reset()
-            return obs
-        return obs if result is None else replace(obs, ego=result, frame_width=frame.width)
+            return EgoResult(None)
+        return EgoResult(None) if result is None else result
+
+    def _forget_ego(self) -> None:
+        if self._ego is not None:
+            self._ego.reset()
 
     def _send(self, conn: WsConnection, messages: list[Message]) -> bool:
         sent = False

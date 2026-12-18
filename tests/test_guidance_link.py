@@ -9,6 +9,7 @@ import itertools
 import socket
 import threading
 import time
+from types import SimpleNamespace
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -412,3 +413,74 @@ def test_the_template_carries_the_lock_over_a_frame_the_detector_missed_and_only
     rig.show(image=_picture(None))
     wait_for(lambda: len(conn.messages("measurement")) == before + 2)
     assert conn.messages("measurement")[-1]["visible"] is False and rig.counter("bridge-found") == 1
+
+
+class _Ref:
+    """The session as the appearance code sees it: which tracks are compared with, and what was just taken."""
+
+    def __init__(self, ids: list[str], track_id: str, box: tuple[float, float, float, float],
+                 expected: tuple[str, float, float, float, float] | None = None) -> None:
+        self.ids, self.track = ids, SimpleNamespace(id=track_id, parent=None)
+        self.taken = SimpleNamespace(visual=False, box_px=box)
+        self.expected = expected
+
+    def reference_ids(self) -> list[str]:
+        return self.ids
+
+    def expected_px(self, *_: Any) -> tuple[str, float, float, float, float] | None:
+        return self.expected
+
+
+def test_the_lost_locks_template_outlives_the_newer_ones_while_its_prior_is_alive(server: FakeWsServer,
+                                                                               rig: Rig) -> None:
+    """Review 2: the bank dropped the oldest template, which was the lost lock's, after six newer tracks."""
+    pytest.importorskip("cv2")
+    grey = _picture((640, 360))[:, :, 0]
+    box = (600.0, 320.0, 680.0, 400.0)
+    rig.link._learn(_Ref(["lost-lock"], "lost-lock", box), grey)  # type: ignore[arg-type]
+    for i in range(8):
+        rig.link._learn(_Ref(["lost-lock"], f"false-{i}", box), grey)  # type: ignore[arg-type]
+    assert "lost-lock" in rig.link._bank and len(rig.link._bank) == 6
+
+
+def test_the_template_is_looked_for_where_the_picture_moved_the_target_not_where_it_was(server: FakeWsServer,
+                                                                                    rig: Rig) -> None:
+    """Review 2: the bridge searched at the track's place of the last frame; a turn of 100 px put the target outside
+    its 0.75 box radius."""
+    pytest.importorskip("cv2")
+    from swarm_payload.egomotion import EgoResult  # noqa: PLC0415
+
+    rig.link._learn(_Ref(["t"], "t", (600.0, 320.0, 680.0, 400.0)), _picture((640, 360))[:, :, 0])  # type: ignore[arg-type]
+    moved = _picture((740, 360))  # the camera turned: the target pad is 100 px to the right
+    grey = moved[:, :, 0]
+    session = _Ref(["t"], "t", (0, 0, 1, 1), ("red", 640.0, 360.0, 80.0, 80.0))
+    frame_now = replace(frame(1), width=1280, height=720)
+    shift = EgoResult((1.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), 50, 40)
+    _, without = rig.link._bridge(session, frame_now, grey, [])  # type: ignore[arg-type]
+    _, with_ego = rig.link._bridge(session, frame_now, grey, [], shift)  # type: ignore[arg-type]
+    assert without is None and with_ego is not None
+    assert abs((with_ego.x_min + with_ego.x_max) / 2 - 740) < 3
+
+
+def test_the_first_frame_and_a_failed_measure_give_a_result_without_a_matrix_so_tracks_widen(
+        server: FakeWsServer, rig: Rig) -> None:
+    pytest.importorskip("cv2")
+
+    class NoResult:
+        def __call__(self, image: Any, exclude: Any) -> None:
+            return None
+
+        def reset(self) -> None:
+            pass
+
+    class Raises(NoResult):
+        def __call__(self, image: Any, exclude: Any) -> None:
+            raise RuntimeError("cv2.error")
+
+    session = Session_stub = _Ref([], "t", (0, 0, 1, 1))
+    session.exclude_box = lambda w: None  # type: ignore[attr-defined]
+    image = _picture(None)
+    for ego in (NoResult(), Raises()):
+        rig.link._ego = ego  # type: ignore[assignment]
+        result = rig.link._measure_ego(replace(frame(1), image=image), Session_stub)  # type: ignore[arg-type]
+        assert result is not None and result.h is None
