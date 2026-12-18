@@ -16,6 +16,10 @@ TimeoutStopSec=20
 KillMode=mixed
 StateDirectory=swarm-camera
 StateDirectoryMode=0755
+# The pre-roll ring (record_camera.py RING): /run is a tmpfs, so the seconds before an arm stay in memory, never on
+# the SD card; counted in MemoryMax (at most 64 MB). Emptied by systemd when the service stops.
+RuntimeDirectory=swarm-camera-recorder
+RuntimeDirectoryMode=0755
 UMask=0022
 # The last in line for every resource (README "CPU budget").
 Slice=swarm-apps.slice

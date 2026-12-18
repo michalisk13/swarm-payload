@@ -3,26 +3,39 @@
 swarm-camera-recorder.service (deploy/install-recorder.sh); the AI app and the flight software do not know of it.
 Standard library only: the system's python3 runs it.
 
+Only around flights (owner, 2026-12-18; before, every minute the Pi was on went to the SD card): from arming until
+POST_S seconds after disarming, read from the node's health page every TICK_S. A disarm and a new arm within POST_S
+continue the same recording. The PRE_S seconds before the arm come from a ring in memory (RING, a tmpfs: never the
+SD card) that holds the last segments of the stream while the drone waits; at the arm they are moved into the
+recording as <k> 000. Not in memory (the RING not a tmpfs) or PRE_S 0: no ring, nothing before the arm.
+Armed not known (the node does not answer or does not hear the flight controller): it records, for at most UNKNOWN_S
+from the moment it stopped knowing (longer than one battery: a flight that began or went on while the node was down
+is kept whole), and says so when it gives up; at start-up, before the node answers, the same.
+
   OUT/<UTC start>-<n>/video-<k>-00000.mkv ...  one file a minute: a power cut costs the last seconds only
   OUT/<UTC start>-<n>/pictures-<k>.txt        one line per picture: its arrival on the Pi (third column / 90000 is unix
                                               seconds). Capture is earlier by the camera's delay (camera.latency_ms)
   OUT/<UTC start>-<n>/clock.log               clock time, seconds since boot, free MB, armed (1, 0, ?=not known), every
                                               5 s: a Pi has no clock battery, so the wall clock may jump when the GPS
                                               time arrives
-<k> counts the times the stream was opened.
+<k> counts the times the stream was opened (000: the pre-roll from memory, when there is one).
+  OUT/recorder-clock.log                       every tick, also while waiting: the clock.log columns and the state
+                                              (waiting, recording, full); over 1 MB it becomes recorder-clock.log.1
 
 Space. Under CLEAN_FREE_MB it deletes, oldest first and only until there is room again: bench recordings (the
 newest KEEP stay), then flights that have the file COPIED (deploy/pull-recordings.sh writes it after comparing every
 file). A flight without a checked copy is never deleted, and whatever is not surely a bench recording counts as a
 flight. Under MIN_FREE_MB it stops writing and waits: the flight software needs the disk.
 
-From the environment: URL, OUT, MIN_FREE_MB, CLEAN_FREE_MB, KEEP, SEGMENT_S, TICK_S, NODE (the node's health page).
+From the environment: URL, OUT, MIN_FREE_MB, CLEAN_FREE_MB, KEEP, SEGMENT_S, TICK_S, NODE (the node's health page),
+PRE_S (30), POST_S (30), UNKNOWN_S (1800), RING (/run/swarm-camera-recorder).
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import select
@@ -40,6 +53,10 @@ NAME = re.compile(r"\d{8}T\d{6}Z-\d+")
 STOP_S = 5.0  # for ffmpeg to close its file
 BENCH_GAP_S = 20.0  # too short to arm, fly, land and disarm without one reading
 BENCH_START_S = 180.0  # the node may still be starting when the recorder already runs
+RING_SEGMENT_S = 5  # the ring's pieces: what it drops at a time (cut at the camera's keyframes, so at least this)
+RING_MAX_MB = 64  # whatever the pieces' length: memory counts against the unit's MemoryMax (200M)
+RING_NAME = re.compile(r"ring-(\d+)-(\d+)\.(mkv|txt)")
+LOG_MAX_BYTES = 1_000_000
 
 
 def say(text: str) -> None:
@@ -75,13 +92,33 @@ class Settings:
     keep: int = 3
     segment_s: int = 60
     tick_s: float = 5.0
+    pre_s: float = 30.0
+    post_s: float = 30.0
+    unknown_s: float = 1800.0
+    ring: Path = Path("/run/swarm-camera-recorder")
 
     @staticmethod
     def from_environment() -> Settings:
         get = os.environ.get
         return Settings(Path(get("OUT", "/var/lib/swarm-camera")), get("URL", Settings.url), get("NODE", Settings.node),
                         int(get("MIN_FREE_MB", "2000")), int(get("CLEAN_FREE_MB", "3000")), int(get("KEEP", "3")),
-                        int(get("SEGMENT_S", "60")), float(get("TICK_S", "5")))
+                        int(get("SEGMENT_S", "60")), float(get("TICK_S", "5")), float(get("PRE_S", "30")),
+                        float(get("POST_S", "30")), float(get("UNKNOWN_S", "1800")),
+                        Path(get("RING", str(Settings.ring))))
+
+
+def in_memory(path: Path) -> bool:
+    """The file system holding path is a tmpfs or ramfs: what is written there never reaches the SD card."""
+    try:
+        target, best, kind = path.resolve(strict=True), "", ""
+        for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+            fields = line.split()
+            point, fstype = fields[4].replace("\\040", " "), fields[fields.index("-") + 1]
+            if (target == Path(point) or Path(point) in target.parents) and len(point) >= len(best):
+                best, kind = point, fstype
+    except (OSError, ValueError, IndexError):
+        return False
+    return kind in ("tmpfs", "ramfs")
 
 
 def is_bench(clock_log: Path) -> bool:
@@ -107,12 +144,17 @@ def is_bench(clock_log: Path) -> bool:
 class Recorder:
     settings: Settings
     stopping: Stop = field(default_factory=Stop)
-    directory: Path = Path()
-    ffmpeg: subprocess.Popen[bytes] | None = None
+    directory: Path | None = None  # the recording in progress; None: waiting for an arm
+    ffmpeg: subprocess.Popen[bytes] | None = None  # into the directory, or into the ring while waiting
     syncing: subprocess.Popen[bytes] | None = None
     opened: int = 0
+    ring_opened: int = 0
+    ring_ok: bool = False
     full: bool = False
     last_problem: str | None = None
+    until: float = 0.0  # monotonic: the recording ends here unless the drone is armed (or not known) again
+    unknown_since: float | None = None  # monotonic: since when armed has not been known; None: known now
+    gave_up: bool = False
 
     def free_mb(self) -> int | None:
         try:
@@ -169,16 +211,69 @@ class Recorder:
                 say(f"deleted the {what} {directory.name}")
 
     def start(self) -> None:
+        assert self.directory is not None
         names = self.directory / f"video-{self.opened:03d}-%05d.mkv", self.directory / f"pictures-{self.opened:03d}.txt"
         self.opened += 1
+        self.launch(["-segment_time", str(self.settings.segment_s), "-segment_format", "matroska",
+                     "-reset_timestamps", "1", str(names[0]),
+                     "-map", "0:v:0", "-c", "copy", "-copyts", "-f", "framecrc", "-flush_packets", "1", str(names[1])])
+
+    def start_ring(self) -> None:
+        """The same stream into memory, in RING_SEGMENT_S pieces: the picture list in pieces too, so that what is
+        dropped goes with its pictures (the segment muxer cuts both at the same keyframe)."""
+        stem = self.settings.ring / f"ring-{self.ring_opened:03d}-%05d"
+        self.ring_opened += 1
+        self.launch(["-segment_time", str(RING_SEGMENT_S), "-segment_format", "matroska", "-reset_timestamps", "1",
+                     f"{stem}.mkv", "-map", "0:v:0", "-c", "copy", "-copyts", "-f", "segment",
+                     "-segment_time", str(RING_SEGMENT_S), "-segment_format", "framecrc", f"{stem}.txt"])
+
+    def launch(self, outputs: list[str]) -> None:
         # -copyts with the wall clock: the picture list carries each picture's arrival, not a time from zero.
         self.ffmpeg = subprocess.Popen(
             ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-rtsp_transport", "tcp",
              "-timeout", "5000000", "-use_wallclock_as_timestamps", "1", "-i", self.settings.url,
-             "-map", "0:v:0", "-c", "copy", "-copyts", "-f", "segment", "-segment_time", str(self.settings.segment_s),
-             "-segment_format", "matroska", "-reset_timestamps", "1", str(names[0]),
-             "-map", "0:v:0", "-c", "copy", "-copyts", "-f", "framecrc", "-flush_packets", "1", str(names[1])],
+             "-map", "0:v:0", "-c", "copy", "-copyts", "-f", "segment", *outputs],
             stdin=subprocess.DEVNULL, start_new_session=True)
+
+    def ring_pieces(self) -> list[tuple[Path, Path]]:
+        """The ring's pieces, oldest first: (video, pictures); either file may be missing."""
+        ring = self.settings.ring
+        keys = sorted({(int(m[1]), int(m[2])) for path in ring.iterdir()
+                       if (m := RING_NAME.fullmatch(path.name)) and not path.is_symlink()})
+        return [(ring / f"ring-{a:03d}-{b:05d}.mkv", ring / f"ring-{a:03d}-{b:05d}.txt") for a, b in keys]
+
+    def trim_ring(self) -> None:
+        """Keep enough pieces for PRE_S (the newest, still being written, counts for nothing) and RING_MAX_MB."""
+        pieces = self.ring_pieces()
+        keep = math.ceil(self.settings.pre_s / RING_SEGMENT_S) + 1
+        sizes = [sum(p.stat().st_size for p in (v, t) if p.exists()) for v, t in pieces]
+        for number, (video, pictures) in enumerate(pieces[:-1]):
+            if len(pieces) - number > keep or sum(sizes[number:]) > RING_MAX_MB * 2**20:
+                for path in (video, pictures):
+                    path.unlink(missing_ok=True)
+
+    def take_ring(self) -> int:
+        """Move the ring into the new recording as <k> 000 (ffmpeg stopped first: every piece is closed)."""
+        assert self.directory is not None
+        moved = 0
+        with (self.directory / "pictures-000.txt").open("ab") as listing:
+            for video, pictures in self.ring_pieces():
+                if video.exists() and video.stat().st_size:
+                    shutil.move(video, self.directory / f"video-000-{moved:05d}.mkv")
+                    moved += 1
+                    if pictures.exists():
+                        with pictures.open("rb") as part:
+                            shutil.copyfileobj(part, listing)
+                video.unlink(missing_ok=True)
+                pictures.unlink(missing_ok=True)
+        if not moved:
+            (self.directory / "pictures-000.txt").unlink()
+        return moved
+
+    def clear_ring(self) -> None:
+        for video, pictures in self.ring_pieces():
+            video.unlink(missing_ok=True)
+            pictures.unlink(missing_ok=True)
 
     def stop(self) -> None:
         """ffmpeg closes its file on SIGTERM; one that does not in STOP_S is killed."""
@@ -194,6 +289,7 @@ class Recorder:
         self.ffmpeg = None
 
     def note(self, armed: str) -> None:
+        assert self.directory is not None
         with open("/proc/uptime", encoding="ascii") as uptime, (self.directory / "clock.log").open("a") as log:
             log.write(f"{time.time():.3f} {uptime.read().split()[0]} {self.free_mb()} {armed}\n")
         # To the disk, beside the loop and one at a time: on a busy disk it takes many seconds, and a stop or a full
@@ -206,8 +302,58 @@ class Recorder:
             self.syncing = subprocess.Popen(["sync", "-d", *map(str, newest)], stdin=subprocess.DEVNULL,
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def wanted(self, armed: str, now: float) -> bool:
+        if armed != "?":
+            self.unknown_since, self.gave_up = None, False
+            return armed == "1"
+        if self.unknown_since is None:
+            self.unknown_since = now
+        if now - self.unknown_since < self.settings.unknown_s:
+            return True
+        if not self.gave_up:
+            say(f"armed not known for {self.settings.unknown_s:.0f} s: no longer recording for it; an arm still "
+                "starts a recording")
+            self.gave_up = True
+        return False
+
+    def begin(self) -> None:
+        """A new recording: the ring stopped (its last piece closed), then moved in unless the disk is too full."""
+        self.stop()
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        for number in range(1000):  # also when the clock stands at the same second as before a power cut
+            directory = self.settings.out / f"{stamp}-{number}"
+            try:
+                directory.mkdir()
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("no free directory name")
+        self.directory, self.opened = directory, 0
+        if self.ring_ok and not self.full:
+            moved = self.take_ring()
+            self.opened = 1 if moved else 0
+            say(f"recording into {directory} ({moved} pieces from before, in memory)")
+        else:
+            self.clear_ring()
+            say(f"recording into {directory}")
+
+    def end(self) -> None:
+        self.stop()
+        say(f"not armed for {self.settings.post_s:.0f} s: {self.directory} closed; waiting for an arm")
+        self.directory = None
+
     def tick(self) -> None:
         self.clean()
+        armed = self.armed()
+        now = time.monotonic()
+        if self.wanted(armed, now):
+            self.until = now + self.settings.post_s
+            if self.directory is None:
+                self.begin()
+        elif self.directory is not None and now >= self.until:
+            self.note(armed)
+            self.end()
         free = self.free_mb()
         if free is None or free < self.settings.min_free_mb:
             self.stop()
@@ -220,23 +366,33 @@ class Recorder:
             if self.ffmpeg is not None and (code := self.ffmpeg.poll()) is not None:
                 say(f"the stream ended (ffmpeg exit {code}): trying again")
                 self.ffmpeg = None
-            if self.ffmpeg is None:
+            if self.ffmpeg is None and self.directory is not None:
                 self.start()
-        self.note(self.armed())
+            elif self.ffmpeg is None and self.ring_ok:
+                self.start_ring()
+        if self.directory is None and self.ring_ok:
+            self.trim_ring()
+        if self.directory is not None:
+            self.note(armed)
+        self.log(armed, "full" if self.full else "waiting" if self.directory is None else "recording")
+
+    def log(self, armed: str, state: str) -> None:
+        """Every tick, also while waiting: when nothing was recorded, this says why. Small, never synced."""
+        path = self.settings.out / "recorder-clock.log"
+        with contextlib.suppress(FileNotFoundError):
+            if path.stat().st_size > LOG_MAX_BYTES:
+                path.replace(path.with_name(path.name + ".1"))
+        with open("/proc/uptime", encoding="ascii") as uptime, path.open("a") as log:
+            log.write(f"{time.time():.3f} {uptime.read().split()[0]} {self.free_mb()} {armed} {state}\n")
 
     def run(self) -> None:
-        # A new directory for every start, also when the clock stands at the same second as before a power cut.
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        for number in range(1000):
-            self.directory = self.settings.out / f"{stamp}-{number}"
-            try:
-                self.directory.mkdir()
-                break
-            except FileExistsError:
-                continue
-        else:
-            raise SystemExit("record-camera: no free directory name")
-        say(f"{self.settings.url} into {self.directory}")
+        self.ring_ok = self.settings.pre_s > 0 and in_memory(self.settings.ring)
+        if self.ring_ok:
+            self.clear_ring()  # left by a recorder that died: too old to be what came before the next arm
+        say(f"{self.settings.url}: waiting for an arm (node {self.settings.node}); into {self.settings.out}; "
+            + (f"{self.settings.pre_s:.0f} s before it kept in {self.settings.ring}" if self.ring_ok else
+               f"nothing before it kept ({self.settings.ring} is not in memory)" if self.settings.pre_s > 0 else
+               "nothing before it kept (PRE_S 0)"))
         try:
             while not self.stopping.is_set():
                 try:
