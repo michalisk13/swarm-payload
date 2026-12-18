@@ -170,6 +170,58 @@ goes with the drone's attitude (in the climb, when it brakes or accelerates) and
 there; it is reported again as soon as it leaves the strip. Measure another airframe's own regions from a
 recording and its detection log before copying these numbers.
 
+**The confidence floor (`reports.min_confidence`, default 0.5).** What `targets_rgb_640` scored in the flights
+of 2026-12-18 (on-chip threshold 0.2; the drone flew with 0.3):
+
+| What | Score |
+|---|---|
+| The 1.5 m red sheet within 45 m slant range (30 px wide and more) | 0.62 to 0.92 (0.49 once, cut by the picture's border) |
+| The same sheet at 63 to 69 m, flying towards it at 30 m height | 0.56 to 0.75 |
+| The same sheet at 78 to 82 m (about 10 px wide) | 0.30 to 0.41 |
+| Boxes in the air that located no steady point on the ground | half of them under 0.47, some up to 0.87 |
+| One steady object 110 m from the sheet (not identified), seen for 27 s | 0.30 to 0.45, once 0.69 |
+| The landing leg's red band | 0.30 to 0.93 (the mask's work, not the floor's) |
+| The home mat's red disc from the ground | 0.32 to 0.92 (the height's work, not the floor's) |
+
+Of the 197 sightings the node accepted that day, 0.5 would have left 101. 0.5 stays the default: it keeps every
+close view of the sheet and drops most of what was not a target. **The cost is range.** At 0.5 the approach
+above gave its first report at 69 m instead of 82 m, 3.5 s later; at 80 m the sheet (about 10 px wide) scored
+0.30 to 0.41, under the floor. A search flown higher than the model reaches needs a lower floor
+(0.3, with the mask, the height and the node's own fusion to carry the strays) or, better, a flight height at
+which the sheet is 30 px wide. The floor alone does not stop a wrong sighting: the leg and the mat scored as
+high as the sheet.
+
+**Confirmation over time (`reports.confirm`, default: off).** With `count: N` a sighting reaches the publisher
+only when the same subject was also detected in N - 1 other pictures of the `window_s` (1.0) before it, each
+within `gate` (0.1) frame widths of it; the others are counted `ignored:unconfirmed`. Every sighting is judged
+the same way, there is no state to get stuck in.
+
+```yaml
+reports:
+  confirm:
+    count: 2        # 1..10; 1: off
+    window_s: 0.5   # 0.1..10
+    gate: 0.1       # 0.01..1 frame widths between the box centres
+```
+
+Replayed on the recordings of 2026-12-18 (`count: 3`, 1 s): it removed 1.5 to 11 % of a recording's sightings,
+the boxes that show in one or two pictures. It kept 302 of 305 sightings of the sheet in view. It did **not**
+remove the landing leg (in view for up to a second each time) nor the steady object that was not the sheet:
+what stays in the picture is confirmed, whatever it is. Its cost is the first report of a target at long range,
+where the model finds it only in some pictures: 1.3 s later at a floor of 0.3, and 1.1 s and 3 s later at 0.5,
+in the two approaches recorded. It is off by default for that reason; it is not shown on video out (a sighting it holds back is
+drawn as counting) and it does not apply to the guidance stream, which has its own association.
+
+**How often (`reports.min_interval_s`, default 2.0, range 0.5 to 60).** A lower value is accepted by the node:
+a state kind is never refused for its rate, a newer sighting replaces the one the radio has not sent yet (`202`,
+counted `coalesced`). It does not make the swarm decide sooner. The first sighting of a subject is never held
+back by the interval (it goes out after `pose_wait_ms`), and the radio carries about 0.76 reports a second per
+drone for all its subjects together (API v2 section 5.4): on 2026-12-18, at 2.0 s and with `red` sightings only, the node
+already replaced 74 of 197 reports before they were sent. What a lower value buys is that the report the radio
+takes next is at most that much younger. Every report costs two loopback requests (the pose, the publish) of
+`node.requests_per_s` (4): 1.0 s is within it for up to two subjects, 0.5 s for one; beyond that the app's own
+budget paces the reports and nothing is refused.
+
 **Nothing from the ground (`reports.min_height_m`, default: off).** On 2026-12-18 the red disc of the home mat
 was published as `red` at 84 to 92 % while the drone stood on it, 29 s and 69 s before two launches, and in the
 climb the camera saw the launch site: each opened the mission's decision window before the search began. With

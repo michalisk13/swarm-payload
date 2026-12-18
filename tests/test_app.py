@@ -57,6 +57,31 @@ def test_runs_publishes_and_shuts_down_releasing_camera_and_detector(node: Scrip
     assert final["stopped"] is True and final["ready"] is False
 
 
+def test_with_confirmation_a_box_in_a_single_picture_is_never_published(node: ScriptedNode) -> None:
+    """reports.confirm in the running app: between the detector stage and the publisher."""
+    seen = []
+
+    def script(frame: Frame) -> list[Detection]:
+        seen.append(frame.seq)
+        if len(seen) == 3:  # a stray, once
+            return [Detection("target", 0.9, 500, 60, 540, 90)]
+        if len(seen) >= 30:  # then a target that stays
+            return [Detection("target", 0.9, 100, 300, 140, 330)]
+        return []
+
+    cfg = make_config(node={"url": node.url}, reports={"min_interval_s": 0.5, "pose_wait_ms": 50,
+                                                        "confirm": {"count": 3, "window_s": 1.0}})
+    app = App(cfg, token="t", detector=MockDetector(cfg.detector, script))
+    app.start()
+    try:
+        assert wait_for(lambda: len(node.calls("POST", "/api/v2/reports")) >= 2)
+    finally:
+        assert app.shutdown()
+    assert app.health.counters["ignored:unconfirmed"] == 3  # the stray, and the target's first two pictures
+    bodies = [call["body"]["body"] for call in node.calls("POST", "/api/v2/reports")]
+    assert all(body["angle_x_rad"] < 0 for body in bodies)  # only the target on the left; the stray was on the right
+
+
 def test_a_detector_that_always_fails_degrades_but_never_stops_the_app(node: ScriptedNode) -> None:
     cfg = make_config(node={"url": node.url}, detector={"failure_streak": 2})
 

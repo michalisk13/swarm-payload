@@ -200,3 +200,11 @@ def test_the_minimum_height_is_off_by_default_and_checked_when_given() -> None:
     for bad in (-1, 501, "10", True):
         with pytest.raises(ConfigError, match="min_height_m"):
             make_config(reports={"min_height_m": bad})
+
+
+def test_the_report_interval_may_be_as_low_as_half_a_second_and_no_lower() -> None:
+    # The node never refuses a state kind for its rate (API v2 section 5.4: a newer version replaces the unsent one).
+    assert make_config().reports.min_interval_s == 2.0
+    assert make_config(reports={"min_interval_s": 0.5}).reports.min_interval_s == 0.5
+    with pytest.raises(ConfigError, match="min_interval_s"):
+        make_config(reports={"min_interval_s": 0.4})

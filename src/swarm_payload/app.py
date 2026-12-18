@@ -1,6 +1,6 @@
 """Wiring and supervision: the worker threads, readiness, the status file, systemd, clean shutdown.
 
-    camera ──> FrameQueue (bounded, drop-oldest) ──> detector ──> [gate] ──> Publisher ──> node API v2
+    camera ──> FrameQueue (bounded, drop-oldest) ──> detector ──> [confirm] ──> [gate] ──> Publisher ──> node API v2
                                                         │         watcher (picture, cameras, events) ──┘
                                                         └──> video out (one slot; only when enabled)
     gimbal keeper (only with a `gimbal:` section) ── opens and closes the gate
@@ -41,6 +41,7 @@ from .cameras import make_source
 from .config import Config, gimbal_stabilisation
 from .detectionlog import DetectionLog, default_directory
 from .detectors import make_detector
+from .filters import Confirmation
 from .framequeue import FrameQueue
 from .gimbal import Airframe, GimbalKeeper, SightingGate
 from .guidance_link import GuidanceLink
@@ -129,6 +130,8 @@ class App:
                                        airframe=airframe_reader(NodeApi.connect(
                                            node.url, self.tokens, node.timeout_s, node.requests_per_s)))
             sink = SightingGate(self.publisher, self.gimbal, self.health)
+        if cfg.reports.confirm.count > 1:
+            sink = Confirmation(sink, cfg.reports.confirm, self.health)  # before the gate: it sees every picture
         if video is None and cfg.video_out.enabled:
             video = VideoOut(cfg.video_out, cfg.camera.width, cfg.camera.height, now_ns=now_ns)
         self.video = video
@@ -148,6 +151,7 @@ class App:
                 "airframe_mask": [[*r.rect, r.pitch_min_deg, r.pitch_max_deg, r.touching_edge]
                                   for r in cfg.reports.airframe_mask],
                 "min_height_m": cfg.reports.min_height_m,
+                "confirm": [cfg.reports.confirm.count, cfg.reports.confirm.window_s, cfg.reports.confirm.gate],
                 "camera": cfg.camera.backend, "size": [cfg.camera.width, cfg.camera.height],
                 "gimbal": None if cfg.gimbal is None else [cfg.gimbal.mode, cfg.gimbal.pitch_deg]}, now_ns)
             backend = DetectorTap(backend, self.detection_log.show, now_ns)

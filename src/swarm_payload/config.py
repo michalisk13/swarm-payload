@@ -185,9 +185,24 @@ class MaskRegion:
 
 
 @dataclass(frozen=True)
+class ConfirmConfig:
+    """A sighting is passed to the publisher only when the same subject was also detected in `count - 1` other
+    pictures of the `window_s` before it, each within `gate` frame widths of it (filters.Confirmation, counted
+    `ignored:unconfirmed`). count 1 (the default): off, every sighting passes."""
+
+    count: int = 1
+    window_s: float = 1.0
+    gate: float = 0.1
+
+
+@dataclass(frozen=True)
 class ReportsConfig:
     kind: str = "bearing_sighting.v1"
     subjects: dict[str, str] = field(default_factory=dict)  # detector label -> mission subject
+    # targets_rgb_640 in the flights of 2026-12-18 (README "Which detections are reported"): the 1.5 m sheet scored
+    # 0.62-0.92 within 45 m slant range and 0.30-0.41 at 80 m (about 10 px wide); boxes that were no target scored
+    # 0.30-0.45 and some more. 0.5 keeps the first; a lower floor reaches further and publishes more that is
+    # no target.
     min_confidence: float = 0.5
     # How long the swarm keeps a sighting. 60: the node's own default (API v2 section 5.1) and the age up to which
     # its fusion uses a sighting (swarm/scenarios/landing_pads/fusion.py max_age_s). It was 20 until 2026-12-18:
@@ -211,6 +226,7 @@ class ReportsConfig:
     # climb. None (the default): off. Only publishing: detection, video out, the detection log and the guidance
     # stream do not look at it, so a bench test still shows every detection.
     min_height_m: float | None = None
+    confirm: ConfirmConfig = field(default_factory=ConfirmConfig)
 
 
 @dataclass(frozen=True)
@@ -552,6 +568,11 @@ def _reports(s: _Section) -> ReportsConfig:
     for label, subject in raw.items():
         if not isinstance(label, str) or not label or not isinstance(subject, str) or not SUBJECT_RE.match(subject):
             raise ConfigError(f"{s.where}.subjects: {label!r} -> {subject!r}: subjects match {SUBJECT_RE.pattern}")
+    c = s.section("confirm")
+    confirm = ConfirmConfig(count=c.num("count", ConfirmConfig.count, 1, 10, integer=True),
+                            window_s=float(c.num("window_s", ConfirmConfig.window_s, 0.1, 10.0)),
+                            gate=float(c.num("gate", ConfirmConfig.gate, 0.01, 1.0)))
+    c.done()
     out = ReportsConfig(
         kind=kind,
         subjects=dict(raw),
@@ -562,6 +583,7 @@ def _reports(s: _Section) -> ReportsConfig:
         max_age_s=s.num("max_age_s", 5.0, 0.5, 60.0),
         max_retry_s=s.num("max_retry_s", 15.0, 1.0, 255.0),
         airframe_mask=_airframe_mask(s),
+        confirm=confirm,
         min_height_m=None if s.data.get("min_height_m") is None else float(s.num("min_height_m", 0.0, 0.0, 500.0)),
     )
     s.used.add("min_height_m")
