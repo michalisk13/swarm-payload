@@ -74,6 +74,7 @@ STATUS_EVERY_NS = NS // 4
 REFUSALS = frozenset({"node-restarting", "not-found", "unauthenticated", "forbidden", "subprotocol-required",
                       "too-many-streams", "upgrade-required"})
 CLOSE_CODES = frozenset({1000, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009, 1011, 1012, 4000})
+MAX_TEMPLATES = 6  # appearance templates kept (the followed track, the lost lock's, a few before)
 FIT_REASONS = ("frame-age", "capture-sigma", "low-rate")
 STARTING = "starting:guidance"
 
@@ -116,6 +117,8 @@ class GuidanceLink:
         self._attempts = 0
         self._last_end: str | None = None
         self._snapshot: dict[str, Any] | None = None
+        self._bank: dict[str, Any] = {}  # appearance.Appearance by track id, newest last, a few only
+        self._appearance_ok = cfg.guidance.appearance
         self._ego: Any = None  # egomotion.EgoMotion, on the worker's thread; None: off or OpenCV missing
         if cfg.guidance.ego_motion:
             try:
@@ -265,11 +268,16 @@ class GuidanceLink:
         if camera is None:  # the declaration went away or no longer agrees with the mount that is fitted
             self._count("dropped:no-camera-model")
             return
+        grey, bridged = self._grey(frame), None
+        if grey is not None:
+            kept, bridged = self._bridge(session, frame, grey, kept)
         try:
             obs = observe(frame, kept, camera, self.cfg.reports.subjects, self.cfg.camera.capture_sigma_us)
         except ValueError:
             self._count("dropped:unmappable")
             return
+        if grey is not None:
+            obs = self._compare(obs, session, grey, bridged)
         if self.stamp is not None:
             publish, pitch = self.stamp(frame.capture_mono_ns)
             if not publish:  # the gimbal moved since the frame: its angles belong to no pitch we can state
@@ -282,9 +290,89 @@ class GuidanceLink:
         obs = self._with_ego(obs, frame, session)
         now = self.now_ns()
         sent = self._send(conn, session.on_frame(obs, now))
+        if grey is not None:
+            self._learn(session, grey)
         if sent:
             self.metrics.observe("guidance_detected_to_sent_ms", (now - done_ns) / MS)
             self.metrics.observe("guidance_capture_to_sent_ms", (now - obs.capture_mono_ns) / MS)
+
+    # ---- appearance (appearance.py), on the worker's thread -------------------------------------------
+
+    def _grey(self, frame: Frame) -> Any:
+        image = frame.image
+        if not self._appearance_ok or getattr(image, "ndim", 0) < 2:
+            return None
+        try:
+            from .appearance import to_grey  # noqa: PLC0415
+
+            return to_grey(image)
+        except ImportError:
+            self._appearance_ok = False
+            self._count("appearance-unavailable")
+            return None
+
+    def _reference(self, session: Session) -> Any:
+        for track_id in session.reference_ids():
+            if track_id in self._bank:
+                return self._bank[track_id]
+        return None
+
+    def _bridge(self, session: Session, frame: Frame, grey: Any,
+                kept: list[Detection]) -> tuple[list[Detection], Detection | None]:
+        """Where the detector gave nothing for the locked target, the template is looked for near the expected place
+        (at most `bridge_s` since the last detection): a find is a detection of lesser weight (`visual`)."""
+        g = self.cfg.guidance
+        expected = session.expected_px(frame.width, g.bridge_s, frame.capture_mono_ns) if g.bridge_s > 0 else None
+        ref = self._reference(session)
+        if expected is None or ref is None:
+            return kept, None
+        subject, cx, cy, w, h = expected
+        labels = [label for label, mapped in self.cfg.reports.subjects.items() if mapped == subject]
+        if not labels or any(d.label in labels and abs((d.x_min + d.x_max) / 2 - cx) < max(w, h)
+                             and abs((d.y_min + d.y_max) / 2 - cy) < max(w, h) for d in kept):
+            return kept, None  # the detector has it, or nothing of this subject is mapped
+        found = ref.search(grey, (cx, cy), (w, h), 0.75 * max(w, h))
+        if found is None or found[2] < g.bridge_min_similarity:
+            return kept, None
+        x, y, _ = found
+        box = Detection(labels[0], 0.5, max(0.0, x - w / 2), max(0.0, y - h / 2), min(float(frame.width), x + w / 2),
+                        min(float(frame.height), y + h / 2))
+        if not box.valid_for(frame.width, frame.height):
+            return kept, None
+        self._count("bridge-found")
+        return [*kept, box], box
+
+    def _compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None) -> Observation:
+        """Each box's similarity to the template of the target being followed (or of the one lost)."""
+        ref = self._reference(session)
+        targets = []
+        for t in obs.targets:
+            visual = bridged is not None and t.box_px == (bridged.x_min, bridged.y_min, bridged.x_max, bridged.y_max)
+            similarity = None if ref is None or t.box_px is None else ref.similarity(grey, t.box_px)
+            targets.append(replace(t, similarity=None if similarity is None else round(similarity, 3), visual=visual))
+        return replace(obs, targets=tuple(targets))
+
+    def _learn(self, session: Session, grey: Any) -> None:
+        """The detection the followed track took becomes part of its template (a find of the template itself never
+        does: it would only confirm itself)."""
+        taken, track = session.taken, session.track
+        if taken is None or taken.visual or track is None or taken.box_px is None:
+            return
+        from .appearance import Appearance  # noqa: PLC0415
+
+        alpha = self.cfg.guidance.template_alpha
+        mine = self._bank.get(track.id)
+        if mine is None:
+            parent = self._bank.get(track.parent) if track.parent else None
+            if parent is not None:
+                mine = self._bank[track.id] = parent.copy()  # a relock inherits what the lost target looked like
+                mine.update(grey, taken.box_px, alpha)
+            else:
+                self._bank[track.id] = Appearance(grey, taken.box_px)
+            while len(self._bank) > MAX_TEMPLATES:
+                self._bank.pop(next(iter(self._bank)))
+            return
+        mine.update(grey, taken.box_px, alpha)
 
     def _with_ego(self, obs: Observation, frame: Frame, session: Session) -> Observation:
         """The camera's motion since the previous frame this worker saw, from the picture. A frame without pixels

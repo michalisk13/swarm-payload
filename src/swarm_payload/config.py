@@ -373,6 +373,14 @@ class GuidanceConfig:
     # The camera's own motion measured from the picture (egomotion.py) carries every track through a turn. On when
     # OpenCV is there; frames without pixels (the synthetic source) have none.
     ego_motion: bool = True
+    # Identity by appearance (appearance.py): a grey template of the followed target, compared with candidates;
+    # a re-acquisition needs `reacquire_min_similarity`; and where the detector gave nothing, the template is
+    # looked for near the expected place for at most `bridge_s` seconds (0: never).
+    appearance: bool = True
+    reacquire_min_similarity: float = 0.45
+    template_alpha: float = 0.3
+    bridge_s: float = 1.0
+    bridge_min_similarity: float = 0.6
 
 
 @dataclass(frozen=True)
@@ -884,6 +892,12 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         velocity_horizon_s=float(s.num("velocity_horizon_s", GuidanceConfig.velocity_horizon_s, 0.0, 2.0)),
         drift_sigma=float(s.num("drift_sigma", GuidanceConfig.drift_sigma, 0.0, 1.0)),
         ego_motion=s.flag("ego_motion", GuidanceConfig.ego_motion),
+        appearance=s.flag("appearance", GuidanceConfig.appearance),
+        reacquire_min_similarity=float(s.num("reacquire_min_similarity", GuidanceConfig.reacquire_min_similarity,
+                                             -1.0, 1.0)),
+        template_alpha=float(s.num("template_alpha", GuidanceConfig.template_alpha, 0.01, 1.0)),
+        bridge_s=float(s.num("bridge_s", GuidanceConfig.bridge_s, 0.0, 5.0)),
+        bridge_min_similarity=float(s.num("bridge_min_similarity", GuidanceConfig.bridge_min_similarity, 0.0, 1.0)),
         confirm_hits=s.num("confirm_hits", GuidanceConfig.confirm_hits, 1, 10, integer=True),
         confirm_window=s.num("confirm_window", GuidanceConfig.confirm_window, 1, 20, integer=True),
     )

@@ -76,6 +76,7 @@ class Motion:
     # homography of one frame transition, and what is added for a transition that could not be measured.
     h_sigma_px: float = 1.5
     noh_sigma_px: float = 25.0
+    visual_sigma_factor: float = 3.0  # a template find (not a detection) is this many times less sure
 
     @property
     def threshold(self) -> float:
@@ -135,7 +136,8 @@ def measurement_sigma(motion: Motion, point: object) -> float:
     """The 1-sigma of a detection's centre, frame widths: the base, plus what its box's width adds, times the border
     factor when the box is cut off by the picture's border (a point without those fields has the base)."""
     sigma = motion.meas_sigma + motion.size_sigma * float(getattr(point, "width", 0.0))
-    return sigma * (motion.edge_sigma_factor if getattr(point, "edge", False) else 1.0)
+    sigma *= motion.edge_sigma_factor if getattr(point, "edge", False) else 1.0
+    return sigma * (motion.visual_sigma_factor if getattr(point, "visual", False) else 1.0)
 
 
 class _Axis:
@@ -184,6 +186,7 @@ class Track:
         # Confirmation: seen in `need` of the last `window` frames it was looked for in (a lone false detection
         # is not a track worth a lock; one missed frame does not unconfirm a good one).
         self.confirm = confirm
+        self.parent: str | None = None  # the track this one relocked (its template is the reference)
         self.hits: deque[bool] = deque([True], maxlen=confirm[1])
         r2, v2 = motion.meas_sigma ** 2, motion.velocity_sigma ** 2
         self._axes = (_Axis(first.u, r2, v2), _Axis(first.v, r2, v2))

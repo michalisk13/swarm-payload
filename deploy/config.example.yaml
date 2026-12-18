@@ -192,6 +192,11 @@ guidance:
   velocity_horizon_s: 0.3              # the image velocity is believed this long; past it the position is held
   drift_sigma: 0.05                    # frame widths per second of the gate's growth past it
   ego_motion: true                     # the camera's own motion from the picture carries a track through a turn
+  appearance: true                     # identity by a grey template: re-acquisition and the bridge below
+  reacquire_min_similarity: 0.45       # normalised correlation a box needs to be the target found again
+  template_alpha: 0.3                  # weight of each accepted box in the template
+  bridge_s: 1.0                        # the template may carry the lock this long over a missed detection (0: off)
+  bridge_min_similarity: 0.6
   confirm_hits: 3                      # a new track is proposed once seen in 3 ...
   confirm_window: 5                    # ... of the last 5 frames
 

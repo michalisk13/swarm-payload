@@ -637,3 +637,48 @@ def test_the_filter_state_is_carried_through_each_frames_matrix_even_without_a_d
     assert track.position[0] * 1280 == pytest.approx(640 + 40, abs=2.0)
     [m] = r.see(pad(x=640 + 48), ego=pan(8.0))  # it is detected again exactly where the chain says
     assert m["visible"] and m["track_id"] == track.id
+
+
+def test_a_re_acquisition_needs_a_box_that_looks_like_the_target_and_is_of_its_size() -> None:
+    r = Rig()
+    _lost_then_acquire(r)
+    prior = r.s.acquire.prior if r.s.acquire else None
+    assert prior is not None
+    big, small = pad(x=650, size=300), pad(x=650, size=20)
+    assert r.see(big) == [] and r.counts["identity-refused:size"] == 1  # 80 px target, a 300 px red object
+    assert r.see(small) == [] and r.counts["identity-refused:size"] == 2
+    [c] = r.see(pad(x=650))
+    assert c["type"] == "candidate" and r.counts["relock-followed"] == 1
+
+
+def _sim(r: Rig, sims: dict[int, float], *detections: Detection) -> list[dict[str, Any]]:
+    """One frame in which each box (by its centre x) has this similarity to the target's template."""
+    r.clock.advance(PERIOD_S)
+    f = frame(age_ms=r.age_ms, now_ns=r.clock(), sigma_us=r.sigma_us)
+    obs = observe(f, detections, MODEL, SUBJECTS)
+    obs = replace(obs, targets=tuple(replace(t, similarity=sims[round(t.u * 1280)]) for t in obs.targets))
+    return r._keep(r.s.on_frame(obs, r.clock()))
+
+
+def test_a_different_red_object_inside_the_gate_does_not_take_the_lock() -> None:
+    r = Rig()
+    track = r.lock()
+    for _ in range(10):
+        r.see(pad(x=640))
+    for _ in range(20):  # the target pad is hidden for 0.8 s (more than the velocity horizon)
+        r.see()
+    # It comes back at 670 while another red object sits at 635: nearer to the prediction, a worse look-alike.
+    [m] = _sim(r, {635: 0.1, 670: 0.9}, pad(x=635), pad(x=670))
+    assert m["visible"] and m["track_id"] == track and r.counts["identity-refused:appearance"] == 1
+    assert round(r.s.track.position[0] * 1280) > 650  # type: ignore[union-attr]  # it took the rival, not 635
+    # Inside a short gap (no re-acquisition) both are inside the gate: the better look-alike is taken.
+    r.see(pad(x=670))
+    r.see()
+    [m] = _sim(r, {655: 0.05, 685: 0.9}, pad(x=655), pad(x=685))
+    assert r.counts["identity-by-appearance"] == 1
+    assert round(r.s.track.position[0] * 1280) > 672  # type: ignore[union-attr]  # toward 685, not 655
+    # Only the other object in view, looking like nothing known: after a silence it is not the target.
+    for _ in range(20):
+        r.see()
+    [m] = _sim(r, {635: 0.1}, pad(x=635))
+    assert m["visible"] is False and r.counts["identity-refused:appearance"] == 2

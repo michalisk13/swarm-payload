@@ -64,6 +64,8 @@ GRANT_GRACE_S = 1.0  # a grant can cross our local expiry of its acquire
 NODE_SILENT_S = 5.0  # the node sends guidance_state at 2 Hz: this long without a word, it is gone
 SEND_MARGIN_MS = 2.0  # our clock read to the node's receipt, on loopback
 MAX_TARGETS = 64
+REACQUIRE_MIN_SIMILARITY = 0.45  # normalised correlation of a box with the lost target's template
+SIZE_RATIO_MAX = 2.5  # a re-acquired box is within this ratio of the old track's width
 EDGE_PX = 2.0  # a box within this of the picture's border is cut off by it (reports.EDGE_PX)
 DUPLICATE_IOU = 0.5  # boxes of one label overlapping this much (intersection over union) are one object
 DUPLICATE_CONTAINED = 0.8  # or one lying this far inside the other
@@ -392,7 +394,8 @@ class Session:
                  motion: Motion | None = None, lost_after_s: float = LOST_AFTER_DEFAULT_S,
                  relock_gate: float | None = None, relock_window_s: float = RELOCK_WINDOW_DEFAULT_S,
                  attitude_at: Callable[[int], Attitude | None] | None = None,
-                 confirm: tuple[int, int] = (3, 5)) -> None:
+                 confirm: tuple[int, int] = (3, 5), reacquire_min_similarity: float = REACQUIRE_MIN_SIMILARITY,
+                 size_ratio_max: float = SIZE_RATIO_MAX) -> None:
         self.hello, self.max_missed = hello, max_missed
         # `gate` is the Euclidean ceiling of the association (frame widths); the filter's own gate is inside it.
         self.motion = replace(motion or Motion(), max_gate=gate)
@@ -405,6 +408,10 @@ class Session:
         # speed (track.rotation_shift). Without it the gate only grows with the time unseen.
         self.attitude_at = attitude_at
         self._ego_frame = False  # this frame carries a camera-motion measurement (egomotion.py)
+        # Identity (appearance.py): a target found again after a silence, or a relock, must look like the one lost
+        # (similarity at least this when it was compared) and be of a consistent size (within this ratio).
+        self.reacquire_min_similarity, self.size_ratio_max = reacquire_min_similarity, size_ratio_max
+        self.taken: Target | None = None  # the detection the followed track took from the frame just processed
         self.confirm = confirm  # (need, window): a track is proposed or locked once seen in `need` of `window` frames
         self.propose = propose  # propose unasked while idle (the conformance driver only)
         self._track_ids = track_ids
@@ -611,6 +618,7 @@ class Session:
             return []
         self.fit.frame(obs, now_ns)
         self._coast(obs)
+        self.taken = None
         target = self._follow(obs, now_ns)
         if self.lock is not None:
             mine = target if self.track is not None and self.track.id == self.lock.track_id else None
@@ -685,6 +693,60 @@ class Session:
         return replace(target, angle_x_rad=round(target.angle_x_rad + (u - target.u) * target.kx, 6),
                        angle_y_rad=round(target.angle_y_rad + (v - target.v) * target.ky, 6))
 
+    def _choose(self, track: Track, targets: Sequence[Target], max_gate: float | None,
+                shift: Callable[[int], tuple[float, float] | None] | None, reacquire: bool) -> int | None:
+        """The detection that is `track`'s among those inside its gate, or None.
+
+        Of several inside the gate the one that looks most like the target wins when appearance was compared
+        (a different red object nearby must not take the lock), else the nearest in the Mahalanobis distance.
+        A re-acquisition (`reacquire`: after a lost picture, or a relock) takes only a box of consistent size
+        that looks enough like the target when it was compared."""
+        inside: list[tuple[int, float, Target]] = []
+        for i, t in enumerate(targets):
+            d2 = track.distance2(t, max_gate, None if shift is None else shift(t.capture_mono_ns))
+            if d2 is None:
+                continue
+            if reacquire and not self._same_object(track, t):
+                continue
+            inside.append((i, d2, t))
+        if not inside:
+            return None
+        if len(inside) > 1 and any(t.similarity is not None for _, _, t in inside):
+            self.count("identity-by-appearance")
+            return max(inside, key=lambda c: (-2.0 if c[2].similarity is None else c[2].similarity, -c[1]))[0]
+        return min(inside, key=lambda c: c[1])[0]
+
+    def _same_object(self, track: Track, t: Target) -> bool:
+        old = track.size[0]
+        if old > 0 and t.width > 0 and max(old / t.width, t.width / old) > self.size_ratio_max:
+            self.count("identity-refused:size")
+            return False
+        if t.similarity is not None and t.similarity < self.reacquire_min_similarity:
+            self.count("identity-refused:appearance")
+            return False
+        return True
+
+    def reference_ids(self) -> list[str]:
+        """The track ids whose template the next frame's boxes are compared with, best first."""
+        out = []
+        for track in (self.track, self._prior()):
+            if track is not None:
+                out += [track.id] + ([track.parent] if track.parent else [])
+        return out
+
+    def expected_px(self, frame_width: int, bridge_s: float,
+                    capture_ns: int) -> tuple[str, float, float, float, float] | None:
+        """For the locked track that has been unseen for no more than `bridge_s`: (subject, centre x, centre y,
+        width, height) in the frame's pixels where the target is expected: the place the template is looked for
+        in a frame the detector gave nothing in."""
+        track = self.track
+        if (self.lock is None or track is None or track.id != self.lock.track_id or track.size[0] <= 0
+                or not 0.0 < track.unseen_s(capture_ns) <= bridge_s):
+            return None
+        u, v = track.position
+        return (track.subject, u * frame_width, v * frame_width, track.size[0] * frame_width,
+                track.size[1] * frame_width)
+
     def _prior(self) -> Track | None:
         """The track a new one must follow: the lost lock's, for the lock in force or the acquire in progress, and
         for nothing else. Past `relock_window_s` unseen it has expired: a bounded memory, not a standing claim."""
@@ -699,7 +761,9 @@ class Session:
     def _follow(self, obs: Observation, now_ns: int) -> Target | None:
         if self.track is not None:
             shift = self._shift(self.track)
-            index = self.track.nearest(obs.targets, shift=shift)
+            # A target back after more than the velocity horizon without a detection is a re-acquisition.
+            index = self._choose(self.track, obs.targets, None, shift,
+                                 self.track.unseen_s(obs.capture_mono_ns) > self.motion.velocity_horizon_s)
             if index is not None:
                 target = obs.targets[index]
                 if self.track.missed:
@@ -708,6 +772,7 @@ class Session:
                                                             "unseen_s": round(self.track.unseen_s(
                                                                 target.capture_mono_ns), 3)})
                 self.track.take(target, None if shift is None else shift(target.capture_mono_ns))
+                self.taken = target
                 return self._smoothed(self.track, target)
             self.track.miss()
             if not self._over(self.track, obs):
@@ -729,12 +794,12 @@ class Session:
         elif self.propose:
             wanted = self.hello.labels
         for subject in wanted:
-            seen = [t for t in obs.targets if t.subject == subject]
+            seen = [t for t in obs.targets if t.subject == subject and not t.visual]
             if not seen:
                 continue
             if prior is not None and prior.subject == subject:
                 # A relock: the detection nearest the previous lock's prediction, inside the relock gate.
-                index = prior.nearest(seen, self.relock_gate, self._shift(prior))
+                index = self._choose(prior, seen, self.relock_gate, self._shift(prior), True)
                 if index is None:
                     self.count("relock-refused:outside-gate")
                     continue
@@ -745,6 +810,9 @@ class Session:
                     self.count("ambiguous-target")  # two of one colour: the more confident one is proposed
                 target = max(seen, key=lambda t: t.confidence_pct)
             self.track = Track(f"trk-{next(self._track_ids)}", target, self.motion, self.confirm)
+            if prior is not None and prior.subject == subject:
+                self.track.parent = prior.id  # its template is the reference for what this track must look like
+            self.taken = target
             return target
         return None
 

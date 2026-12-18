@@ -54,7 +54,7 @@ class Replay:
         self.now = capture + 20_000_000
         targets = tuple(Target("red", round(100 * b[0]), capture, (u := (b[1] + b[3]) / 2 / 1280 - 0.5) * HFOV,
                                ((b[2] + b[4]) / 2 / 1280 - 0.5 * 720 / 1280) * HFOV, 0.01, 0.01,
-                               u + 0.5, (b[2] + b[4]) / 2 / 1280, 2.0, 2.0, (b[3] - b[1]) / 1280)
+                               u + 0.5, (b[2] + b[4]) / 2 / 1280, 2.0, 2.0, (b[3] - b[1]) / 1280, (b[4] - b[2]) / 1280)
                         for b in boxes)
         messages = [valid(m, "app") for m in self.s.on_frame(Observation(capture, "arrival", 1000, targets), self.now)]
         for m in messages:

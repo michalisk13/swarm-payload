@@ -90,10 +90,10 @@ class Rig:
             self.thread.join(5)
             assert not self.thread.is_alive()
 
-    def show(self, *detections: Any, age_ms: float = 20.0) -> None:
+    def show(self, *detections: Any, age_ms: float = 20.0, image: Any = None) -> None:
         self.seq += 1
         now = time.monotonic_ns()
-        self.link.show(frame(self.seq, age_ms), list(detections), True, now, now)
+        self.link.show(replace(frame(self.seq, age_ms), image=image), list(detections), True, now, now)
 
     def counter(self, name: str) -> int:
         return self.health.counters[f"guidance:{name}"]
@@ -355,3 +355,40 @@ def test_the_service_feeds_it_from_the_detector() -> None:
         app.shutdown()
         server.close()
     assert conn.messages()[-1]["type"] == "release"
+
+
+def _picture(pad_at: tuple[int, int] | None) -> Any:
+    """A textured 1280 x 720 picture with a patterned red target pad at `pad_at` (or without it)."""
+    np = pytest.importorskip("numpy")
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(11)
+    img = cv2.resize(rng.integers(60, 190, (72, 128, 3), dtype=np.uint8), (1280, 720), interpolation=cv2.INTER_CUBIC)
+    if pad_at is not None:
+        x, y = pad_at
+        img[y - 40:y + 40, x - 40:x + 40] = (30, 30, 220)
+        img[y - 6:y + 6, x - 40:x + 40] = (20, 20, 90)
+        img[y - 40:y + 40, x - 6:x + 6] = (20, 20, 90)
+    return img
+
+
+def test_the_template_carries_the_lock_over_a_frame_the_detector_missed_and_only_while_it_is_there(
+        server: FakeWsServer, rig: Rig) -> None:
+    conn = open_stream(server, rig)
+    play(conn, acquire())
+    wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
+    for _ in range(3):  # confirmed after 3 frames (config of this rig: 1), the template is taken from the box
+        rig.show(pad(), image=_picture((640, 360)))
+    track = str(conn.next(kind="candidate")["track_id"])
+    play(conn, granted(track, "L1"))
+    wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+    rig.show(pad(), image=_picture((640, 360)))
+    wait_for(lambda: any(m["visible"] for m in conn.messages("measurement")))
+    # The detector gives nothing, the target pad is where it was: the template finds it, a measurement is visible.
+    before = len(conn.messages("measurement"))
+    rig.show(image=_picture((640, 360)))
+    wait_for(lambda: len(conn.messages("measurement")) > before)
+    assert conn.messages("measurement")[-1]["visible"] is True and rig.counter("bridge-found") == 1
+    # The detector gives nothing and the target pad is gone from the picture: nothing is invented.
+    rig.show(image=_picture(None))
+    wait_for(lambda: len(conn.messages("measurement")) > before + 1)
+    assert conn.messages("measurement")[-1]["visible"] is False and rig.counter("bridge-found") == 1
