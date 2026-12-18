@@ -60,6 +60,7 @@ flowchart LR
 | `watcher.py` | mission subjects, the declared camera and its mount check, the event stream (resumed after every end) |
 | `pipeline.py` | camera and detector stages: each owns, reopens (with backoff) and releases its device; a stalled camera is reopened; failures degrade, never crash |
 | `filters.py` | which detections count, and why not: the one rule of the detector stage, the overlay and the guidance stream ("Which detections are reported") |
+| `replay.py` | `python -m swarm_payload.replay`: detection logs of a flight through the report filters of a configuration, offline |
 | `metrics.py` | per-stage latency histograms (fixed buckets) in the status file |
 | `bench.py` | `python -m swarm_payload.bench`: the real pipeline measured stage by stage (laptop and Pi) |
 | `app.py`, `health.py` | supervision, readiness reasons and counters, status file, sd_notify |
@@ -168,7 +169,7 @@ x under 95 px. In follow mode the gimbal holds the camera level while the airfra
 goes with the drone's attitude (in the climb, when it brakes or accelerates) and is larger at a steeper tilt.
 **The cost:** a real target whose centre is in that strip (3 to 7 % of the picture) is not reported while it is
 there; it is reported again as soon as it leaves the strip. Measure another airframe's own regions from a
-recording and its detection log before copying these numbers.
+recording and its detection log (`python -m swarm_payload.replay`, below) before copying these numbers.
 
 **The confidence floor (`reports.min_confidence`, default 0.5).** What `targets_rgb_640` scored in the flights
 of 2026-12-18 (on-chip threshold 0.2; the drone flew with 0.3):
@@ -257,6 +258,13 @@ and, below it, `red 87% ignored: airframe`, `ignored: low conf` or `ignored: not
 knows and `reports.subjects` does not map: with only `red: red` configured, blue and yellow targets appear this
 way). The header counts them apart: `AI 1 det +2 ign`. `show_ignored: false` gives the picture of before
 2026-12-18. The video never shows what the node did with a report (pose, range gate, fusion).
+
+**Trying settings on a recorded flight.** `python -m swarm_payload.replay --config CONFIG LOG.jsonl ...` runs
+detection logs ("The detection log", below) through the same code with the `reports:` section of a
+configuration and prints, per log, the boxes each check stops, the sightings left and the reports they would
+make at `min_interval_s`. `--heights FILE` ("<monotonic seconds> <metres above home>" per line, from the node's
+flight log) lets it apply `min_height_m` too; `--pitch` overrides the camera pitch the log records. It reads
+files only. It cannot say which box was a real target: look at the recording for that.
 
 ### Cameras
 
