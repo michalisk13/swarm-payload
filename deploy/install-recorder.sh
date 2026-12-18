@@ -15,7 +15,7 @@ status() {
   echo "service:  $(systemctl is-active $UNIT 2>/dev/null || true), at power-up: $(systemctl is-enabled $UNIT 2>/dev/null || true)"
   echo "space:    $(df -Pm "$OUT" 2>/dev/null | awk 'NR==2 {print $4}') MB free (about 12 MB a minute while recording; cleans up under 3000, stops at 2000)"
   echo "flights without a checked copy or not surely bench are never deleted; $(ls -d "$OUT"/*/ 2>/dev/null | wc -l) recording(s), $(ls "$OUT"/*/COPIED 2>/dev/null | wc -l) copied"
-  echo "memory:   $(du -sk /run/swarm-camera-recorder 2>/dev/null | cut -f1) kB of the seconds before an arm (ring)"
+  echo "memory:   $(du -sk /run/swarm-camera-recorder 2>/dev/null | cut -f1) kB in the ring (the stream passes through it; at most 64 MB)"
   # The last tick: wall clock, uptime, free MB, armed (1, 0, ?), state (waiting, recording, full).
   last=$(tail -n 1 "$OUT/recorder-clock.log" 2>/dev/null || true)
   age=$(awk -v now="$(date +%s)" '{print int(now - $1)}' <<<"$last")
@@ -24,8 +24,8 @@ status() {
     waiting) echo "WAITING: armed $(awk '{print $4}' <<<"$last") (1, 0, ? = not known); it records from the arm";;
     full) echo "NOT RECORDING: the disk is full: deploy/pull-recordings.sh, then it goes on"; return 1;;
     recording)
-      a=$(size); sleep 6; b=$(size)
-      if (( b > a )); then echo "RECORDING: $(( (b - a) / 6144 )) kB a second into $(ls -td "$OUT"/*/ | head -1) (armed $(awk '{print $4}' <<<"$last"))"
+      a=$(size); sleep 12; b=$(size)  # pieces of 5 s reach the card each tick
+      if (( b > a )); then echo "RECORDING: $(( (b - a) / 12288 )) kB a second into $(ls -td "$OUT"/*/ | head -1) (armed $(awk '{print $4}' <<<"$last"))"
       else echo "NOT RECORDING: journalctl -u $UNIT -n 20"; return 1; fi;;
     *) echo "unknown state: $last"; return 1;;
   esac

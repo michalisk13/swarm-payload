@@ -40,13 +40,17 @@ class Recorder:
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         # runs for "life" seconds (a stream that ends), or until SIGTERM, as ffmpeg closes its file; a new piece of
-        # every segmented output each 0.3 s
+        # every segmented output each 0.3 s; picture lines numbered from 0 at each start
         _exe(bin_dir / "ffmpeg", f'''echo "start $*" >> {self.calls}
 trap 'echo closed >> {self.calls}; exit 0' TERM
 outs=(); for a in "$@"; do [[ $a == *%05d* ]] && outs+=("$a"); done
 end=$((SECONDS + $(cat {self.life}))); i=0
 while (( SECONDS < end )); do
-  for o in "${{outs[@]}}"; do printf -v f "$o" $((i / 6)); echo x >> "$f"; done
+  for o in "${{outs[@]}}"; do
+    printf -v f "$o" $((i / 6))
+    if [[ $f == *.txt ]]; then [[ -e $f ]] || echo "#tb 0: 1/90000" >> "$f"; echo "0, $i, $i, 1, 10, 0x0" >> "$f"
+    else echo x >> "$f"; fi
+  done
   i=$((i + 1)); sleep 0.05
 done; exit 1
 ''')
@@ -124,9 +128,12 @@ def test_the_stream_is_copied_as_it_comes_and_closed_on_stop(recorder: Recorder)
     assert "rtsp://10.0.0.9/s" in out
     call = recorder.starts()[0]
     assert "-i rtsp://10.0.0.9/s" in call and call.count("-c copy") == 2  # nothing re-encoded, no overlay
-    assert "-segment_time 60" in call and "-use_wallclock_as_timestamps 1" in call
+    assert "-segment_time 5" in call and "-use_wallclock_as_timestamps 1" in call
     assert recorder.log()[-1] == "closed"  # the last file is finished, not cut
     (directory,) = recorder.recordings()
+    assert (directory / "video-000-00000.mkv").exists()  # moved from the ring at the stop
+    assert (directory / "pictures-000.txt").read_text().count("#tb") == 1  # one header, as one file written straight
+    assert list(recorder.ring.iterdir()) == []
     wall, boot, free, armed = (directory / "clock.log").read_text().splitlines()[0].split()
     assert abs(float(wall) - time.time()) < 60 and float(boot) > 0 and free == "7000" and armed == "?"
 
@@ -135,7 +142,7 @@ def test_a_stream_that_ends_is_opened_again_into_new_files(recorder: Recorder) -
     recorder.life.write_text("1")
     recorder.start()
     _until(lambda: len(recorder.starts()) >= 3)
-    names = [m.group(1) for line in recorder.starts() if (m := re.search(r"(video-\d+)-", line))]
+    names = [m.group(1) for line in recorder.starts() if (m := re.search(r"(ring-\d+)-", line))]
     assert len(set(names)) == len(names) >= 3  # an earlier part is never written over
 
 
@@ -351,53 +358,63 @@ def _armed_column(directory: Path) -> list[str]:
     return [line.split()[3] for line in text[:text.rfind("\n") + 1].splitlines()]
 
 
-def _recording(rec: Recorder) -> list[str]:
-    """The ffmpeg starts into a recording on the disk (not into the ring)."""
-    return [line for line in rec.starts() if str(rec.out) in line]
+def _last(rec: Recorder) -> list[str]:
+    """The newest row of recorder-clock.log; none yet: empty."""
+    states = rec.states()
+    return states[-1] if states else []
+
+
+def _pictures(directory: Path, k: int = 0) -> list[int]:
+    """The picture numbers in pictures-<k>.txt (the fake ffmpeg counts them)."""
+    text = (directory / f"pictures-{k:03d}.txt").read_text()
+    return [int(line.split(",")[1]) for line in text.splitlines() if not line.startswith("#")]
+
+
+def _videos(directory: Path) -> list[str]:
+    return sorted(p.name for p in directory.glob("video-*.mkv"))
 
 
 def test_waiting_on_the_bench_writes_no_video_to_the_disk(recorder: Recorder) -> None:
     recorder.armed(False)
     recorder.start()
     _until(lambda: len(recorder.states()) >= 20)
-    assert recorder.recordings() == [] and _recording(recorder) == []
+    assert recorder.recordings() == []
     assert all(row[3:] == ["0", "waiting"] for row in recorder.states())
     assert len(recorder.starts()) == 1 and str(recorder.ring) in recorder.starts()[0]  # one stream, into memory
-    assert 1 <= len(recorder.pieces()) <= 4  # PRE_S 1, pieces of 0.3 s here: bounded
+    assert 1 <= len(recorder.pieces()) <= 4  # PRE_S 1: bounded
 
 
-def test_an_arm_records_with_the_seconds_before_it(recorder: Recorder) -> None:
+def test_an_arm_records_continuously_from_the_seconds_before_it(recorder: Recorder) -> None:
     recorder.armed(False)
     recorder.start()
     _until(lambda: len(recorder.pieces()) >= 2)
     recorder.armed(True)
-    _until(lambda: bool(_recording(recorder)))
+    _until(lambda: bool(recorder.recordings()))
     (directory,) = recorder.recordings()
-    assert "video-001-%05d.mkv" in _recording(recorder)[0]  # 000 is the pre-roll
-    assert sorted(p.name for p in directory.glob("video-000-*.mkv"))[:2] == ["video-000-00000.mkv",
-                                                                          "video-000-00001.mkv"]
-    assert (directory / "pictures-000.txt").read_text().startswith("x")
-    log = recorder.log()
-    assert log.index("closed") < log.index(_recording(recorder)[0])  # the ring closed its piece before it moved
-    assert recorder.pieces() == []  # moved, not copied: nothing left in memory
+    _until(lambda: len(_videos(directory)) >= 6)
+    pictures = _pictures(directory)
+    assert pictures == list(range(pictures[0], pictures[0] + len(pictures)))  # not one picture missing at the arm
+    assert _videos(directory)[:2] == ["video-000-00000.mkv", "video-000-00001.mkv"]
+    assert len(recorder.starts()) == 1 and "closed" not in recorder.log()  # the stream was never opened again
+    assert not any(row[3] == "1" for row in recorder.states() if row[4] == "waiting")
 
 
 def test_a_disarm_stops_the_recording_after_the_margin_only(recorder: Recorder) -> None:
-    recorder.env["POST_S"] = "1.5"
+    recorder.env["POST_S"] = "2"
     recorder.armed(True)
     recorder.start()
-    _until(lambda: bool(_recording(recorder)))
+    _until(lambda: bool(recorder.recordings()))
     recorder.armed(False)
     disarmed = time.monotonic()
-    _until(lambda: "closed" in recorder.log())
-    assert time.monotonic() - disarmed >= 1.4
-    _until(lambda: len(recorder.starts()) == 2)  # back to the ring
-    assert str(recorder.ring) in recorder.starts()[1]
+    _until(lambda: _last(recorder)[4:] == ["waiting"])
+    assert time.monotonic() - disarmed >= 1.9
     (directory,) = recorder.recordings()
+    videos = _videos(directory)
+    time.sleep(1.5)
+    assert _videos(directory) == videos and len(recorder.recordings()) == 1  # nothing more goes to the disk
+    assert len(recorder.starts()) == 1 and "closed" not in recorder.log()
     armed = _armed_column(directory)
     assert armed[0] == "1" and armed[-1] == "0"
-    time.sleep(0.5)
-    assert len(recorder.recordings()) == 1 and len(_recording(recorder)) == 1
 
 
 def test_a_disarm_and_arm_within_the_margin_stay_one_recording(recorder: Recorder) -> None:
@@ -406,14 +423,16 @@ def test_a_disarm_and_arm_within_the_margin_stay_one_recording(recorder: Recorde
     recorder.start()
     _until(lambda: len(recorder.states()) >= 3)
     recorder.armed(True)
-    _until(lambda: bool(_recording(recorder)))
+    _until(lambda: bool(recorder.recordings()))
     recorder.armed(False)
     time.sleep(1)
     recorder.armed(True)
     time.sleep(3.5)
-    assert len(recorder.recordings()) == 1 and len(_recording(recorder)) == 1
-    assert recorder.log().count("closed") == 1  # the ring's, at the first arm only
-    armed = _armed_column(recorder.recordings()[0])
+    (directory,) = recorder.recordings()
+    assert len(recorder.starts()) == 1 and "closed" not in recorder.log()
+    pictures = _pictures(directory)
+    assert pictures == list(range(pictures[0], pictures[0] + len(pictures)))
+    armed = _armed_column(directory)
     assert armed[0] == "1" and "0" in armed and armed[-1] == "1"
 
 
@@ -421,13 +440,10 @@ def test_armed_not_known_records_for_a_bounded_time_and_says_so(recorder: Record
     recorder.env["UNKNOWN_S"] = "1"
     recorder.armed(None)  # at start-up, before the node answers
     proc = recorder.start()
-    _until(lambda: bool(_recording(recorder)))
-    _until(lambda: "closed" in recorder.log(), 10)
-    assert recorder.states()[-1][3:] in (["?", "waiting"], ["?", "recording"])
-    _until(lambda: recorder.states()[-1][3:] == ["?", "waiting"])
+    _until(lambda: bool(recorder.recordings()))
+    _until(lambda: _last(recorder)[3:] == ["?", "waiting"], 10)
     recorder.armed(True)  # an arm still starts a recording
-    _until(lambda: len(_recording(recorder)) == 2)
-    assert len(recorder.recordings()) == 2
+    _until(lambda: len(recorder.recordings()) == 2)
     out = recorder.stop(proc)
     assert "armed not known for 1 s" in out
 
@@ -435,15 +451,58 @@ def test_armed_not_known_records_for_a_bounded_time_and_says_so(recorder: Record
 def test_the_node_down_and_back_in_flight_continues_the_same_recording(recorder: Recorder) -> None:
     recorder.armed(True)
     recorder.start()
-    _until(lambda: bool(_recording(recorder)))
+    _until(lambda: bool(recorder.recordings()))
     recorder.armed(None)
-    _until(lambda: recorder.states()[-1][3] == "?")
+    _until(lambda: _last(recorder)[3:4] == ["?"])
     time.sleep(1.5)  # more than POST_S: not known is not disarmed
     recorder.armed(True)
-    _until(lambda: recorder.states()[-1][3] == "1")
-    assert len(recorder.recordings()) == 1 and len(recorder.starts()) == 1 and "closed" not in recorder.log()
-    armed = _armed_column(recorder.recordings()[0])
+    _until(lambda: _last(recorder)[3:4] == ["1"])
+    time.sleep(0.5)
+    (directory,) = recorder.recordings()
+    assert len(recorder.starts()) == 1
+    pictures = _pictures(directory)
+    assert pictures == list(range(pictures[0], pictures[0] + len(pictures)))
+    armed = _armed_column(directory)
     assert armed[0] == "1" and "?" in armed and armed[-1] == "1"  # the gap is in the log
+
+
+def test_a_stream_that_drops_in_flight_goes_on_as_the_next_k(recorder: Recorder) -> None:
+    recorder.life.write_text("2")
+    recorder.armed(True)
+    proc = recorder.start()
+    _until(lambda: len(recorder.starts()) >= 2)
+    _until(lambda: any(p.name.startswith("video-001-") for d in recorder.recordings() for p in d.iterdir()))
+    recorder.stop(proc)
+    (directory,) = recorder.recordings()
+    assert {name[:9] for name in _videos(directory)} >= {"video-000", "video-001"}
+    for k in (0, 1):
+        pictures = _pictures(directory, k)
+        assert pictures == list(range(len(pictures)))  # each opening whole, from its first picture
+
+
+def test_a_full_ring_drops_its_oldest_and_says_so(recorder: Recorder) -> None:
+    recorder.env["PRE_S"] = "60"  # would keep 13 pieces
+    recorder.env["RING_MB"] = str(400 / 2**20)  # a piece here: about 150 bytes
+    recorder.armed(False)
+    recorder.start()
+    _until(lambda: len(recorder.states()) >= 30)
+    assert 1 <= len(recorder.pieces()) <= 4 and recorder.recordings() == []
+
+
+def test_a_full_disk_in_flight_keeps_the_ring_bounded_and_goes_on_with_space(recorder: Recorder) -> None:
+    recorder.env["RING_MB"] = str(400 / 2**20)
+    recorder.armed(True)
+    recorder.start()
+    _until(lambda: bool(recorder.recordings()) and bool(recorder.starts()))
+    recorder.free.write_text("1999")
+    _until(lambda: recorder.log()[-1] == "closed")
+    _until(lambda: _last(recorder)[3:] == ["1", "full"])
+    time.sleep(0.5)
+    assert len(recorder.starts()) == 1 and len(recorder.pieces()) <= 4
+    recorder.free.write_text("2000")
+    _until(lambda: len(recorder.starts()) == 2)
+    (directory,) = recorder.recordings()
+    _until(lambda: any(name.startswith("video-001-") for name in _videos(directory)))
 
 
 def test_a_full_disk_while_waiting_stops_the_ring_and_an_arm_waits_for_space(recorder: Recorder) -> None:
@@ -455,12 +514,15 @@ def test_a_full_disk_while_waiting_stops_the_ring_and_an_arm_waits_for_space(rec
     recorder.armed(True)
     _until(lambda: bool(recorder.recordings()))
     time.sleep(0.5)
-    assert len(recorder.starts()) == 1 and recorder.states()[-1][3:] == ["1", "full"]
+    assert len(recorder.starts()) == 1 and _last(recorder)[3:] == ["1", "full"]
+    (directory,) = recorder.recordings()
+    assert _videos(directory) == []  # nothing moved while full
     recorder.free.write_text("2000")
-    _until(lambda: bool(_recording(recorder)))
+    _until(lambda: len(_videos(directory)) >= 2)
 
 
-def test_no_ring_when_it_would_not_be_in_memory(recorder: Recorder, tmp_path: Path) -> None:
+def test_without_a_ring_in_memory_it_writes_straight_to_the_disk_while_armed(
+        recorder: Recorder, tmp_path: Path) -> None:
     (tmp_path / "ring").mkdir()
     recorder.env["RING"] = str(tmp_path / "ring")
     if os.statvfs(tmp_path).f_fsid == os.statvfs("/dev/shm").f_fsid:
@@ -470,6 +532,9 @@ def test_no_ring_when_it_would_not_be_in_memory(recorder: Recorder, tmp_path: Pa
     _until(lambda: len(recorder.states()) >= 5)
     assert recorder.starts() == [] and list((tmp_path / "ring").iterdir()) == []
     recorder.armed(True)
-    _until(lambda: bool(_recording(recorder)))
-    assert "video-000-%05d.mkv" in _recording(recorder)[0]
+    _until(lambda: bool(recorder.starts()))
+    (directory,) = recorder.recordings()
+    assert f"{directory}/video-000-%05d.mkv" in recorder.starts()[0] and "-segment_time 60" in recorder.starts()[0]
+    recorder.armed(False)
+    _until(lambda: recorder.log()[-1] == "closed")  # POST_S 0.5 later: stopped, nothing runs while waiting
     assert "is not in memory" in recorder.stop(proc)
