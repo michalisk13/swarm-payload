@@ -13,10 +13,15 @@ Rules kept here (each has a test):
 - **A frame whose capture sigma is over the node's bound is still sent, with its true sigma.** The node
   accepts it and holds (`capture-uncertain`), which says on the wire what is wrong. `CameraFit` says the same
   on our side, lock or no lock, so it is known before the drone needs the stream.
-- **One object per track id.** The locked track is the nearest detection of the same subject within a gate of
-  its last position. Missed frames are sent as `visible: false`. After `max_missed_frames` in a row the track
-  is over for good: the lock keeps getting `visible: false`, and whatever is seen then is proposed as a
-  candidate under a new id.
+- **One object per track id** (track.py: a constant-velocity Kalman filter, gated nearest neighbour in the
+  Mahalanobis distance). Missed frames are sent as `visible: false`. The locked track coasts until the
+  node's own lost-after time (`welcome` `limits.lost_after_ms`) without a detection, so a target that comes
+  back while the node still holds the lock is measured under the same id; an unlocked track is over after
+  `max_missed_frames` looked-at frames. A blind camera (streamhealth.py) sends nothing: the node sees
+  silence, which the contract reads as "the stream died", not "looked and saw nothing".
+- **A relock follows the previous lock.** After a locked track ends (the node released it, or it was over),
+  the next track of that subject is the detection nearest the old track's prediction within the relock gate,
+  for `relock_window_s`; a detection outside it is refused and counted, never the most confident in frame.
 - **Nothing survives a connection** (contract R2): a Session is one connection.
 """
 
@@ -26,11 +31,12 @@ import math
 import re
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .model import CaptureBasis, Detection, Frame
 from .reports import CameraModel
+from .track import Motion, Track
 
 MS = 1_000_000
 NS = 1_000_000_000
@@ -47,6 +53,9 @@ ANGLE_MARGIN_RAD = 0.02
 BACKOFF_INITIAL_S, BACKOFF_FACTOR, BACKOFF_MAX_S = 0.5, 2.0, 5.0
 CAPTURE_SIGMA_DEFAULT_US: dict[str, int] = {"mid_exposure_row": 1000, "frame_start": 20_000, "arrival": 50_000}
 MAX_LABELS = 32
+LOST_AFTER_DEFAULT_S = 3.0  # the contract's lost-after, used until `welcome` states the node's own
+MAX_LOST_AFTER_S = 30.0  # a node's value is believed up to this: a coasting track is never kept for ever
+RELOCK_WINDOW_DEFAULT_S = 15.0
 
 PING_INTERVAL_S = 1.5  # the contract asks for one at least every 2 s while idle
 CANDIDATE_INTERVAL_S = 0.5
@@ -161,36 +170,6 @@ def observe(frame: Frame, detections: Sequence[Detection], camera: CameraModel, 
                               size_x, size_y, u / frame.width, v / frame.width))
     sigma = capture_sigma_us if capture_sigma_us is not None else frame.sigma_us
     return Observation(frame.capture_mono_ns, frame.basis, sigma, tuple(targets))
-
-
-# ---- one target across frames -----------------------------------------------------------------------
-
-
-class Track:
-    """One object followed by position only: the nearest detection of its subject within `gate` (in frame
-    widths) of where it was last seen. No motion model: a target that moves more than the gate between two
-    processed frames, or comes back further away than that, is another object as far as this can tell."""
-
-    def __init__(self, track_id: str, first: Target, gate: float, max_missed: int) -> None:
-        self.id, self.subject = track_id, first.subject
-        self.gate, self.max_missed = gate, max_missed
-        self.u, self.v = first.u, first.v
-        self.missed = 0
-
-    @property
-    def over(self) -> bool:
-        return self.missed > self.max_missed
-
-    def update(self, obs: Observation) -> Target | None:
-        near = [(math.hypot(t.u - self.u, t.v - self.v), i) for i, t in enumerate(obs.targets)
-                if t.subject == self.subject]
-        distance, index = min(near, default=(math.inf, -1))
-        if distance > self.gate:
-            self.missed += 1
-            return None
-        target = obs.targets[index]
-        self.u, self.v, self.missed = target.u, target.v, 0
-        return target
 
 
 # ---- the node's limits and whether this camera meets them -------------------------------------------
@@ -339,8 +318,15 @@ class Session:
     now, in order. Not thread-safe: the link's worker owns it."""
 
     def __init__(self, hello: Hello, track_ids: Iterator[int], now_ns: int, *, gate: float, max_missed: int,
-                 count: Count, note: Note = lambda event, fields: None, propose: bool = False) -> None:
-        self.hello, self.gate, self.max_missed = hello, gate, max_missed
+                 count: Count, note: Note = lambda event, fields: None, propose: bool = False,
+                 motion: Motion | None = None, lost_after_s: float = LOST_AFTER_DEFAULT_S,
+                 relock_gate: float | None = None, relock_window_s: float = RELOCK_WINDOW_DEFAULT_S) -> None:
+        self.hello, self.max_missed = hello, max_missed
+        # `gate` is the Euclidean ceiling of the association (frame widths); the filter's own gate is inside it.
+        self.motion = replace(motion or Motion(), max_gate=gate)
+        self.relock_gate = gate if relock_gate is None else relock_gate
+        # Replaced by the node's own lost-after when `welcome` carries it: the locked track coasts that long.
+        self.lost_after_s, self.relock_window_s = lost_after_s, relock_window_s
         self.count, self.note = count, note
         self.propose = propose  # propose unasked while idle (the conformance driver only)
         self._track_ids = track_ids
@@ -355,8 +341,11 @@ class Session:
         self.acquire: Acquire | None = None
         self.last_request_id: str | None = None
         self.track: Track | None = None
+        # The last locked track, kept after it ended for a relock to follow (None: no relock is pending).
+        self.prior: Track | None = None
         self.lock: Lock | None = None
         self.ended_locks: deque[str] = deque(maxlen=MAX_ENDED_LOCKS)
+        self.locked_tracks: deque[str] = deque(maxlen=MAX_ENDED_LOCKS)  # ids that were ever under a lock
         self.last_release: str | None = None
         self.seq = 0
         self.ping_id = 0
@@ -412,6 +401,10 @@ class Session:
         if hfov is None or vfov is None or not (0 < hfov <= 180 and 0 < vfov <= 180):
             raise SessionEnd("invalid-welcome", "the camera has no field of view")
         self.fov_rad = (math.radians(hfov), math.radians(vfov))
+        limits_m = m.get("limits")
+        lost_ms = _number(limits_m.get("lost_after_ms")) if isinstance(limits_m, dict) else None
+        if lost_ms is not None and lost_ms > 0:
+            self.lost_after_s = min(lost_ms / 1000.0, MAX_LOST_AFTER_S)
         self.session_id, self.client_id = str(m.get("session_id"))[:64], str(m.get("client_id"))[:64]
         self.node_version, self.welcome = version, dict(m)
         self.fit = CameraFit(limits, now_ns)
@@ -441,7 +434,9 @@ class Session:
             return []
         self.count("acquire")
         self.acquire = Acquire(request_id, ours, now_ns + int(min(expires, 60_000.0) * MS))
-        self.track = None  # a new question gets a new look: an older track may no longer be where it was
+        # A new question gets a new track, but one that was locked is kept as the prior a relock must follow.
+        self._retire(self.track)
+        self.track = None
         return []  # answered from the next frame, which is newer than any already seen
 
     def _on_granted(self, m: Mapping[str, Any], now_ns: int) -> list[Message]:
@@ -459,6 +454,8 @@ class Session:
             self.ended_locks.append(lock_id)
             return self._out(now_ns, {"type": "release", "lock_id": lock_id, "reason": "not-proposed"})
         self.lock = Lock(lock_id, track.id, str(m["task"]), track.subject, now_ns)
+        self.prior = None  # the relock happened: this track is the one followed now
+        self.locked_tracks.append(track.id)
         self.acquire, self.last_release = None, None
         self.node = NodeState(state="locked")
         self.count("lock-granted")
@@ -507,6 +504,7 @@ class Session:
         self.ended_locks.append(lock.lock_id)
         self.lock, self.last_release = None, reason
         if self.track is not None and self.track.id == lock.track_id:
+            self._retire(self.track)
             self.track = None
         self._sends.clear()
         self.note("guidance-released", {"lock": lock.lock_id, "reason": reason})
@@ -537,13 +535,38 @@ class Session:
             return self._candidate(obs, target, now_ns)
         return []
 
+    def _retire(self, track: Track | None) -> None:
+        """A track stops being followed; one that was ever locked becomes the prior a relock must follow."""
+        if track is not None and track.id in self.locked_tracks:
+            self.prior = track
+
+    def _over(self, track: Track, obs: Observation) -> bool:
+        if self.lock is not None and track.id == self.lock.track_id:
+            # Coasts as long as the node keeps the lock: a target back within lost-after is the same object.
+            return track.unseen_s(obs.capture_mono_ns) > self.lost_after_s
+        return track.missed > self.max_missed
+
     def _follow(self, obs: Observation, now_ns: int) -> Target | None:
         if self.track is not None:
-            target = self.track.update(obs)
-            if not self.track.over:
+            index = self.track.nearest(obs.targets)
+            if index is not None:
+                target = obs.targets[index]
+                if self.track.missed:
+                    self.count("track-reattached")
+                    self.note("guidance-track-reattached", {"track": self.track.id, "missed": self.track.missed,
+                                                            "unseen_s": round(self.track.unseen_s(
+                                                                target.capture_mono_ns), 3)})
+                self.track.take(target)
                 return target
+            self.track.missed += 1
+            if not self._over(self.track, obs):
+                return None
             self.count("track-lost")
+            self._retire(self.track)
             self.track = None
+        prior = self.prior
+        if prior is not None and prior.unseen_s(obs.capture_mono_ns) > self.relock_window_s:
+            self.prior = prior = None
         wanted: tuple[str, ...] = ()
         if self.lock is not None:
             wanted = (self.lock.subject,)
@@ -553,12 +576,22 @@ class Session:
             wanted = self.hello.labels
         for subject in wanted:
             seen = [t for t in obs.targets if t.subject == subject]
-            if seen:
+            if not seen:
+                continue
+            if prior is not None and prior.subject == subject:
+                # A relock: the detection nearest the previous lock's prediction, inside the relock gate.
+                index = prior.nearest(seen, self.relock_gate)
+                if index is None:
+                    self.count("relock-refused:outside-gate")
+                    continue
+                target = seen[index]
+                self.count("relock-followed")
+            else:
                 if len(seen) > 1:
                     self.count("ambiguous-target")  # two of one colour: the more confident one is proposed
                 target = max(seen, key=lambda t: t.confidence_pct)
-                self.track = Track(f"trk-{next(self._track_ids)}", target, self.gate, self.max_missed)
-                return target
+            self.track = Track(f"trk-{next(self._track_ids)}", target, self.motion)
+            return target
         return None
 
     def _unsendable(self, capture_ns: int, target: Target | None, now_ns: int) -> str | None:
@@ -655,6 +688,7 @@ class Session:
             "lock": None if lock is None else {"id": lock.lock_id, "track": lock.track_id, "subject": lock.subject,
                                                "missed": self.track.missed if self.track is not None
                                                and self.track.id == lock.track_id else None},
+            "lost_after_s": self.lost_after_s, "relock_pending": self.prior is not None,
             "last_release": self.last_release, "seq": self.seq,
             "node": {"state": n.state, "gate": n.gate, "reason": n.reason, "rate_hz": n.rate_hz,
                      "accepted": n.accepted, "dropped": dict(n.dropped)},

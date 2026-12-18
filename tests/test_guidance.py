@@ -228,20 +228,65 @@ def test_target_lost_for_a_few_frames_is_the_same_track() -> None:
     assert m["visible"] and m["track_id"] == track
 
 
-def test_target_lost_for_longer_is_a_new_track_and_never_measured_as_the_old_one() -> None:
+def test_a_locked_target_coasts_until_the_nodes_lost_after_and_comes_back_under_its_own_id() -> None:
+    # 2026-12-18, flight 3: the stream went blind for 2.0 s and the target pad came back 2 px from where it was;
+    # after 25 frames the track had been given up, the lock got `visible: false` and the pad a new id.
     r = Rig(max_missed=3)
     track = r.lock()
-    for _ in range(4):
-        assert r.see()[0]["visible"] is False
+    for _ in range(50):  # two seconds without it: far more than max_missed, less than lost_after (3 s)
+        [m] = r.see()
+        assert m["visible"] is False
+    [m] = r.see(pad(x=642))
+    assert m["visible"] and m["track_id"] == track
+    assert r.counts["track-reattached"] == 1 and r.counts["track-lost"] == 0
+
+
+def test_the_lost_after_is_the_nodes_own() -> None:
+    r = Rig(max_missed=3, limits={**LIMITS, "lost_after_ms": 1000})
+    track = r.lock()
+    assert r.s.lost_after_s == 1.0
+    for _ in range(26):  # just over a second
+        r.see()
+    assert r.counts["track-lost"] == 1
     measurement, candidate = r.see(pad())
-    assert measurement["type"] == "measurement" and measurement["visible"] is False
-    assert candidate["type"] == "candidate" and candidate["track_id"] != track
+    assert measurement["visible"] is False and "track_id" not in measurement
+    assert candidate["type"] == "candidate" and candidate["track_id"] != track  # never measured as the old one
+
+
+def test_after_a_lost_lock_the_relock_follows_the_old_track_not_the_most_confident() -> None:
+    r = Rig(max_missed=3)
+    r.lock()
+    for _ in range(80):  # over 3 s: the node releases it as lost
+        r.see()
     r.node(released(reason="lost"))
     r.node(acquire("req-2"))
-    [again] = r.see(pad())
-    r.node(granted(again["track_id"], "L2"))
-    [m] = r.see(pad())
-    assert (m["lock_id"], m["track_id"], m["visible"]) == ("L2", again["track_id"], True)
+    # Another red, more confident, far from where the lock was; the old target pad near it, less confident.
+    [c] = r.see(pad(x=1100, y=600, confidence=0.99), pad(x=650, confidence=0.6))
+    assert c["confidence_pct"] == 60 and r.counts["relock-followed"] == 1
+    r.node(granted(c["track_id"], "L2"))
+    [m] = r.see(pad(x=1100, y=600, confidence=0.99), pad(x=652, confidence=0.6))
+    assert (m["lock_id"], m["track_id"], m["confidence_pct"]) == ("L2", c["track_id"], 60)
+
+
+def test_a_relock_refuses_what_is_outside_its_gate() -> None:
+    r = Rig(max_missed=3)
+    r.lock()
+    r.node(released(reason="lost"))
+    r.node(acquire("req-2"))
+    assert r.see(pad(x=1100, y=600, confidence=0.99)) == []  # 470 px from the old lock: not proposed
+    assert r.counts["relock-refused:outside-gate"] == 1
+    [c] = r.see(pad(x=660))
+    assert c["type"] == "candidate"
+
+
+def test_a_relock_is_free_again_after_its_window() -> None:
+    r = Rig(max_missed=3)
+    r.lock()
+    r.node(released(reason="lost"))
+    r.clock.advance(16.0)  # relock_window_s 15
+    r.node(acquire("req-2"))
+    [c] = r.see(pad(x=1100, y=600, confidence=0.99))
+    assert c["type"] == "candidate" and r.s.prior is None
 
 
 def test_the_nearest_of_the_same_colour_is_followed_and_a_far_one_is_not() -> None:

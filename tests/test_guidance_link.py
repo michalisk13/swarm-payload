@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +158,17 @@ def test_unconfirmed_gimbal_and_failed_detection_send_nothing(server: FakeWsServ
     rig.show(pad())
     assert conn.next(kind="measurement")["seq"] == 1
     assert rig.counter("dropped:gimbal-unconfirmed") == 1 and conn.messages("measurement")[1:] == []
+
+
+def test_a_blind_camera_sends_silence_not_visible_false(server: FakeWsServer, rig: Rig) -> None:
+    # 2026-12-18, flight 3: 2 s of decoder-concealed grey frames were reported as "looked and saw nothing".
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    for _ in range(3):
+        rig.link.show(replace(frame(), blind="grey"), [], True, 0, 0)
+    rig.show(pad())
+    assert conn.next(kind="measurement")["visible"] is True
+    assert conn.messages("measurement")[1:] == [] and rig.counter("dropped:camera-blind:grey") == 3
 
 
 def test_stale_frames_never_reach_the_wire_and_readiness_says_why(server: FakeWsServer, rig: Rig) -> None:

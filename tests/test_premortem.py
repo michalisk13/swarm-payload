@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import yaml
 from conftest import ScriptedNode, make_config
@@ -79,7 +80,9 @@ def test_a_camera_attached_after_start_is_found_and_detection_recovers_without_a
     cams: list[FakePicamera2] = []
 
     def factory(num: int) -> FakePicamera2:
-        cams.append(FakePicamera2(num, fps=20))
+        # A picture, not a blank frame: a blank one is a blind camera (streamhealth.py) and gives no sighting.
+        cams.append(FakePicamera2(num, fps=20, image=lambda seq, w, h: np.random.default_rng(seq).integers(
+            0, 256, (h, w, 3), np.uint8)))
         return cams[-1]
 
     source = Picamera2Source(cfg.camera, factory=factory, infos=lambda: [dict(i) for i in present])

@@ -5,8 +5,13 @@ that variable (tests, benches, the preview) nothing is written. Lines:
 
 - `start`: boot id, the configuration that decides what a detection means (labels, floor, picture size, gimbal);
 - `f` (one per picture, also when nothing was found): `seq`, capture / receipt / done on the Pi's monotonic clock (ns,
-  the same clock as the node's run record), `looked` (false: the detector failed) and every box, also the ones below the
+  the same clock as the node's run record), `looked` (false: the detector failed), `blind` when the picture was
+  corrupt or blank (streamhealth.py: "grey" or "flat"; absent otherwise) and every box, also the ones below the
   report floor;
+- `r` (one per report sent to the node): the ray's audit trail, what the node was given and from what: the
+  subject, the capture time, the box and its centre in pixels, `angle_x_rad`/`angle_y_rad` (right and down from
+  the optical axis, undistorted), the camera pitch stated with it (null: the node's declared tilt applies) and
+  the gimbal's last read-back attitude with the configured pitch;
 - `status` (every 10 s): the service's status, with wall and monotonic time together to line the clocks up (the wall
   clock is wrong until GPS time arrives).
 
@@ -72,7 +77,11 @@ class DetectionLog:
     def show(self, frame: Frame, detections: list[Detection], looked: bool, start_ns: int, done_ns: int) -> None:
         """On the detector's thread (videofeed.DetectorTap). Keeps no reference to the picture itself."""
         self._put((frame.seq, frame.capture_mono_ns, frame.received_mono_ns, start_ns, done_ns, frame.width,
-                   frame.height, looked, tuple(detections)))
+                   frame.height, looked, tuple(detections), frame.blind))
+
+    def record(self, fields: dict[str, Any]) -> None:
+        """Any thread: one report's audit line (`t: r`). Never blocks; a full queue drops and counts it."""
+        self._put({"t": "r", "mono_ns": self.now_ns(), **fields})
 
     def status(self, snapshot: dict[str, Any]) -> None:
         now = self.now_ns()
@@ -126,11 +135,14 @@ class DetectionLog:
     def _line(item: dict[str, Any] | tuple[Any, ...]) -> dict[str, Any]:
         if isinstance(item, dict):
             return item
-        seq, capture, received, start, done, width, height, looked, found = item
-        return {"t": "f", "seq": seq, "capture_mono_ns": capture, "received_mono_ns": received, "start_mono_ns": start,
-                "done_mono_ns": done, "size": [width, height], "looked": looked,
+        seq, capture, received, start, done, width, height, looked, found, blind = item
+        line = {"t": "f", "seq": seq, "capture_mono_ns": capture, "received_mono_ns": received,
+                "start_mono_ns": start, "done_mono_ns": done, "size": [width, height], "looked": looked,
                 "boxes": [[d.label, round(float(d.confidence), 3), *(round(float(v), 1) for v in
                           (d.x_min, d.y_min, d.x_max, d.y_max))] for d in found]}
+        if blind is not None:
+            line["blind"] = blind
+        return line
 
     def _write(self, line: dict[str, Any]) -> None:
         assert self._file is not None

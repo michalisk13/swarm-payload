@@ -42,6 +42,7 @@ from .logs import log
 from .metrics import Metrics
 from .model import Detection, Detector, Frame, FrameSource, Sighting
 from .pipeline import READ_TIMEOUT_S, CameraStage, DetectorStage
+from .streamhealth import StreamHealth
 from .videofeed import DetectorTap, FrameSink, VideoFeed
 from .videoout import VideoOut
 
@@ -74,8 +75,9 @@ class Preview:
         self.metrics = Metrics()
         self.queue = FrameQueue(cfg.pipeline.queue_size)
         self.counted = _Counted()
+        self.stream = StreamHealth(cfg.camera.blind, self.health, now_ns)
         self.camera = CameraStage(source or make_source(cfg.camera), self.queue, self.health, self.stop, now_ns,
-                                  cfg.camera.fps, self.metrics)
+                                  cfg.camera.fps, self.metrics, self.stream)
         self.detector: DetectorStage | None = None
         if detector_on:
             tap = DetectorTap(detector or make_detector(cfg.detector), self._show, now_ns)
@@ -191,6 +193,7 @@ class Preview:
                        "fps": round(counters.get("frames", 0) / elapsed_s, 2) if elapsed_s > 0 else 0.0,
                        "queue_dropped_oldest": self.queue.dropped_oldest,
                        "source": getattr(self.camera.source, "stats", None),
+                       "stream": self.stream.status(),
                        # For an RTSP camera the capture time is the arrival minus this declared number, so
                        # capture_to_detector_in_ms contains it: it is a setting, not a measurement.
                        "declared_latency_ms": rtsp.latency_ms if rtsp is not None else None},

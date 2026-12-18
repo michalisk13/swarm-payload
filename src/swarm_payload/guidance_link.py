@@ -59,6 +59,7 @@ from .metrics import Metrics
 from .model import Detection, Frame
 from .node import TokenBucket, TokenSource
 from .publisher import NodeContext
+from .track import Motion
 from .videofeed import reported
 from .wsclient import WsClosed, WsConnection, WsError, WsRefused
 
@@ -133,6 +134,12 @@ class GuidanceLink:
         """Every frame the detector was given. One it failed on says nothing about the target: no measurement."""
         if not looked or not self._open:
             return
+        if frame.blind is not None:
+            # The camera showed nothing it could have seen the target in (streamhealth.py): no measurement. The
+            # node then sees silence (the contract's "the stream died": holds at stale_after, releases with
+            # stale-stream), never `visible: false` ("looked and saw nothing"). The track coasts meanwhile.
+            self._count(f"dropped:camera-blind:{frame.blind}")
+            return
         if self.guard is not None and not self.guard.confirmed_at(frame.capture_mono_ns):
             self._count("dropped:gimbal-unconfirmed")  # its angles are not those of the mount the node applies
             return
@@ -190,7 +197,10 @@ class GuidanceLink:
         g = self.cfg.guidance
         self.session = Session(self.hello, self._track_ids, now, gate=g.association_gate,
                                max_missed=g.max_missed_frames, count=self._count, note=self._note,
-                               propose=self._propose)
+                               propose=self._propose, motion=Motion(g.accel_sigma, g.measurement_sigma,
+                                                                    g.velocity_sigma, g.gate_probability),
+                               lost_after_s=g.lost_after_s, relock_gate=g.relock_gate,
+                               relock_window_s=g.relock_window_s)
         try:
             self._send(conn, self.session.start(now))
         except WsClosed as closed:

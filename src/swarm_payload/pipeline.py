@@ -27,6 +27,7 @@ from .logs import log
 from .metrics import Metrics
 from .model import Detector, FrameSource, Sighting
 from .node import backoff
+from .streamhealth import StreamHealth
 
 LOG = logging.getLogger("swarm_payload.pipeline")
 NS = 1_000_000_000
@@ -71,9 +72,10 @@ class Retry:
 
 class CameraStage:
     def __init__(self, source: FrameSource, queue: FrameQueue, health: Health, stop: threading.Event,
-                 now_ns: Callable[[], int], fps: float = 10.0, metrics: Metrics | None = None) -> None:
+                 now_ns: Callable[[], int], fps: float = 10.0, metrics: Metrics | None = None,
+                 stream: StreamHealth | None = None) -> None:
         self.source, self.queue, self.health, self.stop, self.now_ns = source, queue, health, stop, now_ns
-        self.metrics = metrics
+        self.metrics, self.stream = metrics, stream
         period = 1.0 / fps
         self.read_timeout_s = min(max(READ_TIMEOUT_S, 1.5 * period), MAX_READ_TIMEOUT_S)
         self.stall_s = max(STALL_S, STALL_PERIODS * period)
@@ -125,6 +127,8 @@ class CameraStage:
         self.health.count("frames")
         if self.metrics is not None:
             self.metrics.observe("capture_to_receipt_ms", (frame.received_mono_ns - frame.capture_mono_ns) / 1e6)
+        if self.stream is not None:
+            frame = self.stream.check(frame)  # marks a corrupt or blank picture: every consumer then knows
         self.queue.put(frame)
 
     def _fault(self, event: str, reason: str, error: Exception) -> None:
@@ -200,6 +204,11 @@ class DetectorStage:
         self.retry.reset()
         self.health.recover("detector")
         self.health.count("frames-detected")
+        if frame.blind is not None:
+            # Boxes found in a decoder's concealment are not sightings (the picture is still drawn and logged).
+            if detections:
+                self.health.count("dropped:camera-blind")
+            return
         rc, pitch = self.cfg.reports, camera_pitch_deg(self.cfg)
         for d in detections:
             why = verdict(rc, d, frame.width, frame.height, pitch)

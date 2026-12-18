@@ -1,0 +1,161 @@
+"""One target followed across frames: a constant-velocity Kalman filter in the image plane, with gated
+nearest-neighbour association. Pure and clock-free: every time is a capture time passed in.
+
+The model (per image axis, independent; positions in frame widths, `u` right and `v` down):
+
+    state x = [p, p'],   x(t+dt) = F x(t) + w,   F = [[1, dt], [0, 1]]
+    w: white acceleration, piecewise constant over dt:  Q = a^2 [[dt^4/4, dt^3/2], [dt^3/2, dt^2]]
+    measurement z = p + n,   n ~ N(0, r^2)
+
+A detection is the track's when its squared Mahalanobis distance to the prediction, d^2 = sum over the two axes
+of y^2 / S (y the innovation, S = P_pp + r^2 its variance), is within the chi-square gate of 2 degrees of
+freedom at probability `gate_probability` (closed form for 2 dof: d^2 <= -2 ln(1 - P)), **and** within
+`max_gate` frame widths of the predicted or of the last measured position. Of the detections that pass, the
+nearest in d^2 is taken (gated nearest neighbour). The ceiling exists because the filter's own gate grows as
+a^2 dt^4 / 4 while it coasts: after 0.5 s it spans the frame, and "anything of that colour anywhere" is not
+the same object. The last measured position is also accepted as a centre because a drone that holds stops the
+image motion the velocity estimate still extrapolates.
+
+Missed frames do not change the estimate: the filter coasts (the prediction is made from the last update to
+the frame's capture time, so its covariance grows with the time without a measurement, blind frames
+included). Who decides when a coasting track is over is the caller (guidance.Session): a locked track lives
+until the node's lost-after time, an unlocked one for `max_missed` looked-at frames.
+
+Parameters (config `guidance:`) were measured on drone 1's flights of 2026-12-18 (README "Lock continuity"):
+over 5332 innovations of 17 tracks of all three colours, turns included, a = 1.0 frame widths/s^2,
+r = 0.003 frame widths and an initial velocity sigma of 0.2 frame widths/s put 5 innovations (0.094 %) outside
+the 99.9 % gate. The image motion is heavier-tailed than a Gaussian (a drone's turns are manoeuvres): the mean
+normalised innovation squared is 0.23 where a consistent filter gives 2, so the filter is conservative (its
+gate is wider than the calm-hover noise needs, about 24 px at 25 fps) to keep the turns inside it.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+NS = 1_000_000_000
+
+
+def chi2_2dof(probability: float) -> float:
+    """The chi-square quantile of 2 degrees of freedom: P(d^2 <= x) = 1 - exp(-x / 2)."""
+    if not 0.0 < probability < 1.0:
+        raise ValueError("a gate probability is within (0, 1)")
+    return -2.0 * math.log1p(-probability)
+
+
+@dataclass(frozen=True, slots=True)
+class Motion:
+    """The filter's noise model and gate (frame widths, seconds)."""
+
+    accel_sigma: float = 1.0  # a: white acceleration, frame widths/s^2
+    meas_sigma: float = 0.003  # r: the box centre's 1-sigma, frame widths (3.8 px at 1280)
+    velocity_sigma: float = 0.2  # a new track's velocity 1-sigma, frame widths/s
+    gate_probability: float = 0.999  # chi-square, 2 dof
+    max_gate: float = 0.15  # frame widths: the Euclidean ceiling on any gate
+
+    @property
+    def threshold(self) -> float:
+        return chi2_2dof(self.gate_probability)
+
+
+class Point(Protocol):
+    """What the track needs of a detection (guidance.Target)."""
+
+    @property
+    def subject(self) -> str: ...
+
+    @property
+    def u(self) -> float: ...
+
+    @property
+    def v(self) -> float: ...
+
+    @property
+    def capture_mono_ns(self) -> int: ...
+
+
+class _Axis:
+    """One axis of the constant-velocity filter: the posterior mean and covariance at the last update."""
+
+    __slots__ = ("p", "p00", "p01", "p11", "v")
+
+    def __init__(self, position: float, meas_var: float, velocity_var: float) -> None:
+        self.p, self.v = position, 0.0
+        self.p00, self.p01, self.p11 = meas_var, 0.0, velocity_var
+
+    def predict(self, dt: float, q: float) -> tuple[float, float, float, float, float]:
+        """The prior at dt after the last update: mean position, velocity, covariance (00, 01, 11)."""
+        q2 = q * q
+        p00 = self.p00 + 2 * dt * self.p01 + dt * dt * self.p11 + q2 * dt ** 4 / 4
+        p01 = self.p01 + dt * self.p11 + q2 * dt ** 3 / 2
+        p11 = self.p11 + q2 * dt * dt
+        return self.p + self.v * dt, self.v, p00, p01, p11
+
+    def update(self, z: float, dt: float, q: float, r2: float) -> None:
+        p, v, p00, p01, p11 = self.predict(dt, q)
+        s = p00 + r2
+        k0, k1 = p00 / s, p01 / s
+        y = z - p
+        self.p, self.v = p + k0 * y, v + k1 * y
+        # Joseph-free form, exact for the scalar measurement: P+ = (I - K H) P-.
+        self.p00, self.p01, self.p11 = (1 - k0) * p00, (1 - k0) * p01, p11 - k1 * p01
+
+
+class Track:
+    """One object followed through its detections. `id` and `subject` never change."""
+
+    def __init__(self, track_id: str, first: Point, motion: Motion) -> None:
+        self.id, self.subject, self.motion = track_id, first.subject, motion
+        r2, v2 = motion.meas_sigma ** 2, motion.velocity_sigma ** 2
+        self._axes = (_Axis(first.u, r2, v2), _Axis(first.v, r2, v2))
+        self.last_ns = first.capture_mono_ns  # capture time of the last detection taken
+        self.u, self.v = first.u, first.v  # the last measured position
+        self.missed = 0  # looked-at frames in a row without it
+        self.updates = 1
+
+    def _dt(self, t_ns: int) -> float:
+        return max(0.0, (t_ns - self.last_ns) / NS)  # a reordered frame is judged at the last update
+
+    def predicted(self, t_ns: int) -> tuple[float, float, float, float]:
+        """Predicted (u, v) at t and the innovation variance of each axis."""
+        dt, q, r2 = self._dt(t_ns), self.motion.accel_sigma, self.motion.meas_sigma ** 2
+        (pu, _, su, _, _), (pv, _, sv, _, _) = (a.predict(dt, q) for a in self._axes)
+        return pu, pv, su + r2, sv + r2
+
+    def distance2(self, point: Point, max_gate: float | None = None) -> float | None:
+        """The squared Mahalanobis distance of a detection of this subject, or None when it is outside the gate.
+        `max_gate` replaces the motion's Euclidean ceiling (a relock's own gate)."""
+        if point.subject != self.subject:
+            return None
+        pu, pv, su, sv = self.predicted(point.capture_mono_ns)
+        d2 = (point.u - pu) ** 2 / su + (point.v - pv) ** 2 / sv
+        near = min(math.hypot(point.u - pu, point.v - pv), math.hypot(point.u - self.u, point.v - self.v))
+        ceiling = self.motion.max_gate if max_gate is None else max_gate
+        if d2 > self.motion.threshold or near > ceiling:
+            return None
+        return d2
+
+    def nearest(self, points: Sequence[Point], max_gate: float | None = None) -> int | None:
+        """Gated nearest neighbour: the index of the detection nearest in d^2 among those within the gate."""
+        best: tuple[float, int] | None = None
+        for i, point in enumerate(points):
+            d2 = self.distance2(point, max_gate)
+            if d2 is not None and (best is None or d2 < best[0]):
+                best = (d2, i)
+        return None if best is None else best[1]
+
+    def take(self, point: Point) -> None:
+        """The detection is this track's: the filter's update at its capture time."""
+        dt, q, r2 = self._dt(point.capture_mono_ns), self.motion.accel_sigma, self.motion.meas_sigma ** 2
+        for axis, z in zip(self._axes, (point.u, point.v), strict=True):
+            axis.update(z, dt, q, r2)
+        self.last_ns = max(self.last_ns, point.capture_mono_ns)
+        self.u, self.v, self.missed = point.u, point.v, 0
+        self.updates += 1
+
+    def unseen_s(self, t_ns: int) -> float:
+        """Seconds from the last detection taken to `t_ns`."""
+        return self._dt(t_ns)

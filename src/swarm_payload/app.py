@@ -53,6 +53,7 @@ from .node import NodeApi, NodeError, TokenSource, load_token
 from .pipeline import CameraStage, DetectorStage, SightingSink
 from .publisher import NodeContext, Publisher
 from .siyi import SiyiClient
+from .streamhealth import StreamHealth
 from .tilt import TiltFollower
 from .videofeed import DetectorTap, FrameSink, VideoFeed
 from .videoout import VideoOut
@@ -65,6 +66,9 @@ HANG_WATCHED = ("camera", "detector", "publisher")
 # Workers that may sit in a bounded network wait longer than the join: daemons, so that a silent socket
 # never holds shutdown. They hold no device (the camera and the accelerator are the joined workers').
 FPS_WINDOW = 26  # pictures the header's frame rate is averaged over: one second at 25 fps
+# The gimbal's status fields an audit line carries (gimbal.GimbalKeeper.status): its last read-back.
+GIMBAL_AUDIT_KEYS = frozenset({"state", "mode", "pitch_read_deg", "roll_read_deg", "yaw_read_deg", "pitch_measured_deg",
+                               "pitch_wanted_deg", "pitch_stated"})
 DAEMON_WORKERS = ("watcher", "gimbal", "guidance", "tilt")
 # The camera stage's counters that tick whenever the stream had to be opened again.
 CAMERA_REOPEN_COUNTERS = ("camera-open-failed", "camera-read-failed", "camera-stall-reopen")
@@ -97,10 +101,8 @@ class App:
                  detector: Detector | None = None, now_ns: Callable[[], int] = time.monotonic_ns,
                  sys_root: Path = thermal.SYS, video: FrameSink | None = None,
                  gimbal_connect: Callable[[], SiyiClient] | None = None) -> None:
-        self.cfg = cfg
-        self.sys_root = sys_root
+        self.cfg, self.sys_root, self.now_ns = cfg, sys_root, now_ns
         self.thermal = thermal.Thermal(None, None)
-        self.now_ns = now_ns
         self.stop = threading.Event()
         self.health = Health(lambda: now_ns() / 1e9)
         for reason in ("starting:camera", "starting:detector", "starting:node"):
@@ -122,8 +124,9 @@ class App:
         self.watcher = Watcher(NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s),
                                cfg.camera, self.context, self.health, self.stop, gimbal_stabilisation(cfg.gimbal),
                                cfg.gimbal.tilt if cfg.gimbal is not None else None)
+        self.stream = StreamHealth(cfg.camera.blind, self.health, now_ns)  # inside the camera stage
         self.camera = CameraStage(source or make_source(cfg.camera), self.queue, self.health, self.stop, now_ns,
-                                  cfg.camera.fps, self.metrics)
+                                  cfg.camera.fps, self.metrics, self.stream)
         sink: SightingSink = self.publisher
         self.gimbal: GimbalKeeper | None = None
         self.tilt: TiltFollower | None = None
@@ -168,9 +171,19 @@ class App:
                 "camera": cfg.camera.backend, "size": [cfg.camera.width, cfg.camera.height],
                 "gimbal": None if cfg.gimbal is None else [cfg.gimbal.mode, cfg.gimbal.pitch_deg]}, now_ns)
             backend = DetectorTap(backend, self.detection_log.show, now_ns)
+            self._audit_reports(self.detection_log)
         self.detector = DetectorStage(backend, cfg, self.queue, sink, self.health, self.stop, now_ns, self.metrics)
         self._shown_ns: deque[int] = deque(maxlen=FPS_WINDOW)  # the detector's thread only
         self.threads: dict[str, threading.Thread] = {}
+
+    def _audit_reports(self, detection_log: DetectionLog) -> None:
+        """Every report's ray goes to the detection log, with the gimbal's last read-back, for the audit."""
+        self.publisher.audit = detection_log.record
+        gimbal, cfg = self.gimbal, self.cfg.gimbal
+        if gimbal is not None and cfg is not None:
+            pitch = cfg.pitch_deg
+            self.publisher.gimbal_attitude = lambda: {
+                "configured_pitch_deg": pitch, **{k: v for k, v in gimbal.status().items() if k in GIMBAL_AUDIT_KEYS}}
 
     def _camera_reopens(self) -> int:
         return sum(self.health.counters[name] for name in CAMERA_REOPEN_COUNTERS)
@@ -271,6 +284,8 @@ class App:
             "detector": getattr(self.detector.detector, "info", None),
             # The camera source's own counters, where it keeps any (rtsp: overwritten and stale frames).
             "camera": getattr(self.camera.source, "stats", None),
+            # Corrupt or blank pictures and gaps in the stream (streamhealth.py).
+            "stream": self.stream.status(),
             # None: not configured (the service never talks to the gimbal) / video out is off.
             "gimbal": self.gimbal.status() if self.gimbal is not None else None,
             # None: gimbal.tilt.dynamic is off (one fixed pitch). Else what the node asks for, or why it is held.

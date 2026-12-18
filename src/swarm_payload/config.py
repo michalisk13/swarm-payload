@@ -104,6 +104,18 @@ class RtspConfig:
 
 
 @dataclass(frozen=True)
+class BlindConfig:
+    """Corrupt and blank frames and stream gaps: streamhealth.py has the thresholds' evidence."""
+
+    enabled: bool = True
+    grey_fraction: float = 0.40
+    grey_tolerance: int = 12
+    flat_std: float = 2.0
+    stride: int = 8
+    gap_ms: float = 250.0
+
+
+@dataclass(frozen=True)
 class CameraConfig:
     backend: Literal["picamera2", "video", "rtsp", "synthetic"] = "synthetic"
     camera_id: str = "front"  # the API v2 camera (GET /api/v2/self/cameras) these frames come from
@@ -128,6 +140,8 @@ class CameraConfig:
     # because the row term is then unknown (docs/design: "Capture time").
     readout_us: int | None = None
     rtsp: RtspConfig | None = None  # required for the rtsp backend; checked, then unused, by the others
+    # Corrupt and blank frames, and stream gaps (streamhealth.py: the thresholds and their evidence).
+    blind: BlindConfig = field(default_factory=BlindConfig)
 
 
 @dataclass(frozen=True)
@@ -330,11 +344,23 @@ class GuidanceConfig:
     default. The address and the token are `node.url` and `node.token_file`; every limit is the node's."""
 
     enabled: bool = False
-    # How far, in frame widths, the locked target may be from where it was last seen to be the same one.
+    # The association (track.py, README "Lock continuity"): a constant-velocity Kalman filter in the image plane,
+    # gated nearest neighbour in the Mahalanobis distance at `gate_probability` (chi-square, 2 dof), never
+    # further than `association_gate` frame widths from the predicted or last measured position. The noise
+    # model was measured on drone 1's flights of 2026-12-18.
     association_gate: float = 0.15
-    # Frames in a row without it after which the track is over (25: one second at 25 fps). It is then reported
-    # not visible until the node ends the lock (3 s without a usable measurement), and proposed under a new id.
+    gate_probability: float = 0.999
+    accel_sigma: float = 1.0  # frame widths/s^2
+    measurement_sigma: float = 0.003  # frame widths
+    velocity_sigma: float = 0.2  # frame widths/s, a new track's
+    # Looked-at frames in a row without it after which an UNLOCKED track is over (25: one second at 25 fps).
+    # A locked track coasts until the node's lost-after (welcome limits.lost_after_ms, else lost_after_s).
     max_missed_frames: int = 25
+    lost_after_s: float = 3.0
+    # After a lock ends, the next track of its subject is the detection nearest the old track's prediction,
+    # within relock_gate frame widths, for relock_window_s; one outside the gate is refused.
+    relock_gate: float = 0.15
+    relock_window_s: float = 15.0
 
 
 @dataclass(frozen=True)
@@ -431,6 +457,19 @@ def _node(s: _Section) -> NodeConfig:
     return out
 
 
+def _blind(s: _Section) -> BlindConfig:
+    out = BlindConfig(
+        enabled=s.flag("enabled", BlindConfig.enabled),
+        grey_fraction=float(s.num("grey_fraction", BlindConfig.grey_fraction, 0.05, 1.0)),
+        grey_tolerance=s.num("grey_tolerance", BlindConfig.grey_tolerance, 0, 64, integer=True),
+        flat_std=float(s.num("flat_std", BlindConfig.flat_std, 0.0, 50.0)),
+        stride=s.num("stride", BlindConfig.stride, 1, 64, integer=True),
+        gap_ms=float(s.num("gap_ms", BlindConfig.gap_ms, 20.0, 10_000.0)),
+    )
+    s.done()
+    return out
+
+
 def _camera(s: _Section) -> CameraConfig:
     backend = s.text("backend", "synthetic", ("picamera2", "video", "rtsp", "synthetic"))
     out = CameraConfig(
@@ -451,6 +490,7 @@ def _camera(s: _Section) -> CameraConfig:
         readout_us=s.opt_int("readout_us", 1, 200_000),
         # Like the detector's blocks, checked whenever it is written, whichever backend is selected.
         rtsp=_rtsp(s.section("rtsp")) if s.data.get("rtsp") is not None else None,
+        blind=_blind(s.section("blind")),
     )
     s.used.add("rtsp")
     if out.sensor_id is None and out.sensor_model is None:
@@ -820,6 +860,13 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         enabled=s.flag("enabled", False),
         association_gate=float(s.num("association_gate", GuidanceConfig.association_gate, 0.01, 1.0)),
         max_missed_frames=s.num("max_missed_frames", GuidanceConfig.max_missed_frames, 0, 300, integer=True),
+        gate_probability=float(s.num("gate_probability", GuidanceConfig.gate_probability, 0.5, 0.999999)),
+        accel_sigma=float(s.num("accel_sigma", GuidanceConfig.accel_sigma, 0.001, 100.0)),
+        measurement_sigma=float(s.num("measurement_sigma", GuidanceConfig.measurement_sigma, 0.0001, 0.1)),
+        velocity_sigma=float(s.num("velocity_sigma", GuidanceConfig.velocity_sigma, 0.001, 10.0)),
+        lost_after_s=float(s.num("lost_after_s", GuidanceConfig.lost_after_s, 0.1, 30.0)),
+        relock_gate=float(s.num("relock_gate", GuidanceConfig.relock_gate, 0.01, 1.0)),
+        relock_window_s=float(s.num("relock_window_s", GuidanceConfig.relock_window_s, 0.0, 120.0)),
     )
     s.done()
     if out.enabled and len(set(reports.subjects.values())) > MAX_GUIDANCE_LABELS:

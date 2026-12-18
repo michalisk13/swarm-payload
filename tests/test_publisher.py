@@ -54,6 +54,25 @@ def test_publishes_with_the_capture_time_after_the_pose_wait(node: ScriptedNode)
     assert health.counters["accepted"] == 1
 
 
+def test_every_report_leaves_an_audit_line_with_its_angles_and_the_gimbal(node: ScriptedNode) -> None:
+    clock = FakeClock()
+    pub, _ = make(node, clock)
+    lines: list[dict[str, object]] = []
+    pub.audit = lines.append
+    pub.gimbal_attitude = lambda: {"pitch_read_deg": -44.8, "configured_pitch_deg": -45.0}
+    t = offer(pub, clock)
+    clock.advance(0.4)
+    drain(pub, clock, 0.2)
+    (post,) = node.calls("POST", REPORTS)
+    (line,) = lines
+    body = post["body"]["body"]
+    assert (line["angle_x_rad"], line["angle_y_rad"]) == (body["angle_x_rad"], body["angle_y_rad"])
+    assert line["capture_mono_ns"] == t and line["key"] == post["headers"]["Idempotency-Key"]
+    assert line["box_px"] == [300.0, 200.0, 340.0, 240.0] and line["centre_px"] == [320.0, 220.0]
+    assert line["camera_pitch_deg"] is None and line["gimbal"] == {"pitch_read_deg": -44.8,
+                                                                    "configured_pitch_deg": -45.0}
+
+
 def test_latest_wins_and_the_interval_paces_a_subject(node: ScriptedNode) -> None:
     clock = FakeClock()
     pub, health = make(node, clock)

@@ -113,11 +113,11 @@ reports:
   # 0 0 top left. Optional per region: pitch_min_deg / pitch_max_deg (the region applies only while the
   # configured camera pitch, gimbal.pitch_deg, is within them) and touching_edge: true (only boxes clipped by
   # the picture's border). Default: no mask. Measure it per airframe from a recording (README, "Which
-  # detections are reported"). Drone 1's left landing leg with its red band, flights of 2026-12-18:
+  # detections are reported"). Drone 1's landing legs with their red bands, flights of 2026-12-18 (all 87 boxes
+  # of the leg seen on the video, centres x 0..218 y 478..713 px, plus the right leg once at 1246, 704; ~25 px margin):
   # airframe_mask:
-  #   - rect: [0.0, 0.55, 0.08, 1.0]   # at any tilt (seen at -35 in the climb and when the drone leans)
-  #   - rect: [0.0, 0.40, 0.12, 1.0]   # at a steep tilt the leg reaches further into the picture
-  #     pitch_max_deg: -50
+  #   - rect: [0.0, 0.63, 0.19, 1.0]   # left leg: comes and goes with the drone's lean (turns, braking)
+  #   - rect: [0.92, 0.90, 1.0, 1.0]   # right leg, bottom-right corner
 
 status:
   path: /run/swarm-payload/status.json
