@@ -223,16 +223,18 @@ def test_with_the_stream_clock_a_late_frame_keeps_its_true_capture_time(rig: Cal
     for i in range(40):
         r.feed(cap, Image(i, pts_ms=40.0 * i))
         frame = r.source.read(0.5)
-        assert frame is not None
-        # Until enough frames were seen: the arrival and its wider sigma, said as such.
-        assert frame.sigma_us == (25_000 if i < 24 else 6_000)
+        # Until enough frames were seen the stream clock is not known and the frame is dropped, never timed from its
+        # arrival (it may have come seconds after its capture).
+        assert (frame is None) == (i < 24)
+        assert frame is None or frame.sigma_us == 6_000
         r.clock.advance(0.040)
     r.clock.advance(0.030)  # this one comes 30 ms late
     r.feed(cap, Image(40, pts_ms=1600.0))
     frame = r.source.read(0.5)
     assert frame is not None and frame.received_mono_ns == pytest.approx(start + 1_630_000_000, abs=10)
     assert frame.capture_mono_ns == pytest.approx(start + (1600 - 90) * 1_000_000, abs=10)
-    assert r.source.stats["stream_clock_fallbacks"] == 24 and r.source.stats["stream_clock_steps"] == 0
+    assert r.source.stats["stream_clock_dropped"] == 24 and r.source.stats["stream_clock_steps"] == 0
+    assert r.source.stats["stream_clock_fallbacks"] == 0 and r.source.stats["stream_clock_late"] == 0
 
 
 def test_cv2_numbers_the_stream_timestamp_as_this_code_does() -> None:
@@ -724,3 +726,62 @@ def test_the_ffmpeg_decoder_is_opened_with_one_thread(monkeypatch: pytest.Monkey
     pairs = dict(zip(params[::2], params[1::2], strict=True))
     assert pairs[cv2.CAP_PROP_N_THREADS] == 1
     assert pairs[cv2.CAP_PROP_OPEN_TIMEOUT_MSEC] == 5000 and pairs[cv2.CAP_PROP_READ_TIMEOUT_MSEC] == 5000
+
+
+def test_a_late_burst_is_timed_true_counted_and_never_dropped_or_mis_timed(rig: Callable[..., Rig]) -> None:
+    """Third round: frames 1.8 s late flushed at once. With the stream clock known their capture times are their own;
+    frames while it is not known are dropped, never timed from their arrival."""
+    cap = FakeCapture()
+    cfg = replace(camera_config(latency_ms=90, latency_sigma_ms=25, stream_clock_sigma_ms=6), fps=25)
+    r = rig(cap, cfg=cfg)
+    r.source.open()
+    start = r.clock()
+    for i in range(60):
+        r.feed(cap, Image(i, pts_ms=40.0 * i))
+        r.source.read(0.5)
+        r.clock.advance(0.040)
+    r.clock.advance(1.8)  # a stall: nothing arrives, then the backlog at once
+    seen = []
+    for i in range(60, 105):
+        r.feed(cap, Image(i, pts_ms=40.0 * i))
+        frame = r.source.read(0.5)
+        if frame is not None:
+            seen.append((i, frame))
+    assert seen and all(abs(f.capture_mono_ns - (start + (40 * i - 90) * 1_000_000)) < 3_000_000 for i, f in seen)
+    assert r.source.stats["stream_clock_late"] >= 40 and r.source.stats["stream_clock_steps"] == 0
+    assert r.source.stats["stream_clock_fallbacks"] == 0
+
+
+def test_a_restarted_camera_drops_its_first_frames_instead_of_timing_them_from_arrival(rig: Callable[..., Rig]) -> None:
+    cap, cap2 = FakeCapture(), FakeCapture()
+    cfg = replace(camera_config(latency_ms=90, latency_sigma_ms=25, stream_clock_sigma_ms=6), fps=25)
+    r = rig(cap, cap2, cfg=cfg)
+    r.source.open()
+    for i in range(40):
+        r.feed(cap, Image(i, pts_ms=40.0 * i))
+        r.source.read(0.5)
+        r.clock.advance(0.040)
+    r.source.close()
+    r.source.open()  # the camera restarted: its timestamps start again, and the clock with them
+    dropped = r.source.stats["stream_clock_dropped"]
+    got = []
+    for i in range(40):
+        r.feed(cap2, Image(i, pts_ms=40.0 * i))
+        got.append(r.source.read(0.5))
+        r.clock.advance(0.040)
+    assert got[:24] == [None] * 24 and all(f is not None for f in got[24:])
+    assert r.source.stats["stream_clock_dropped"] == dropped + 24
+
+
+def test_a_clock_that_stays_unknown_falls_back_to_arrival_times_and_says_so(rig: Callable[..., Rig]) -> None:
+    cap = FakeCapture()
+    cfg = replace(camera_config(latency_ms=90, latency_sigma_ms=25, stream_clock_sigma_ms=6), fps=25)
+    r = rig(cap, cfg=cfg)
+    r.source.open()
+    frames = []
+    for i in range(80):  # timestamps that do not tick evenly (7 ms jitter on a 40 ms grid): no clock is ever known
+        r.feed(cap, Image(i, pts_ms=40.0 * i + (7.0 if i % 2 else 0.0)))
+        frames.append(r.source.read(0.5))
+        r.clock.advance(0.040)
+    assert frames[0] is None and any(f is not None for f in frames)
+    assert r.source.stats["stream_clock_unusable"] == 1 and r.source.stats["stream_clock_fallbacks"] > 0

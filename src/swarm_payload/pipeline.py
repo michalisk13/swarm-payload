@@ -125,6 +125,12 @@ class CameraStage:
         self.health.recover("camera-stalled")
         self.health.recover("camera")
         self.health.count("frames")
+        stats = getattr(self.source, "stats", None)
+        if isinstance(stats, dict) and stats.get("stream_clock_unusable"):
+            # Frames are timed from their arrival again: a late one would be mis-timed (cameras.py UNSURE_DROP_S).
+            self.health.degrade("camera-clock", "the stream's timestamps are unusable: frames are timed from their arrival")
+        else:
+            self.health.recover("camera-clock")
         if self.metrics is not None:
             self.metrics.observe("capture_to_receipt_ms", (frame.received_mono_ns - frame.capture_mono_ns) / 1e6)
         if self.stream is not None:

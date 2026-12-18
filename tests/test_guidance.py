@@ -142,14 +142,17 @@ def test_acquire_for_a_label_we_do_not_know_is_not_answered() -> None:
 def test_stale_future_and_old_frames_are_dropped_and_counted() -> None:
     r = Rig()
     r.lock()
+    r.clock.advance(0.5)  # every frame below is captured after the one before (a session refuses the others)
     r.age_ms = 99.0  # would be over 100 ms by the time the node has it
     assert r.see(pad()) == [] and r.counts["dropped:stale"] == 1
+    r.clock.advance(0.5)
     r.age_ms = -150.0
     assert r.see(pad()) == [] and r.counts["dropped:future"] == 1
+    r.clock.advance(0.5)
     r.age_ms = 20.0
     assert len(r.see(pad())) == 1
-    r.age_ms = 70.0  # taken before the last one sent
-    assert r.see(pad()) == [] and r.counts["dropped:out-of-order"] == 1
+    r.age_ms = 70.0  # taken before the last one sent: refused before the track sees it
+    assert r.see(pad()) == [] and r.counts["dropped:out-of-order-frame"] == 1
 
 
 def test_limits_are_the_nodes_not_ours() -> None:
@@ -739,3 +742,18 @@ def test_a_rival_that_looks_a_little_better_does_not_outrank_the_candidate_the_f
 
     assert taken({640: 0.55, 670: 0.70}) == 640  # looks 0.15 better, 30 px further: the expected one stays
     assert taken({640: 0.20, 670: 0.95}) == 670  # looks 0.75 better: the look counts
+
+
+def test_a_frame_captured_no_later_than_the_last_is_refused_before_the_track_sees_it() -> None:
+    """Third round: the guard was at the send step only; the track had already taken the older frame's position."""
+    r = Rig()
+    r.lock()
+    for _ in range(6):
+        r.see(pad(x=640))
+    before = r.s.track.position[0]  # type: ignore[union-attr]
+    f = frame(age_ms=r.age_ms, now_ns=r.clock() - 400_000_000, sigma_us=r.sigma_us)  # captured 0.4 s earlier
+    obs = observe(f, [pad(x=900)], MODEL, SUBJECTS)
+    assert r.s.on_frame(obs, r.clock()) == []
+    assert r.counts["dropped:out-of-order-frame"] == 1 and r.s.track.position[0] == before  # type: ignore[union-attr]
+    r.see(pad(x=640))  # the next frame in order is taken as ever
+    assert r.counts["dropped:out-of-order-frame"] == 1

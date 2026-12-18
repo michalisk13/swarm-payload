@@ -85,3 +85,51 @@ def test_a_camera_that_restarts_its_clock_starts_again() -> None:
     run(clock, jittered(100))
     out = run(clock, [(40.0 * i, START + 9000 + 40 * i) for i in range(40)])
     assert clock.steps == 1 and out[0] is None and out[-1] == pytest.approx(START + 9000 + 40 * 39)
+
+
+def late_run(lag_ms: float, frames: int, at: int = 300, n: int = 420) -> tuple[StreamClock, list[tuple[float, float]], list[float | None]]:
+    """Regular frames; `frames` of them from index `at` arrive `lag_ms` late (a stall or a decoder's backlog)."""
+    series = [(40.0 * i, START + 40.0 * i + (lag_ms if at <= i < at + frames else 0.0)) for i in range(n)]
+    clock = StreamClock(25)
+    return clock, series, run(clock, series)
+
+
+def test_frames_that_arrive_seconds_late_keep_their_true_capture_time_and_are_not_a_clock_step() -> None:
+    """Third round: ~1 % of the A8's frames arrive more than 1.8 s after capture; timed from their arrival minus the
+    latency, in a turn the ray is off by tens of degrees. Late frames are on one side of the offset for as long as the
+    lag lasts, which looked like a step (12 frames in a row) and was adopted as the new offset."""
+    clock, series, out = late_run(1800.0, 45)
+    assert clock.steps == 0
+    for (pts, _), t in zip(series[300:345], out[300:345], strict=True):
+        assert t is not None and abs(t - (START + pts)) < 2.0  # the true time, not the arrival's
+    assert clock.late_ms == 0.0  # recovered: the last frames were on time
+    clock, series, _ = late_run(1800.0, 1, at=300)
+    assert clock.steps == 0
+
+
+def test_a_backlog_flushed_at_once_is_timed_by_its_stream_timestamps() -> None:
+    """A stall of 1.8 s, then the 45 frames it held arrive within a few ms."""
+    frames = [(40.0 * i, START + 40.0 * i) for i in range(300)]
+    frames += [(40.0 * i, START + 40.0 * 344 + 0.1 * (i - 300)) for i in range(300, 345)]  # all arrive at ~344 * 40
+    frames += [(40.0 * i, START + 40.0 * i) for i in range(345, 420)]
+    clock = StreamClock(25)
+    out = run(clock, frames)
+    assert clock.steps == 0
+    assert all(t is not None and abs(t - (START + pts)) < 2.0 for (pts, _), t in zip(frames[300:420], out[300:], strict=True))
+
+
+def test_a_lag_that_does_not_end_is_in_the_end_a_new_offset_and_the_frames_in_between_are_not_mis_timed() -> None:
+    clock, series, out = late_run(500.0, 400)  # 0.5 s later for ever (a changed path): after LAG_FRAMES, a step
+    assert clock.steps == 1
+    # The first LAG_FRAMES are timed true; then the lag is taken for the new offset (it cannot be told from one) and
+    # the frames after it are timed by it, 500 ms behind, after the 24 that are not timed at all.
+    assert all(t is not None and abs(t - (START + pts)) < 2.0 for (pts, _), t in zip(series[300:399], out[300:399], strict=True))
+    assert out[400:400 + MIN_FRAMES - 1].count(None) >= MIN_FRAMES - 1 - STEP_FRAMES
+
+
+def test_a_timestamp_wrap_or_reset_is_not_stamped_from_the_old_offset() -> None:
+    clock = StreamClock(25)
+    frames = jittered(100) + [(40.0 * i, START + 40.0 * (100 + i)) for i in range(60)]  # the timestamps start again at 0
+    out = run(clock, frames)
+    assert clock.bad_timestamps >= 1 and clock.steps >= 1
+    assert out[100:100 + MIN_FRAMES - 1] == [None] * (MIN_FRAMES - 1)

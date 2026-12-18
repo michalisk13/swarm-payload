@@ -29,6 +29,13 @@ GRID_MS = 2.0
 # side. Ordinary late frames come alone or in short bursts.
 STEP_MS = 8.0
 STEP_FRAMES = 12
+# Frames that arrive late (a stall, a decoder backlog: seen as arrivals 1.8 s after capture) all sit on one side of the
+# offset for as long as the lag lasts, which looks just like a step. A step toward EARLIER arrivals is a clock
+# re-set (frames cannot arrive before they are captured, the offset is a floor's median); a step toward later ones
+# is taken as one only after this many frames (4 s at 25 fps), and until then those frames keep their true capture
+# time (PTS plus the offset of the frames before them) and are counted as late.
+LAG_FRAMES = 100
+LATE_MS = 100.0  # a frame this much behind the typical arrival is late (the A8's own spread is a few ms)
 
 
 class StreamClock:
@@ -41,6 +48,7 @@ class StreamClock:
         self._last_pts: float | None = None
         self.steps = 0  # times the offset was started again
         self.bad_timestamps = 0  # missing, not finite or not increasing
+        self.late_ms = 0.0  # how far behind its typical arrival the frame last given arrived
 
     def typical_arrival(self, pts_ms: float, arrival_ns: int) -> int | None:
         """When a frame with this timestamp typically arrives, or None while that is not known well enough
@@ -65,7 +73,12 @@ class StreamClock:
             return None
         offset = median(self._offsets)
         recent = [o - offset for o in list(self._offsets)[-STEP_FRAMES:]]
-        if min(recent) > STEP_MS or max(recent) < -STEP_MS:
+        self.late_ms = max(0.0, self._offsets[-1] - offset)
+        lagged = len(self._offsets) >= LAG_FRAMES and all(o - offset > LATE_MS for o in list(self._offsets)[-LAG_FRAMES:])
+        # A step toward earlier arrivals, or a small one toward later, is a clock re-set at once; a large one toward
+        # later (over LATE_MS) is a lag until it has lasted LAG_FRAMES.
+        level = max(recent) - min(recent) <= 3 * STEP_MS  # a step is a level; a backlog flushing is a ramp down
+        if max(recent) < -STEP_MS or (min(recent) > STEP_MS and level and (min(recent) <= LATE_MS or lagged)):
             kept = list(self._offsets)[-STEP_FRAMES:]
             self._restart()
             self._offsets.extend(kept)

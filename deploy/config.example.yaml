@@ -87,7 +87,7 @@ camera:
   #   # measures both. They have no default; do not fly on these two numbers.
   #   latency_ms: 200                  # PLACEHOLDER: capture -> decoded frame; capture time = arrival - this
   #   latency_sigma_ms: 50             # PLACEHOLDER: its 1-sigma, sent as the capture time's sigma
-  #   # stream_clock_sigma_ms: 15      # set: capture time from the stream's own timestamps, with this 1-sigma
+  #   # stream_clock_sigma_ms: 15      # set: capture time from the stream's own timestamps (a late frame keeps its true time; frames are dropped, not mis-timed, while the clock is unknown). SET IT with this camera.
   #   stall_timeout_s: 3               # no frame for this long: close and reopen (1, 2, 4 ... 30 s apart)
   #   max_frame_age_ms: 200            # a decoded frame older than this when handed on is dropped, counted
   #   open_timeout_s: 5                # the bound on connecting and on one network read

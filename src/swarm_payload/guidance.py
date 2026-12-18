@@ -442,6 +442,7 @@ class Session:
         self.seq = 0
         self.ping_id = 0
         self._last_capture_ns = -1
+        self._last_frame_ns = -1  # the capture time of the last frame the session took
         self._sends: deque[int] = deque()
         self._candidate_at: tuple[str, int] | None = None  # (track id, when)
         self.node = NodeState()
@@ -623,6 +624,12 @@ class Session:
         """One processed frame: a measurement under a lock, a candidate when one is asked for, or nothing."""
         if self.fit is None:
             return []
+        if obs.capture_mono_ns <= self._last_frame_ns:
+            # A frame captured no later than the last one taken (a backlog flushed in the wrong order, a stream timed
+            # from its arrival): it would put the track back at an older place, and never reaches it.
+            self.count("dropped:out-of-order-frame")
+            return []
+        self._last_frame_ns = obs.capture_mono_ns
         self.fit.frame(obs, now_ns)
         self._coast(obs)
         self.taken = None
