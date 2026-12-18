@@ -198,8 +198,12 @@ class Recorder:
             log.write(f"{time.time():.3f} {uptime.read().split()[0]} {self.free_mb()} {armed}\n")
         # To the disk, beside the loop and one at a time: on a busy disk it takes many seconds, and a stop or a full
         # disk cannot wait for it.
+        # This recording's own files only (sync -d: fdatasync), never the whole disk. `sync -f` flushed everything
+        # on the card every tick, and the downward camera's recorder (6 MB/s of frames the VIO estimator reads
+        # back) stood still for about 1 s every 5 s: a quarter of each flight without frames (drone 1, 2026-12-17).
         if self.syncing is None or self.syncing.poll() is not None:
-            self.syncing = subprocess.Popen(["sync", "-f", str(self.directory)], stdin=subprocess.DEVNULL,
+            newest = sorted((p for p in self.directory.iterdir() if p.is_file()), key=lambda p: p.stat().st_mtime)[-3:]
+            self.syncing = subprocess.Popen(["sync", "-d", *map(str, newest)], stdin=subprocess.DEVNULL,
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def tick(self) -> None:
