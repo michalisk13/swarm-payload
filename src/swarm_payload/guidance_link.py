@@ -75,6 +75,7 @@ STATUS_EVERY_NS = NS // 4
 REFUSALS = frozenset({"node-restarting", "not-found", "unauthenticated", "forbidden", "subprotocol-required",
                       "too-many-streams", "upgrade-required"})
 CLOSE_CODES = frozenset({1000, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009, 1011, 1012, 4000})
+BRIDGE_CONFIDENCE = 0.3  # the most `confidence_pct` a template find is sent with (x similarity): below any detection
 MAX_TEMPLATES = 6  # appearance templates kept (the followed track, the lost lock's, a few before)
 FIT_REASONS = ("frame-age", "capture-sigma", "low-rate")
 STARTING = "starting:guidance"
@@ -129,7 +130,8 @@ class GuidanceLink:
                 from .egomotion import EgoMotion  # noqa: PLC0415
 
                 self._ego = EgoMotion(cfg.guidance.ego_scale, cfg.guidance.ego_max_features,
-                                      masks=tuple(r.rect for r in cfg.reports.airframe_mask))
+                                      masks=(cfg.guidance.ego_mask if cfg.guidance.ego_mask is not None
+                                             else tuple(r.rect for r in cfg.reports.airframe_mask)))
             except ImportError:
                 health.count("guidance:ego-motion-unavailable")
         # Set by the app when the gimbal's tilt may follow the height (GimbalKeeper.stamp): for a frame captured
@@ -351,9 +353,9 @@ class GuidanceLink:
         found = ref.search(grey, (cx, cy), (w, h), 0.75 * max(w, h))
         if found is None or found[2] < g.bridge_min_similarity:
             return kept, None
-        x, y, _ = found
-        box = Detection(labels[0], 0.5, max(0.0, x - w / 2), max(0.0, y - h / 2), min(float(frame.width), x + w / 2),
-                        min(float(frame.height), y + h / 2))
+        x, y, score = found
+        box = Detection(labels[0], BRIDGE_CONFIDENCE * max(0.0, min(1.0, score)), max(0.0, x - w / 2),
+                        max(0.0, y - h / 2), min(float(frame.width), x + w / 2), min(float(frame.height), y + h / 2))
         if not box.valid_for(frame.width, frame.height):
             return kept, None
         self._count("bridge-found")

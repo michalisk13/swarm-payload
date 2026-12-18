@@ -504,10 +504,15 @@ noise of sigma 1 to 2, libx265 at 600 kbit/s (`tests/fixtures/target_pad_on_mid_
 concealment's blocks over 0.34 to 0.96 of every frame, so the per-frame signature flagged 20 of 20 with the target pad in plain
 view. No number of one frame tells this from the real spell (0.72 falling to 0.12), and the share's *rise* does not
 either: on such ground consecutive frames move it by 0.13 (tried and dropped). What a concealed picture cannot do
-is show a target on real content, so **a detection whose box holds less than `seen_max_mid` (0.5) of the concealment's
-8 x 8 blocks proves the camera sees** (`streamhealth.blind_unless_seen`): that frame is used as a picture
-(counter `blind-seen`; the detection log still records the frame's `blind` flag, the signature). A box inside the
-concealment, or under 2 x 2 blocks, excuses nothing; with no detection the flag stands, so on such ground with no target pad
+is show a target on real colour, so **a detection of 32 px and more whose box holds less than `seen_max_mid` (0.5) of the
+concealment's 8 x 8 blocks AND at least `seen_chroma_share` (0.4) of pixels whose channels differ by `seen_chroma` (50)
+or more proves the camera sees** (`streamhealth.blind_unless_seen`): that frame is used as a picture (counter
+`blind-seen`; the detection log still records the frame's `blind` flag, the signature). The block share alone was
+too loose (third review: from frame 634 of the real spell most boxes hold under 0.5, the picture is still grey noise, so any
+detection, a false one too, cancelled frames 634..674); the concealment is colourless. Measured over the real spell
+(frames 624..674, 450,330 boxes of 32 to 300 px on a 20 px grid, every one a false detection): **0 excused**; the
+target pad on mid-grey fixtures: all (chroma share 1.0). A box inside the concealment, or under 32 px, excuses
+nothing; with no detection the flag stands, so on such ground with no target pad
 in view the guidance stream is silent (the node holds, then releases `stale-stream`) instead of saying `visible:
 false`. Limits: a concealed frame with a detection on its still-valid part is used (no such frame occurred in
 the 51); decoder error lines (above) would remove the ambiguity, and are not wired.
@@ -1008,7 +1013,7 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
 
   **Through a turn: the picture measures it** (`egomotion.py`, `guidance.ego_motion`, on). Between the frames the
   link sees, background features (the target's box and the picture's border masked out) are followed with
-  Lucas-Kanade, checked by following them back, and a RANSAC homography is fitted, at `ego_scale` 0.4 with `ego_max_features` 200: **8 to 11 ms median, 10 to 17 ms p95 per frame on a laptop core** (12 flight recordings, 696 frames; not measured on the Pi 5); 0.25 with 100 features measured 4.3 ms median, p95 error 2.0 px against 1.7. It is skipped while no track is held, the airframe regions (`reports.airframe_mask`) are masked from its features, and it sits behind `GuidanceLink._measure_ego` so an attitude-based source can replace it with this one as the fallback. A frame after one whose motion could not be measured restarts the velocity at its detection (the picture's turn would be counted twice). Every track the
+  Lucas-Kanade, checked by following them back, and a RANSAC homography is fitted, at `ego_scale` 0.25 with `ego_max_features` 100 (the default since the third review): **4.3 to 5.3 ms median per frame on a laptop core, p95 error 2.0 px against a full-size reference** (12 flight recordings, 696 frames; not measured on the Pi 5); the former 0.4 / 200 took 8 to 11 ms (median, 10 to 17 p95) for 1.7 px. It is skipped while no track is held, the airframe regions are masked from its features (`guidance.ego_mask`, fractions of the picture; default the regions of `reports.airframe_mask`; **drone 1's zone is not agreed yet** (open on the orchestrator's `fix/ray-gate-and-decision`) and none is set), and it sits behind `GuidanceLink._measure_ego` so an attitude-based source can replace it with this one as the fallback. The velocity learnt over frames whose motion could not be measured (it holds the camera's turn) is dropped when a matrix returns, so the turn is not counted twice; a scene whose motion is never measured keeps learning it. A template find is sent with `confidence_pct` at most 30 (0.3 times its similarity), below any detection the app sends in practice; the contract has no field to say "find", so backlog C9 stays open. Every track the
   session holds (the followed one, a lost lock's prior) is carried through each frame's homography whether or not
   it was detected: position through the matrix, velocity through its Jacobian, variance plus `h_sigma_px` (1.5 px)
   per transition (`ego-measured`). A transition that could not be measured (blind, featureless, a gap) gives no

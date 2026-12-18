@@ -135,6 +135,8 @@ def blind_unless_seen(frame: Frame, detections: Sequence[Detection], cfg: BlindC
     claiming `visible: false`."""
     if frame.blind is None or not detections:
         return frame.blind
+    import numpy as np  # noqa: PLC0415  (numpy is there whenever a real image is)
+
     image: Any = frame.image
     shape = getattr(image, "shape", None)
     if shape is None or len(shape) != 3:
@@ -144,10 +146,15 @@ def blind_unless_seen(frame: Frame, detections: Sequence[Detection], cfg: BlindC
     for d in detections:
         x0, y0 = max(0, int(d.x_min) // b * b), max(0, int(d.y_min) // b * b)
         x1, y1 = min(shape[1], -(-int(d.x_max) // b) * b), min(shape[0], -(-int(d.y_max) // b) * b)
-        if x1 - x0 < 2 * b or y1 - y0 < 2 * b:
+        if x1 - x0 < 4 * b or y1 - y0 < 4 * b:
             continue
-        features = blind_features(image[y0:y1, x0:x1], exact)
-        if features is not None and features[0] < cfg.seen_max_mid:
+        crop = image[y0:y1, x0:x1]
+        features = blind_features(crop, exact)
+        if features is None or features[0] >= cfg.seen_max_mid:
+            continue
+        # Real colour inside the box: the concealment's noise is colourless, so a share of it that is not is a picture.
+        spread = crop.max(axis=2).astype(np.int16) - crop.min(axis=2)
+        if float((spread >= cfg.seen_chroma).mean()) >= cfg.seen_chroma_share:
             return None
     return frame.blind
 

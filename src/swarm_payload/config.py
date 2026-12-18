@@ -119,6 +119,11 @@ class BlindConfig:
     # A detection whose box holds less than this share of the concealment's blocks is proof the camera sees there
     # (streamhealth.blind_unless_seen): ground of exactly the decoder's grey flags the picture, a target on it is seen.
     seen_max_mid: float = 0.5
+    # ... and holds real colour: this share of its pixels differ by this much between their channels (the concealment is
+    # colourless; real spell: 0.28 at most over every box of 24 px and more of frames 624..674 (the airframe's red leg), a
+    # target pad box 1.0).
+    seen_chroma: int = 50
+    seen_chroma_share: float = 0.4
 
 
 @dataclass(frozen=True)
@@ -377,8 +382,13 @@ class GuidanceConfig:
     # The camera's own motion measured from the picture (egomotion.py) carries every track through a turn. On when
     # OpenCV is there; frames without pixels (the synthetic source) have none.
     ego_motion: bool = True
-    ego_scale: float = 0.4  # the picture is reduced to this before its motion is measured (cost ~ scale^2)
-    ego_max_features: int = 200
+    # The picture is reduced to this before its motion is measured (cost ~ scale^2): 0.25 with 100 features measured
+    # 4.3 to 5.3 ms median on a laptop core, p95 error 2.0 px against 1.7 at 0.4 / 200 (8 to 11 ms).
+    ego_scale: float = 0.25
+    ego_max_features: int = 100
+    # Regions (fractions x0, y0, x1, y1) kept out of the motion measure's features: the airframe, which does not move
+    # with the background. None: the regions of `reports.airframe_mask`. Drone 1's zone is not agreed yet.
+    ego_mask: tuple[tuple[float, float, float, float], ...] | None = None
     # Identity by appearance (appearance.py): a grey template of the followed target, compared with candidates;
     # a re-acquisition needs `reacquire_min_similarity`; and where the detector gave nothing, the template is
     # looked for near the expected place for at most `bridge_s` seconds (0: never).
@@ -495,6 +505,8 @@ def _blind(s: _Section) -> BlindConfig:
         block_stride=s.num("block_stride", BlindConfig.block_stride, 1, 16, integer=True),
         gap_ms=float(s.num("gap_ms", BlindConfig.gap_ms, 20.0, 10_000.0)),
         seen_max_mid=float(s.num("seen_max_mid", BlindConfig.seen_max_mid, 0.0, 1.0)),
+        seen_chroma=s.num("seen_chroma", BlindConfig.seen_chroma, 1, 255, integer=True),
+        seen_chroma_share=float(s.num("seen_chroma_share", BlindConfig.seen_chroma_share, 0.01, 1.0)),
     )
     s.done()
     return out
@@ -688,6 +700,23 @@ def _reports(s: _Section) -> ReportsConfig:
     s.used.add("min_height_m")
     s.done()
     return out
+
+
+def _rects(raw: object, where: str) -> tuple[tuple[float, float, float, float], ...] | None:
+    """A list of [x0, y0, x1, y1] fractions of the picture, or None when not given."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(raw) > MAX_MASK_REGIONS:
+        raise ConfigError(f"{where}: must be a list of at most {MAX_MASK_REGIONS} rectangles")
+    out = []
+    for n, rect in enumerate(raw):
+        if (not isinstance(rect, list) or len(rect) != 4
+                or not all(isinstance(v, int | float) and not isinstance(v, bool) for v in rect)
+                or not (0.0 <= rect[0] < rect[2] <= 1.0 and 0.0 <= rect[1] < rect[3] <= 1.0)):
+            raise ConfigError(f"{where}[{n}]: [x0, y0, x1, y1] as fractions of the picture, "
+                              "0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+        out.append((float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])))
+    return tuple(out)
 
 
 def _airframe_mask(s: _Section) -> tuple[MaskRegion, ...]:
@@ -902,6 +931,7 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         ego_motion=s.flag("ego_motion", GuidanceConfig.ego_motion),
         ego_scale=float(s.num("ego_scale", GuidanceConfig.ego_scale, 0.1, 1.0)),
         ego_max_features=s.num("ego_max_features", GuidanceConfig.ego_max_features, 30, 1000, integer=True),
+        ego_mask=_rects(s._get("ego_mask"), f"{s.where}.ego_mask"),
         appearance=s.flag("appearance", GuidanceConfig.appearance),
         reacquire_min_similarity=float(s.num("reacquire_min_similarity", GuidanceConfig.reacquire_min_similarity,
                                              -1.0, 1.0)),

@@ -65,6 +65,8 @@ camera:
   #   block: 8
   #   block_stride: 3            # every 3rd block row and column is examined
   #   seen_max_mid: 0.5          # a detection on real content (less of this share concealment blocks) proves it sees
+  #   seen_chroma: 50            # ... and real colour: this share of its pixels (seen_chroma_share, 0.4) differ this much
+  #   seen_chroma_share: 0.4     # between their channels (the concealment is colourless)
   #   gap_ms: 250
   #
   # backend: rtsp (an Ethernet camera's RTSP stream; the SIYI A8 mini). README "SIYI A8 mini over RTSP".
@@ -194,8 +196,10 @@ guidance:
   relock_window_s: 15.0                # a lost lock's track is followed for this long, and by every acquire in that time
   velocity_horizon_s: 0.3              # the image velocity is believed this long; past it the position is held
   drift_sigma: 0.05                    # frame widths per second of the gate's growth past it
-  ego_scale: 0.4                       # picture scale of the motion measure; 0.25 with 100 features costs half (4 ms vs 8 laptop), p95 error 2.0 px vs 1.7
-  ego_max_features: 200
+  ego_scale: 0.25                      # picture scale of the motion measure: 0.25 with 100 features, 4 to 5 ms (laptop core); 0.4 / 200 is 8 to 11 ms, p95 error 1.7 px vs 2.0
+  ego_max_features: 100
+  # ego_mask: [[0.0, 0.83, 0.31, 1.0]]  # regions kept out of the motion measure's features (the airframe); default: reports.airframe_mask.
+  #                                      Drone 1's zone is NOT agreed yet (open on the orchestrator's fix/ray-gate-and-decision): none is set here.
   ego_motion: true                     # the camera's own motion from the picture carries a track through a turn
   appearance: true                     # identity by a grey template: re-acquisition and the bridge below
   reacquire_min_similarity: 0.45       # normalised correlation a box needs to be the target found again

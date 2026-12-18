@@ -231,3 +231,16 @@ def test_a_velocity_learnt_over_frames_without_a_motion_matrix_is_not_counted_ag
     for i in range(16, 21):  # matrix back, no detections: the target stays where the world puts it
         track.coast(i * PERIOD_NS, pan, width)
     assert track.position[0] == pytest.approx(u0 - 0.20, abs=0.0015)
+
+
+def test_a_scene_whose_motion_is_never_measured_keeps_learning_the_velocity_from_its_detections() -> None:
+    """Review 3: the velocity restarted at every detection while the matrix failed on every frame, so a target moving
+    at 0.25 frame widths a second was predicted still. Dropping it where the matrix returns is enough."""
+    width = 1000.0
+    track = Track("t", P("red", 0.2, 0.5, 0), Motion())
+    for i in range(1, 30):
+        track.coast(i * PERIOD_NS, None, width)
+        track.take(P("red", 0.2 + 0.01 * i, 0.5, i * PERIOD_NS), None)
+    for i in range(30, 34):  # four frames without a detection, the matrix still failing
+        track.coast(i * PERIOD_NS, None, width)
+    assert track.position[0] == pytest.approx(0.2 + 0.01 * 33, abs=0.008)  # HEAD: held at the last detection, 0.04 behind

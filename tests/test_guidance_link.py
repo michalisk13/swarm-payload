@@ -409,6 +409,8 @@ def test_the_template_carries_the_lock_over_a_frame_the_detector_missed_and_only
     rig.show(image=_picture((640, 360)))
     wait_for(lambda: len(conn.messages("measurement")) == before + 1)
     assert conn.messages("measurement")[-1]["visible"] is True and rig.counter("bridge-found") == 1
+    assert conn.messages("measurement")[-2]["confidence_pct"] == 90  # the detector's
+    assert conn.messages("measurement")[-1]["confidence_pct"] <= 30  # a template find: below any detection
     time.sleep(0.2)
     # The detector gives nothing and the target pad is gone from the picture: nothing is invented.
     rig.show(image=_picture(None))

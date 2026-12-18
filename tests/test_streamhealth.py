@@ -169,7 +169,25 @@ def test_a_detection_inside_the_concealment_does_not_excuse_it() -> None:
     assert blind_unless_seen(f, [inside], CFG) == "grey"
     on_picture = Detection("target", 0.9, 400.0, 40.0, 520.0, 160.0)
     assert blind_unless_seen(f, [on_picture], CFG) is None
-    assert blind_unless_seen(f, [Detection("target", 0.9, 402.0, 402.0, 406.0, 406.0)], CFG) == "grey"  # under 2 blocks
+    assert blind_unless_seen(f, [Detection("target", 0.9, 402.0, 402.0, 426.0, 426.0)], CFG) == "grey"  # under 4 blocks
+
+
+def test_no_detection_anywhere_in_the_real_concealment_excuses_it() -> None:
+    """Review 3: from frame 634 of the real spell most boxes hold under 0.5 concealment blocks (the picture is still grey
+    noise), so any detection, a false one too, cancelled the flag. Real crops of frames 634 to 674 (tests/fixtures,
+    128 px, the ones with most colour and least concealment of each frame): a box of 32 px and more anywhere in them
+    is not seen. The target pad on mid-grey fixtures still are (above); over whole frames 624..674 and 160 000 boxes
+    of 32 to 300 px, none was (measured, README)."""
+    crops = np.load(Path(__file__).with_name("fixtures") / "real_spell_crops.npz")
+    assert len(crops.files) == 5
+    for name in crops.files:
+        image = crops[name]
+        f = replace(frame(FakeClock(), image), blind="grey")
+        for size in (32, 48, 64, 96, 128):
+            for y in range(0, 128 - size + 1, 16):
+                for x in range(0, 128 - size + 1, 16):
+                    box = Detection("target", 0.9, float(x), float(y), float(x + size), float(y + size))
+                    assert blind_unless_seen(f, [box], CFG) == "grey", (name, size, x, y)
 
 
 def test_the_pipeline_uses_a_target_found_on_real_content_in_a_flagged_frame() -> None:
