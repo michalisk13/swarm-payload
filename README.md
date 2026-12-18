@@ -494,8 +494,9 @@ talks to the gimbal.
 - **What the app does not correct.** The angles sent are the picture's own (pixel to angle, the lens calibration);
   the gimbal's angle is never added to them. Two errors of the gimbal are the node's to carry, declared on its
   camera once measured (swarm-orchestrator `docs/design/camera-stabilised-standoff.md` section 7): the camera's
-  true pitch against the commanded one (`mount.pitch_offset_deg`: about 5 degrees on drone 1, from the fpv reading
-  of 2026-12-16 and the follow flight of 2026-12-17) and the yaw lag in follow (`mount.yaw_lag_s`). The gimbal's
+  true pitch against the commanded one (`mount.pitch_offset_deg`: on drone 1 the bench measurement gives `-1.0`, the camera about 1 degree
+  lower than asked, swarm-orchestrator `docs/operations/field-onboarding/README.md`; the in-flight readings of
+  2026-12-16 and 2026-12-17 suggested up to 5 degrees but are not the measured value) and the yaw lag in follow (`mount.yaw_lag_s`). The gimbal's
   own pitch reading is not sent with a sighting: it agreed with the commanded angle within a degree on both days
   while the picture said 5, so it would not have shown the error. A target far away near the horizon is the
   node's to refuse too (its range gate under a standoff lock): the app reports what it sees.
