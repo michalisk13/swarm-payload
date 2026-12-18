@@ -763,19 +763,41 @@ four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Cam
 ### Recording the camera (raw, no boxes)
 
 `sudo deploy/install-recorder.sh` installs `swarm-camera-recorder.service`: it saves the front camera's own stream on
-the Pi as it comes (copied, not re-encoded, no boxes), starting at every power-up. It is separate from the AI app:
-either runs without the other, and neither the node nor the flight depends on it.
+the Pi as it comes (copied, not re-encoded, no boxes), around every flight. It starts at every power-up and is separate
+from the AI app: either runs without the other, and neither the node nor the flight depends on it.
 
-- **Files:** `/var/lib/swarm-camera/<UTC start>-<n>/`: `video-*.mkv` (one a minute), `pictures-*.txt` (each picture's
-  arrival on the Pi: third column / 90000 = unix seconds; capture is earlier by `camera.latency_ms`), `clock.log`.
-- **Space:** about 12 MB a minute, whenever the Pi is on. Under 3000 MB free it deletes, oldest first and only until
+- **When (since 2026-12-18; before, the whole time the Pi was on):** from the arm until `POST_S` (30 s) after the
+  disarm, read from the node's health page (`armed`, only while `flight_link` is ONLINE) every 5 s. A disarm and a new
+  arm within those 30 s stay one recording.
+- **How:** one ffmpeg, opened at start and never again for an arm, writes the stream all the time into a ring in memory
+  (`/run/swarm-camera-recorder`, a tmpfs, never the SD card), in 5 s pieces with their picture lists. While the drone
+  waits, the ring keeps the last `PRE_S` (30 s) and at most `RING_MB` (64). From the arm, each finished piece is copied
+  to the recording on the card, at most two per tick (twice the stream's rate; the unit runs at the idle I/O class),
+  then deleted from the ring. So the 30 s before the arm are simply the ring's last pieces and the pictures run on
+  without a gap across the arm. The price: a power cut loses what is still in memory (the piece being written, up to
+  5 s, plus up to a tick). A ring that cannot keep up (`RING_MB` reached while armed, e.g. a stalled card) drops its
+  oldest piece and says so. A `RING` that is not in memory: no ring; ffmpeg writes straight to the card while armed
+  (one file a minute, the stream opened at the arm) and nothing before the arm is kept.
+- **Armed not known** (the node not answering, not hearing the flight controller, or still starting at power-up): it
+  records, for at most `UNKNOWN_S` (1800 s, longer than one battery) from the moment it stopped knowing, then says so in
+  its log and stops; an arm read later starts a recording again. So a flight in which the node is down, or a Pi that
+  restarts in the air, is kept whole; a bench with the flight controller off records 30 minutes per power-up.
+- **Files:** `/var/lib/swarm-camera/<UTC start>-<n>/` per recording: `video-<k>-*.mkv` (one per 5 s piece; `<k>`
+  counts the stream's openings within the recording), `pictures-<k>.txt` (one per opening, the same format as before:
+  each picture's arrival on the Pi, third column / 90000 = unix seconds; capture is earlier by `camera.latency_ms`),
+  `clock.log`. `/var/lib/swarm-camera/recorder-clock.log`: every 5 s, also while waiting, the same columns plus the
+  state (`waiting`, `recording`, `full`): when no recording exists, it says why (1 MB, then `.1`).
+- **Settings** (environment of the unit, e.g. a drop-in): `URL`, `OUT`, `NODE`, `MIN_FREE_MB`, `CLEAN_FREE_MB`, `KEEP`,
+  `SEGMENT_S`, `TICK_S`, `PRE_S` (30), `POST_S` (30), `UNKNOWN_S` (1800), `RING` (`/run/swarm-camera-recorder`), `RING_MB` (64).
+  Without any of them it behaves as written here.
+- **Space:** about 12 MB a minute while recording. Under 3000 MB free it deletes, oldest first and only until
   there is room: bench recordings (the newest three stay), then flights that have a checked copy on a laptop. **A flight
   without a checked copy is never deleted.** Bench means the node read "disarmed"
   throughout, with no gap over 20 s; anything not sure (the node or the flight controller not heard, the drone's FC
-  without power) counts as a flight. Under 2000 MB it stops and
-  says so in its log. For a long time on the bench stop it (`sudo systemctl stop swarm-camera-recorder`; the next
-  power-up starts it again).
-- **Check before a flight:** `sudo deploy/install-recorder.sh status` must say `RECORDING`.
+  without power) counts as a flight. Under 2000 MB it stops (the stream too; what the ring holds stays there until
+  there is room) and says so in its log.
+- **Check before a flight:** `sudo deploy/install-recorder.sh status` must say `WAITING` (armed 0) on the ground, and
+  `RECORDING` once armed.
 - **Copy to the laptop:** `deploy/pull-recordings.sh pi@drone-1.local` copies, compares every file and then marks the
   recording as copied on the drone (into `~/flight-videos/drone-1.local/`). It copies the detection log too, into
   `detections/` beside the recordings.
@@ -783,6 +805,9 @@ either runs without the other, and neither the node nor the flight depends on it
   its 25 pictures a second and 144-149 ms (142 ms without); copied to a laptop and compared.
   That was the first version, a shell script; the Python one (`deploy/record_camera.py`, the same ffmpeg command) has
   passed its tests only. **Not tried:** in flight, a power cut, a full disk on the real Pi (the last is tested with a fake one), the A8's own memory card.
+  The arm-only recording through the ring (2026-12-18): tests with a fake ffmpeg, and on a laptop with the real
+  ffmpeg 4.4 from a file instead of the camera (every picture of the 10 s before, the flight and the margin in one
+  `pictures-000.txt`, as many as the videos' packets); not yet on a drone.
 
 ### The detection log (what the AI saw in every picture)
 
