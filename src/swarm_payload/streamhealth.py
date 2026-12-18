@@ -2,37 +2,39 @@
 gaps in the stream, judged on the camera's thread as each frame arrives.
 
 Why: on drone 1's flight of 2026-12-18 (flight 3, 286.47..288.51 s) the SIYI A8's H.265 stream lost its
-references for 2.0 s. The decoder filled 51 frames with its concealment grey (the separate recorder saw the
-same frames: it is the stream, not the Pi). The detector ran on them, saw nothing, and the guidance stream
-told the node "looked and saw nothing" 25 times a second. A blind camera is not an empty scene.
+references for 2.0 s. The decoder filled 51 frames with its concealment (the separate recorder saw the same
+frames: it is the stream, not the Pi). The detector ran on them, saw nothing, and the guidance stream told the
+node "looked and saw nothing" 25 times a second. A blind camera is not an empty scene.
 
-**The check** (`blind_reason`), on every `stride`-th pixel of every `stride`-th row (160 x 90 samples of a
-1280 x 720 frame, copied once; 0.7 ms on the laptop, not measured on a Pi):
+**The signature** (`blind_reason`, `blind_features`). libavcodec fills what it cannot reconstruct with one value,
+mid-scale, colourless and identical in every such block: BGR (130, 130, 130) after the colour conversion. Blocks of
+8 x 8 pixels are examined (every third row and column of blocks, all pixels of an examined block), and
 
-- `grey`: the fraction of samples with all three channels within `grey_tolerance` of 128 (the decoder's
-  concealment value) is at least `grey_fraction`;
-- `flat`: the samples' standard deviation is below `flat_std` (a black, white or one-colour frame).
+- `grey`: the share of examined blocks that are exactly flat at the single most common colourless value within 3 of
+  130 is at least `mid_fraction` (0.06);
+- `flat`: the share flat at one single exact value of any colour is at least `solid_fraction` (0.90): a blank frame,
+  black, white or one colour such as (0, 135, 0), which a global standard deviation does not catch.
 
-**Thresholds and the evidence** (README "Camera blind"; tools/blind_scan.py runs this function on any recording).
-Every frame of drone 1's four recordings of 2026-12-18 (55,549 frames, 189 files), decoded by FFmpeg at full size:
+Not the signature: grey in general. Plain grey ground (concrete, asphalt, an overcast sky) is colourless and, after
+H.265 at a low rate, has exactly flat blocks as well (the review of 2026-12-18 measured 20 of 20 frames flagged by
+a colourless-and-flat rule); but its flat blocks are at the scene's own grey, many different values, none the
+decoder's mid-scale. Tests decode four such scenes encoded at 600 kbit/s (tests/fixtures).
 
-| feature (tolerance 12, stride 8) | 55,498 good frames | 51 concealed frames |
-|---|---|---|
-| grey fraction | max 0.120 | 0.769 .. 0.973 |
-| standard deviation | min 35.4 | 4.2 .. 15.3 |
-
-`grey_fraction` 0.40 sits 0.28 above the worst good frame and 0.37 below the best concealed one: no good frame
-was flagged and every concealed one was. Zero false alarms in 55,498 frames bounds the per-frame false alarm rate
-below 5.4e-5 at 95 % confidence (the rule of three, 3/n); consecutive frames are correlated, so the independent
-evidence is smaller than n, and nothing is claimed for frames unlike these (fog, a lens cap, another camera,
-GStreamer's colour conversion on the Pi). `flat_std` 2.0 is far below any real picture (good minimum 35.4); no
-flat frame occurred, so that branch is a guard, not a measurement.
+**Evidence** (README "Camera blind"; tools/blind_scan.py runs this function on any recording): all of drone 1's
+recordings of 2026-12-18, 55,549 frames in 189 files, decoded by FFmpeg at full size: the 51 concealed frames
+(segment -11/00004, frames 624..674) have a concealment share of 0.120..0.723, every other frame 0.0 (at most
+0.0 over 55,498 frames), and a solid share of at most 0.051. All 51 are flagged, none of the others. The H.265
+grey-ground scenes of the tests have at most 0.027 and 0.574. Zero false alarms in 55,498 frames bounds the
+per-frame rate below 5.4e-5 at 95 % confidence (the rule of three); consecutive frames are correlated, and nothing
+is claimed for scenes unlike these (fog, a lens cap, another camera, GStreamer's colour conversion on the Pi,
+a decoder with another concealment value).
 
 **Gaps.** A frame captured more than `gap_ms` after the previous one ends a gap: counted, logged, and kept as
 the longest. The detector's spacing on the same flights was at most 90 ms (51,362 intervals; 40 ms typical at
 25 fps), so 250 ms is 2.8 times anything seen. A gap needs no frame flag: during it nothing is sent anyway.
 
-Decoder errors are not used: OpenCV's capture (FFmpeg or GStreamer) does not report them per frame.
+Decoder errors are not used here: OpenCV's capture does not report them per frame (README "Camera blind" says what
+PyAV gives).
 """
 
 from __future__ import annotations
@@ -72,10 +74,11 @@ def blind_features(image: Any, cfg: BlindConfig) -> tuple[float, float] | None:
     if shape is None or len(shape) != 3 or shape[2] != 3 or shape[0] < b or shape[1] < b:
         return None
     rows, cols = shape[0] // b, shape[1] // b
-    # Rows first (a view of a contiguous picture), then the columns of the rows that are examined.
+    # Reduce over each block's rows first, on a view of every k-th strip of rows (8 times faster than reshaping
+    # the picture into blocks, which copies it), then over the block's columns at every k-th block.
     strips = image[:rows * b].reshape(rows, b, shape[1], 3)[::k]
-    blocks = strips[:, :, :cols * b].reshape(strips.shape[0], b, cols, b, 3)[:, :, ::k]
-    lo, hi = blocks.min(axis=(1, 3)), blocks.max(axis=(1, 3))
+    lo = strips.min(axis=1)[:, :cols * b].reshape(-1, cols, b, 3)[:, ::k].min(axis=2)
+    hi = strips.max(axis=1)[:, :cols * b].reshape(-1, cols, b, 3)[:, ::k].max(axis=2)
     flat = (lo == hi).all(axis=2)
     total = flat.size
     if not flat.any():
