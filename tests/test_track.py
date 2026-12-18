@@ -212,3 +212,22 @@ def test_a_box_cut_off_by_the_border_is_less_sure_and_the_gate_is_wider() -> Non
     t = 30 * PERIOD_NS
     off = Box("red", 0.5 + 0.0035, 0.3, t)
     assert track.distance2(Box("red", 0.5 + 0.0035, 0.3, t, edge=True)) < track.distance2(off)
+
+
+def test_a_velocity_learnt_over_frames_without_a_motion_matrix_is_not_counted_again_when_the_matrix_returns() -> None:
+    """Review 2 (d): the world-stationary target seen through a camera that pans 10 px a frame. Over ten frames
+    whose matrix could not be measured the detections moved with the pan, which taught a velocity of the pan;
+    carried through the matrix again, position and velocity both moved it."""
+    width = 1000.0
+    pan = (1.0, 0.0, -10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    u0 = 0.5
+    track = Track("t", P("red", u0, 0.5, 0), Motion())
+    for i in range(1, 6):  # matrix measured: the target is where the matrix says, no velocity learnt
+        track.coast(i * PERIOD_NS, pan, width)
+        track.take(P("red", u0 - 0.01 * i, 0.5, i * PERIOD_NS), None)
+    for i in range(6, 16):  # matrix lost, detections present
+        track.coast(i * PERIOD_NS, None, width)
+        track.take(P("red", u0 - 0.01 * i, 0.5, i * PERIOD_NS), None)
+    for i in range(16, 21):  # matrix back, no detections: the target stays where the world puts it
+        track.coast(i * PERIOD_NS, pan, width)
+    assert track.position[0] == pytest.approx(u0 - 0.20, abs=0.0015)

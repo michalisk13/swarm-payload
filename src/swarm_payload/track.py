@@ -193,6 +193,9 @@ class Track:
         self.last_ns = first.capture_mono_ns  # the instant the filter's state is at: the last detection or coast
         self.seen_ns = first.capture_mono_ns  # capture time of the last real detection taken (a template find is not one)
         self.coasted_s = 0.0  # seconds the state has been moved on without a detection (coast)
+        # A frame passed whose camera motion could not be measured (coast with no matrix): a detection after it moved
+        # by the camera's turn as well as the target's, so the velocity it would teach is partly the camera's.
+        self.unmeasured = False
         self.u, self.v = first.u, first.v  # the last measured position
         self.missed = 0  # looked-at frames in a row without it
         self.updates = 1
@@ -254,14 +257,17 @@ class Track:
         dt, q = self._dt(point.capture_mono_ns), self.motion.accel_sigma
         r2 = measurement_sigma(self.motion, point) ** 2
         for axis, z, d in zip(self._axes, (point.u, point.v), shift or (0.0, 0.0), strict=True):
-            if dt > self.motion.velocity_horizon_s:
+            if dt > self.motion.velocity_horizon_s or self.unmeasured:
                 # The velocity was believed for `velocity_horizon_s` only; what a longer silence leaves of it is a
                 # guess, so the estimate restarts from this measurement rather than learn from a wrong prediction.
+                # Likewise after a frame whose camera motion was not measured: the picture moved by the camera's
+                # turn, which the measured matrix would carry later, and a velocity that holds it would count it twice.
                 axis.reset(z, r2, self.motion.velocity_sigma ** 2)
             else:
                 axis.update(z, dt, q, r2, d)
         self.last_ns = max(self.last_ns, point.capture_mono_ns)
         self.u, self.v = point.u, point.v
+        self.unmeasured = False
         if getattr(point, "visual", False):
             # A find by the template is the picture's own answer, not a detection: it moves the estimate but is
             # neither a confirmation, nor a reset of the clocks (`seen_ns`, `coasted_s`, `missed`) that bound
@@ -319,6 +325,7 @@ class Track:
             self._axes[0].p00 = jxx * jxx * self._axes[0].p00 + (m.h_sigma_px / width_px) ** 2
             self._axes[1].p00 = jyy * jyy * self._axes[1].p00 + (m.h_sigma_px / width_px) ** 2
         else:
+            self.unmeasured = True
             for axis in self._axes:
                 axis.p00 += (m.noh_sigma_px / width_px) ** 2
         self.coasted_s += dt
