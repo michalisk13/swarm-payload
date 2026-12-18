@@ -29,7 +29,7 @@ GRID_MS = 2.0
 # side. Ordinary late frames come alone or in short bursts.
 STEP_MS = 8.0
 STEP_FRAMES = 12
-# Frames that arrive late (a stall, a decoder backlog: seen as arrivals 1.8 s after capture) all sit on one side of the
+# Frames that arrive late (a stall, a backlog; defensive, the 1.8 s bursts seen were the recorder's) sit on one side of the
 # offset for as long as the lag lasts, which looks just like a step. A step toward EARLIER arrivals is a clock
 # re-set (frames cannot arrive before they are captured, the offset is a floor's median); a step toward later ones
 # is taken as one only after this many frames (4 s at 25 fps), and until then those frames keep their true capture

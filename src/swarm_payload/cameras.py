@@ -439,8 +439,9 @@ READ_RETRY_S = 0.02  # the pause after a failed read, so a dead capture is never
 # OPENCV_FFMPEG_CAPTURE_OPTIONS goes to the demuxer and is ignored.
 DECODER_THREADS = 1
 # While the stream clock is not known (not enough frames since the open, or since the timestamps stepped, wrapped or
-# were re-set), a frame is DROPPED rather than timed from its arrival: a frame that came 1.8 s late would be taken for
-# one captured 132 ms ago, and in a turn that puts its ray tens of degrees off. Past this long without a clock the
+# were re-set), a frame is DROPPED rather than timed from its arrival: a frame that came seconds late would be taken for
+# one captured 132 ms ago, and in a turn that puts its ray tens of degrees off (a defensive guard: none seen in the
+# payload's own arrivals). Past this long without a clock the
 # stream's timestamps are taken as unusable (a camera that does not tick evenly) and frames keep their arrival times
 # and the wider sigma, counted, as before the clock existed.
 UNSURE_DROP_S = 1.8  # at least: below the camera stage's 2 s stall, and more than the clock's 25 frames at 25 fps

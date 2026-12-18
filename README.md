@@ -395,9 +395,13 @@ the URL are never logged.
   offset between the two clocks is the median over the last 250 frames, the arrival is replaced by
   `timestamp + offset`, and this sigma is sent. `latency_ms` is still subtracted, so the sigma must include
   that number's own uncertainty: no timestamp can reveal it.
-  **Late frames (third review).** A frame that arrives seconds after its capture (a stall, a decoder backlog flushed
-  at once) was timed from its arrival minus the latency, and in a turn its ray was tens of degrees off (38 degrees at
-  flight 3, 236.4 s). With this key set it is timed by its timestamp and the offset of the frames before it, whatever
+  **Late frames (a defensive guard).** A frame that arrives seconds after its capture (a stall, a decoder backlog
+  flushed at once) would be timed from its arrival minus the latency, and in a turn its ray would be tens of degrees
+  off. The 1.8 s bursts (a 38 degree error at flight 3, 236.4 s) were seen in the front recorder's `pictures-*.txt`
+  (`deploy/record_camera.py`), not in this app's reader; they were most likely a recorder artefact (SD writes block
+  the recorder's RTSP reading: 40 % of bursts began during an SD stall over 1 s, against 10 % at random times), which is
+  likely but not proven. The armed-only RAM-ring recorder on branch `fix/recorder-armed-only` removes that SD
+  blocking. This app has no evidence of late frames. With this key set it is timed by its timestamp and the offset of the frames before it, whatever
   its arrival: a lag of `LATE_MS` (100 ms) or more is counted (`stream_clock_late`, logged `stream-late-frame`), and is not
   taken for a clock step unless it lasts 100 frames (4 s; then it cannot be told from one). **While the clock is not
   known** (the first 25 frames after an open, and after any shift, wrap or reset of the timestamps; GStreamer's
@@ -410,8 +414,7 @@ the URL are never logged.
   (`dropped:out-of-order-frame`) before any track sees it. OpenCV exposes the stream timestamp only as
   `CAP_PROP_POS_MSEC` (FFmpeg and GStreamer backends; the RTP timestamp itself is not reachable). **Evidence:** the
   three payload logs of 2026-12-18 (38,870 frames) show no stall: the longest gap between arrivals is 0.11 s, so
-  the 1.8 s lateness the review measured is not in their arrival times and is a lag, not a gap: no recording
-  carries the per-frame stream timestamp next to the arrival, so the guard is proved on synthetic stalls, flushed
+  the payload shows no late frames at all; no recording carries the per-frame stream timestamp next to the arrival, so the guard is proved on synthetic stalls, flushed
   backlogs, a wrap and a restart (tests/test_streamclock.py, tests/test_rtsp_source.py), **not on a replay of flight 3's own bursts**.
 - **FFmpeg (default):** `OPENCV_FFMPEG_CAPTURE_OPTIONS` is set to
   `rtsp_transport;<udp|tcp>|fflags;nobuffer|flags;low_delay|timeout;<open_timeout_s in µs>` immediately
