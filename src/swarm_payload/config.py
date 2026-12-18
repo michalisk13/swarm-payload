@@ -236,6 +236,10 @@ class VideoOutConfig:
     fps: int = 15
     bitrate_kbps: int = 2000
     overlay: bool = True  # false: the camera's picture as it came, no boxes and no header line
+    # Detections that are found but not reported (in the airframe mask, under the confidence floor, a class
+    # that is not a subject) are drawn too, thin and dimmed, with the reason. false: only the reported ones,
+    # as before 2026-12-18.
+    show_ignored: bool = True
     max_file_mb: int = 512  # file: the encoder stops a file at this size (and the disk keeps this much free)
 
 
@@ -641,6 +645,7 @@ def _video_out(s: _Section) -> VideoOutConfig:
         fps=s.num("fps", 15, 5, 30, integer=True),
         bitrate_kbps=s.num("bitrate_kbps", 2000, 300, 6000, integer=True),
         overlay=s.flag("overlay", True),
+        show_ignored=s.flag("show_ignored", True),
         max_file_mb=s.num("max_file_mb", 512, 1, 4096, integer=True),
     )
     if out.width % 2 or out.height % 2:

@@ -6,7 +6,8 @@ sees is made the same way in both:
 - `DetectorTap` wraps the configured detector and shows each frame's result as it is produced (the
   detector stage itself runs unchanged);
 - `reported()` is the detector stage's checks (filters.py: a valid box, a mapped label, not in the airframe
-  mask, the confidence floor), so the boxes drawn are the ones the service reports;
+  mask, the confidence floor), so the boxes drawn as counting are the ones the service reports; `judged()` also
+  gives the others with the reason, which are drawn dimmed (`video_out.show_ignored`);
 - `VideoFeed.show()` draws the overlay on the frame the detections were found in and hands the picture to
   the sink (`videoout.VideoOut`: one slot, never waits). `repeat_if_quiet()` sends the last picture again
   with its real age when no new one came, so a viewer sees STALE and not a frozen picture that looks live.
@@ -37,6 +38,7 @@ STALE_AFTER_MS = 1000.0  # a frame older than this when drawn says STALE
 REPEAT_AFTER_S = 1.0  # no new picture for this long: the last one is sent again, with its real age
 
 Show = Callable[[Frame, list[Detection], bool, int, int], None]
+Ignored = tuple[Detection, str]  # a detection that is not reported, and why (filters.Reason)
 
 
 class FrameSink(Protocol):
@@ -80,16 +82,30 @@ class DetectorTap:
         self.inner.close()
 
 
-def reported(cfg: Config, frame: Frame, detections: list[Detection]) -> list[Detection]:
-    """The detections the service reports (pipeline.DetectorStage's checks: filters.verdict)."""
+def judged(cfg: Config, frame: Frame, detections: list[Detection]) -> tuple[list[Detection], list[Ignored]]:
+    """The detections the service reports (pipeline.DetectorStage's checks: filters.verdict), and the others
+    with why. A box that is not inside the picture (`invalid`) is in neither list: it cannot be drawn."""
     rc, pitch = cfg.reports, camera_pitch_deg(cfg)
-    return [d for d in detections if verdict(rc, d, frame.width, frame.height, pitch) is None]
+    kept: list[Detection] = []
+    ignored: list[Ignored] = []
+    for d in detections:
+        why = verdict(rc, d, frame.width, frame.height, pitch)
+        if why is None:
+            kept.append(d)
+        elif why != "invalid":
+            ignored.append((d, why))
+    return kept, ignored
+
+
+def reported(cfg: Config, frame: Frame, detections: list[Detection]) -> list[Detection]:
+    """The detections the service reports."""
+    return judged(cfg, frame, detections)[0]
 
 
 @dataclass(frozen=True)
 class Shown:
-    kept: int  # detections drawn (the ones the service reports)
-    extra: int  # found by the model, but not ones the service reports
+    kept: int  # detections drawn as counting (the ones the service reports)
+    extra: int  # found by the model, but not ones the service reports (drawn dimmed with video_out.show_ignored)
     overlay_ms: float
     handoff_ms: float
 
@@ -101,7 +117,7 @@ class VideoFeed:
     def __init__(self, cfg: Config, sink: FrameSink | None, health: Health, now_ns: Callable[[], int]) -> None:
         self.cfg, self.sink, self.health, self.now_ns = cfg, sink, health, now_ns
         self._lock = threading.Lock()  # the detector's thread and the supervisor's (repeat_if_quiet)
-        self._last: tuple[Frame, list[Detection], bool] | None = None
+        self._last: tuple[Frame, list[Detection], list[Ignored], bool] | None = None
         self._last_shown_ns = 0
         self._blank: Any = None
 
@@ -117,10 +133,12 @@ class VideoFeed:
 
     def show(self, frame: Frame, detections: list[Detection], looked: bool, note: str = "") -> Shown:
         """One detected frame (`looked` False: no detector looked at it). Never raises."""
-        kept = reported(self.cfg, frame, detections) if looked else []
+        kept, ignored = judged(self.cfg, frame, detections) if looked else ([], [])
+        if not self.cfg.video_out.show_ignored:
+            ignored = []
         with self._lock:
-            self._last = (frame, kept, looked)
-            overlay_ms, handoff_ms = self._draw(frame, kept, looked, note)
+            self._last = (frame, kept, ignored, looked)
+            overlay_ms, handoff_ms = self._draw(frame, kept, ignored, looked, note)
         return Shown(len(kept), len(detections) - len(kept), overlay_ms, handoff_ms)
 
     def repeat_if_quiet(self, note: str = "") -> bool:
@@ -128,11 +146,12 @@ class VideoFeed:
         with self._lock:
             if self._last is None or (self.now_ns() - self._last_shown_ns) / NS <= REPEAT_AFTER_S:
                 return False
-            frame, kept, looked = self._last
-            self._draw(frame, kept, looked, note)
+            frame, kept, ignored, looked = self._last
+            self._draw(frame, kept, ignored, looked, note)
             return True
 
-    def _draw(self, frame: Frame, kept: list[Detection], looked: bool, note: str) -> tuple[float, float]:
+    def _draw(self, frame: Frame, kept: list[Detection], ignored: list[Ignored], looked: bool,
+              note: str) -> tuple[float, float]:
         """Called with the lock held. Returns the overlay's and the hand-off's milliseconds."""
         t0 = self.now_ns()
         image = None
@@ -142,7 +161,7 @@ class VideoFeed:
                 if self.cfg.video_out.overlay:
                     header = overlay.Header(frame.seq, (t0 - frame.capture_mono_ns) / 1e6,
                                             "live" if looked else "none", STALE_AFTER_MS, note if looked else "")
-                    image = overlay.draw(image, kept, header)
+                    image = overlay.draw(image, kept, header, ignored=ignored)
             except Exception as error:  # OpenCV missing, or a frame that is not an image: no picture, counted
                 image = None
                 self._fault(error)

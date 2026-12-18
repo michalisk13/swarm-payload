@@ -59,6 +59,7 @@ flowchart LR
 | `publisher.py` | pose check at the capture time, pacing, retries (same `Idempotency-Key` and body), refusal handling |
 | `watcher.py` | mission subjects, the declared camera and its mount check, the event stream (resumed after every end) |
 | `pipeline.py` | camera and detector stages: each owns, reopens (with backoff) and releases its device; a stalled camera is reopened; failures degrade, never crash |
+| `filters.py` | which detections count, and why not: the one rule of the detector stage, the overlay and the guidance stream ("Which detections are reported") |
 | `metrics.py` | per-stage latency histograms (fixed buckets) in the status file |
 | `bench.py` | `python -m swarm_payload.bench`: the real pipeline measured stage by stage (laptop and Pi) |
 | `app.py`, `health.py` | supervision, readiness reasons and counters, status file, sd_notify |
@@ -158,8 +159,8 @@ reports:
   `edge_clipped` rule, 2 px). An airframe part always enters from the border; a target wholly in view inside the
   region is then kept. In the recordings about a quarter of the leg's boxes did not touch the border, so the
   example does not use it.
-- A masked detection is neither a sighting nor a guidance candidate or measurement, and is not drawn on video
-  out. The detection log still has every box.
+- A masked detection is neither a sighting nor a guidance candidate or measurement; on video out it is drawn
+  dimmed with `ignored: airframe`. The detection log still has every box.
 
 The example above is drone 1's, measured from the recordings of 2026-12-18 (1280 x 720, gimbal in follow): the
 band appears at the left border between x 0 and about 165 px and y 430 to 700 px, its boxes are centred at
@@ -168,6 +169,14 @@ goes with the drone's attitude (in the climb, when it brakes or accelerates) and
 **The cost:** a real target whose centre is in that strip (3 to 7 % of the picture) is not reported while it is
 there; it is reported again as soon as it leaves the strip. Measure another airframe's own regions from a
 recording and its detection log before copying these numbers.
+
+**What the video shows.** A reported detection is drawn as before: a thick box in its class colour with class
+and score above it. With `video_out.show_ignored` (default true) a detection that was found but is not reported
+is drawn too, so that the viewer sees why it does not count: a one-pixel box in the class colour mixed with grey
+and, below it, `red 87% ignored: airframe`, `ignored: low conf` or `ignored: not a subject` (a class the model
+knows and `reports.subjects` does not map: with only `red: red` configured, blue and yellow targets appear this
+way). The header counts them apart: `AI 1 det +2 ign`. `show_ignored: false` gives the picture of before
+2026-12-18. The video never shows what the node did with a report (pose, range gate, fusion).
 
 ### Cameras
 
@@ -938,7 +947,8 @@ the boxes drawn are the ones the service would report; the rest are counted (`de
 A detector that is off, cannot open or fails still gives a picture, marked `NO DETECTOR`.
 
 **The overlay** (`overlay.py`): each detection's box, class and confidence on the frame it was detected in;
-red, blue and yellow target pads in their own colours. The header line carries the frame number and age.
+red, blue and yellow target pads in their own colours; detections that are not reported are dimmed, with the
+reason ("Which detections are reported"). The header line carries the frame number and age.
 Its bar turns red with `NO DETECTOR` (no detector looked at this frame) or `STALE` (older than 1 s; when no
 new frame comes the last one is sent again each second with its real age). A picture frozen after it left
 the Pi (a dead encoder or link) cannot be marked: there the frame number stops counting.
@@ -957,6 +967,7 @@ video_out:
   fps: 15                        # 5..30
   bitrate_kbps: 2000             # 300..6000
   overlay: true                  # false: the camera's picture as it came
+  show_ignored: true             # false: detections that are not reported are not drawn at all
   max_file_mb: 512               # sink: file: a file stops at this size; at most 8 files a run
 ```
 

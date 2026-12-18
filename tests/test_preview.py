@@ -20,7 +20,7 @@ from swarm_payload.cameras import SyntheticSource
 from swarm_payload.config import Config
 from swarm_payload.detectors import MockDetector
 from swarm_payload.model import Detection, Frame
-from swarm_payload.overlay import CLASS_COLOURS, header_height
+from swarm_payload.overlay import CLASS_COLOURS, colour_for, dimmed, header_height
 from swarm_payload.preview import EXIT_CONFIG, EXIT_NO_FRAME, EXIT_OK, STAGES, Preview, main
 
 np = pytest.importorskip("numpy")
@@ -92,7 +92,7 @@ def test_each_frame_goes_out_once_with_its_detections_drawn_on_it() -> None:
     assert rig.preview.counted.offered == 3  # the stage offered them; nothing was published
 
 
-def test_only_detections_the_service_would_report_are_drawn() -> None:
+def test_only_detections_the_service_would_report_are_drawn_as_counting() -> None:
     def script(frame: Frame) -> list[Detection]:
         return [Detection("red", 0.4, 10, 100, 60, 150),  # under reports.min_confidence
                 Detection("tank", 0.9, 100, 100, 150, 150),  # a label with no subject
@@ -104,8 +104,10 @@ def test_only_detections_the_service_would_report_are_drawn() -> None:
     image = rig.sink.images[0]
     base = int(image[H - 1, 0, 0])
     assert tuple(int(v) for v in image[175, 250]) == CLASS_COLOURS["blue"]
-    for x, y in ((10, 125), (100, 125), (200, 125)):
-        assert tuple(int(v) for v in image[y, x]) == (base, base, base)
+    # Found but not reported: thin and dimmed, never in the class colour (video_out.show_ignored, the default).
+    assert tuple(int(v) for v in image[125, 10]) == dimmed(CLASS_COLOURS["red"])
+    assert tuple(int(v) for v in image[125, 100]) == dimmed(colour_for("tank"))
+    assert tuple(int(v) for v in image[125, 200]) == (base, base, base)  # the invalid box is not drawn at all
     assert rig.preview.detections_drawn == 1 and rig.preview.detections_not_reported == 3
     assert rig.preview.counted.offered == 1  # the same one the stage accepted
 
