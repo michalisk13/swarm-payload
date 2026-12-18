@@ -65,8 +65,8 @@ camera:
   #   block: 8
   #   block_stride: 3            # every 3rd block row and column is examined
   #   seen_max_mid: 0.5          # a detection on real content (less of this share concealment blocks) proves it sees
-  #   seen_chroma: 50            # ... and real colour: this share of its pixels (seen_chroma_share, 0.4) differ this much
-  #   seen_chroma_share: 0.4     # between their channels (the concealment is colourless)
+  #   seen_chroma: 0.35          # ... and real colour: this share of its pixels (seen_chroma_share, 0.45) have a saturation
+  #   seen_chroma_share: 0.45    # of this or more (the concealment is colourless; the real spell's boxes reach 0.35, the target pad 0.59)
   #   gap_ms: 250
   #
   # backend: rtsp (an Ethernet camera's RTSP stream; the SIYI A8 mini). README "SIYI A8 mini over RTSP".

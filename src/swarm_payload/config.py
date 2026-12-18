@@ -119,11 +119,15 @@ class BlindConfig:
     # A detection whose box holds less than this share of the concealment's blocks is proof the camera sees there
     # (streamhealth.blind_unless_seen): ground of exactly the decoder's grey flags the picture, a target on it is seen.
     seen_max_mid: float = 0.5
-    # ... and holds real colour: this share of its pixels differ by this much between their channels (the concealment is
-    # colourless; real spell: 0.28 at most over every box of 24 px and more of frames 624..674, the airframe's red leg;
-    # a target pad box 1.0).
-    seen_chroma: int = 50
-    seen_chroma_share: float = 0.4
+    # ... and holds real colour: this share (seen_chroma_share) of its pixels have a saturation, (max - min) / max of
+    # their channels, of seen_chroma or more (pixels under value 30 do not count). The concealment is colourless, and
+    # saturation does not fall with the light as a plain channel difference does (a shadow x0.35 took the real target
+    # pad from 0.56 to 0.38 by difference, 0.59 to 0.52 by saturation). Measured on drone 1 (2026-12-18): the real
+    # spell's boxes with under 0.5 concealment, 779,947 of them (32 to 96 px, frames 624..674): 0.35 at most (the
+    # airframe's leg); the real target pad's box 0.59 (14 more found by colour in the flight recordings: 0.59 to 0.65),
+    # 0.42 at 1.2 times the box, 0.28 at 1.5 times.
+    seen_chroma: float = 0.35
+    seen_chroma_share: float = 0.45
 
 
 @dataclass(frozen=True)
@@ -511,7 +515,7 @@ def _blind(s: _Section) -> BlindConfig:
         block_stride=s.num("block_stride", BlindConfig.block_stride, 1, 16, integer=True),
         gap_ms=float(s.num("gap_ms", BlindConfig.gap_ms, 20.0, 10_000.0)),
         seen_max_mid=float(s.num("seen_max_mid", BlindConfig.seen_max_mid, 0.0, 1.0)),
-        seen_chroma=s.num("seen_chroma", BlindConfig.seen_chroma, 1, 255, integer=True),
+        seen_chroma=float(s.num("seen_chroma", BlindConfig.seen_chroma, 0.05, 1.0)),
         seen_chroma_share=float(s.num("seen_chroma_share", BlindConfig.seen_chroma_share, 0.01, 1.0)),
     )
     s.done()

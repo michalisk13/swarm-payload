@@ -167,7 +167,7 @@ def test_a_detection_inside_the_concealment_does_not_excuse_it() -> None:
     assert f.blind == "grey"
     inside = Detection("target", 0.9, 400.0, 400.0, 520.0, 520.0)
     assert blind_unless_seen(f, [inside], CFG) == "grey"
-    on_picture = Detection("target", 0.9, 400.0, 40.0, 520.0, 160.0)
+    on_picture = Detection("target", 0.9, 600.0, 40.0, 720.0, 160.0)  # on the grass (grey gravel proves no colour)
     assert blind_unless_seen(f, [on_picture], CFG) is None
     assert blind_unless_seen(f, [Detection("target", 0.9, 402.0, 402.0, 426.0, 426.0)], CFG) == "grey"  # under 4 blocks
 
@@ -292,3 +292,18 @@ def test_the_detection_log_marks_blind_frames(tmp_path: Path) -> None:
     out.close()
     _, blind, seen = [json.loads(line) for path in tmp_path.glob("*.jsonl") for line in path.read_text().splitlines()]
     assert blind["blind"] == "grey" and "blind" not in seen
+
+
+def test_a_target_pad_in_shadow_still_proves_the_camera_sees_and_a_loose_box_does_not() -> None:
+    """Round 4: the colour test was a channel difference of 50, which a shadow of x0.35 took from the real target pad's
+    0.56 to 0.38 (refused). Saturation does not fall with the light."""
+    rng = np.random.default_rng(4)
+    for light in (1.0, 0.5, 0.3):
+        image = np.full((200, 200, 3), 130, np.uint8)
+        image[60:124, 60:124] = (np.array([40, 40, 200]) * light).astype(np.uint8)  # a red target pad, 64 px
+        image = np.clip(image.astype(np.int16) + rng.integers(-2, 3, image.shape), 0, 255).astype(np.uint8)
+        f = replace(frame(FakeClock(), image), blind="grey")
+        tight = Detection("target", 0.9, 60.0, 60.0, 124.0, 124.0)
+        assert blind_unless_seen(f, [tight], CFG) is None, light  # HEAD: refused at light 0.3 (spread 48 < 50)
+        loose = Detection("target", 0.9, 28.0, 28.0, 156.0, 156.0)  # 2 times the target pad: a quarter of it is colour
+        assert blind_unless_seen(f, [loose], CFG) == "grey", light  # the safe side: the frame stays flagged

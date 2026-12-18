@@ -121,6 +121,9 @@ def blind_signature(features: tuple[float, float], cfg: BlindConfig, in_spell: b
     return None
 
 
+SEEN_MIN_VALUE = 30  # darker pixels are noise: their saturation says nothing
+
+
 def blind_unless_seen(frame: Frame, detections: Sequence[Detection], cfg: BlindConfig) -> str | None:
     """`frame.blind`, unless a detection proves the camera sees: a box in which less than `seen_max_mid` of the 8 x 8
     blocks are the concealment's, so the picture there is a picture.
@@ -153,8 +156,9 @@ def blind_unless_seen(frame: Frame, detections: Sequence[Detection], cfg: BlindC
         if features is None or features[0] >= cfg.seen_max_mid:
             continue
         # Real colour inside the box: the concealment's noise is colourless, so a share of it that is not is a picture.
-        spread = crop.max(axis=2).astype(np.int16) - crop.min(axis=2)
-        if float((spread >= cfg.seen_chroma).mean()) >= cfg.seen_chroma_share:
+        high = crop.max(axis=2).astype(np.int16)
+        saturated = (high >= SEEN_MIN_VALUE) & ((high - crop.min(axis=2)) >= cfg.seen_chroma * high)
+        if float(saturated.mean()) >= cfg.seen_chroma_share:
             return None
     return frame.blind
 
