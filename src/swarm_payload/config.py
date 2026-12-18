@@ -370,6 +370,9 @@ class GuidanceConfig:
     # A new track is proposed (and a relock taken) once seen in confirm_hits of the last confirm_window frames.
     confirm_hits: int = 3
     confirm_window: int = 5
+    # The camera's own motion measured from the picture (egomotion.py) carries every track through a turn. On when
+    # OpenCV is there; frames without pixels (the synthetic source) have none.
+    ego_motion: bool = True
 
 
 @dataclass(frozen=True)
@@ -880,6 +883,7 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         relock_window_s=float(s.num("relock_window_s", GuidanceConfig.relock_window_s, 0.0, 120.0)),
         velocity_horizon_s=float(s.num("velocity_horizon_s", GuidanceConfig.velocity_horizon_s, 0.0, 2.0)),
         drift_sigma=float(s.num("drift_sigma", GuidanceConfig.drift_sigma, 0.0, 1.0)),
+        ego_motion=s.flag("ego_motion", GuidanceConfig.ego_motion),
         confirm_hits=s.num("confirm_hits", GuidanceConfig.confirm_hits, 1, 10, integer=True),
         confirm_window=s.num("confirm_window", GuidanceConfig.confirm_window, 1, 20, integer=True),
     )

@@ -48,6 +48,7 @@ from .guidance import (
     SUBPROTOCOL,
     Hello,
     Message,
+    Observation,
     Session,
     SessionEnd,
     known,
@@ -115,6 +116,14 @@ class GuidanceLink:
         self._attempts = 0
         self._last_end: str | None = None
         self._snapshot: dict[str, Any] | None = None
+        self._ego: Any = None  # egomotion.EgoMotion, on the worker's thread; None: off or OpenCV missing
+        if cfg.guidance.ego_motion:
+            try:
+                from .egomotion import EgoMotion  # noqa: PLC0415
+
+                self._ego = EgoMotion()
+            except ImportError:
+                health.count("guidance:ego-motion-unavailable")
         # Set by the app when the gimbal's tilt may follow the height (GimbalKeeper.stamp): for a frame captured
         # at an instant, whether it may be sent and the pitch it must state. None here: nothing is ever stated.
         self.stamp: Callable[[int], tuple[bool, float | None]] | None = None
@@ -268,11 +277,28 @@ class GuidanceLink:
                 return
             if pitch is not None:
                 obs = replace(obs, camera_pitch_deg=pitch)
+        # Last before the session: the camera's motion is measured from the previous frame the session took, so a
+        # frame dropped above must not be the one it was measured from.
+        obs = self._with_ego(obs, frame, session)
         now = self.now_ns()
         sent = self._send(conn, session.on_frame(obs, now))
         if sent:
             self.metrics.observe("guidance_detected_to_sent_ms", (now - done_ns) / MS)
             self.metrics.observe("guidance_capture_to_sent_ms", (now - obs.capture_mono_ns) / MS)
+
+    def _with_ego(self, obs: Observation, frame: Frame, session: Session) -> Observation:
+        """The camera's motion since the previous frame this worker saw, from the picture. A frame without pixels
+        has none; a failure of the measure is counted and means no result, never a guess."""
+        image = frame.image
+        if self._ego is None or getattr(image, "ndim", 0) < 2:
+            return obs
+        try:
+            result = self._ego(image, session.exclude_box(frame.width))
+        except Exception:  # OpenCV raises its own error types: a frame it cannot use is no result
+            self._count("ego-motion-error")
+            self._ego.reset()
+            return obs
+        return obs if result is None else replace(obs, ego=result, frame_width=frame.width)
 
     def _send(self, conn: WsConnection, messages: list[Message]) -> bool:
         sent = False

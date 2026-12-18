@@ -34,6 +34,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .egomotion import EgoResult
 from .model import CaptureBasis, Detection, Frame
 from .reports import CameraModel
 from .track import Attitude, Motion, Track, rotation_shift
@@ -130,7 +131,13 @@ class Target:
     kx: float = 0.0
     ky: float = 0.0
     width: float = 0.0  # the box's width, frame widths: the centre is less sure of a larger box
+    height: float = 0.0  # the box's height, frame widths
     edge: bool = False  # the picture's border cuts the box off: its centre is not the object's
+    box_px: tuple[float, float, float, float] | None = None  # x0, y0, x1, y1 in the frame's pixels (appearance.py)
+    # How much the box looks like the target it is compared with (appearance.Appearance.similarity, -1..1), None
+    # when nothing was compared; and whether the box is the template's own find (a bridge over a missed detection).
+    similarity: float | None = None
+    visual: bool = False
 
     def fields(self) -> Message:
         return {"confidence_pct": self.confidence_pct, "angle_x_rad": self.angle_x_rad,
@@ -148,6 +155,10 @@ class Observation:
     # The camera's pitch as the gimbal measured it for this frame, only when its tilt follows the height
     # (guidance_link.py): sent with the measurement, which the node then places with it.
     camera_pitch_deg: float | None = None
+    # How the camera moved since the previous frame this session saw, from the picture (egomotion.EgoResult; None
+    # when nobody measures it, `h` None when it could not be), and the frame's width in pixels.
+    ego: EgoResult | None = None
+    frame_width: int = 0
 
     @property
     def effective_sigma_us(self) -> int:
@@ -220,8 +231,10 @@ def observe(frame: Frame, detections: Sequence[Detection], camera: CameraModel, 
                               size_x, size_y, u / frame.width, v / frame.width,
                               kx if math.isfinite(kx) else 0.0, ky if math.isfinite(ky) else 0.0,
                               (d.x_max - d.x_min) / frame.width,
+                              (d.y_max - d.y_min) / frame.width,
                               d.x_min <= EDGE_PX or d.y_min <= EDGE_PX or d.x_max >= frame.width - EDGE_PX
-                              or d.y_max >= frame.height - EDGE_PX))
+                              or d.y_max >= frame.height - EDGE_PX,
+                              (d.x_min, d.y_min, d.x_max, d.y_max)))
     sigma = capture_sigma_us if capture_sigma_us is not None else frame.sigma_us
     return Observation(frame.capture_mono_ns, frame.basis, sigma, tuple(targets))
 
@@ -391,6 +404,7 @@ class Session:
         # displacement the camera's own turn caused, so a track is predicted through a turn instead of guessing a
         # speed (track.rotation_shift). Without it the gate only grows with the time unseen.
         self.attitude_at = attitude_at
+        self._ego_frame = False  # this frame carries a camera-motion measurement (egomotion.py)
         self.confirm = confirm  # (need, window): a track is proposed or locked once seen in `need` of `window` frames
         self.propose = propose  # propose unasked while idle (the conformance driver only)
         self._track_ids = track_ids
@@ -596,6 +610,7 @@ class Session:
         if self.fit is None:
             return []
         self.fit.frame(obs, now_ns)
+        self._coast(obs)
         target = self._follow(obs, now_ns)
         if self.lock is not None:
             mine = target if self.track is not None and self.track.id == self.lock.track_id else None
@@ -616,13 +631,37 @@ class Session:
             return track.unseen_s(obs.capture_mono_ns) > self.lost_after_s
         return track.missed > self.max_missed
 
+    def _coast(self, obs: Observation) -> None:
+        """Carry every track this session holds (the followed one, a lost lock's prior) through the camera's own
+        motion since the last frame, measured from the picture, whether or not it was detected in this one."""
+        self._ego_frame = obs.ego is not None
+        if obs.ego is None or obs.frame_width <= 0:
+            return
+        done: set[int] = set()
+        for track in (self.track, self.prior, self.carried, self.acquire.prior if self.acquire else None):
+            if track is not None and id(track) not in done:
+                done.add(id(track))
+                track.coast(obs.capture_mono_ns, obs.ego.h, obs.frame_width)
+        self.count("ego-measured" if obs.ego.h is not None else "ego-failed")
+
+    def exclude_box(self, frame_width: int) -> tuple[float, float, float, float] | None:
+        """Where the target is expected, in the frame's pixels: its box is kept out of the camera-motion
+        measurement. The followed track, else the lost lock's."""
+        track = self.track or self._prior()
+        if track is None or track.size[0] <= 0:
+            return None
+        u, v = track.position
+        w, h = track.size
+        return ((u - w / 2) * frame_width, (v - h / 2) * frame_width, (u + w / 2) * frame_width,
+                (v + h / 2) * frame_width)
+
     def _shift(self, track: Track) -> Callable[[int], tuple[float, float] | None] | None:
         """For a capture time: the image displacement the camera's own turn caused since `track`'s last detection,
         from the camera's attitude at the two instants. None when there is no attitude source, or no sample
         brackets either instant (an attitude is interpolated, never extrapolated: the gate then only grows with
         the time unseen)."""
         source = self.attitude_at
-        if source is None:
+        if source is None or self._ego_frame:  # the picture's own measurement is the primary one
             return None
 
         def shift(capture_ns: int) -> tuple[float, float] | None:

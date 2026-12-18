@@ -7,6 +7,7 @@ import itertools
 import math
 import random
 from collections import Counter
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -16,6 +17,7 @@ from conftest import CAMERA, FakeClock
 from guidance_fakes import LIMITS, SUBJECTS, acquire, contract, frame, granted, pad, released, state, valid, welcome
 
 from swarm_payload import guidance
+from swarm_payload.egomotion import EgoResult
 from swarm_payload.guidance import Hello, Session, SessionEnd, observe
 from swarm_payload.model import Detection, Sighting
 from swarm_payload.reports import CameraModel, bearing_body
@@ -46,11 +48,14 @@ class Rig:
     def node(self, message: dict[str, Any]) -> list[dict[str, Any]]:
         return self._keep(self.s.on_message(valid(message, "node"), self.clock()))
 
-    def see(self, *detections: Detection) -> list[dict[str, Any]]:
-        """One camera period later, a frame with these detections."""
+    def see(self, *detections: Detection, ego: EgoResult | None = None) -> list[dict[str, Any]]:
+        """One camera period later, a frame with these detections (and the camera's measured motion since the
+        previous one, when given)."""
         self.clock.advance(PERIOD_S)
         f = frame(age_ms=self.age_ms, now_ns=self.clock(), sigma_us=self.sigma_us)
         obs = observe(f, detections, MODEL, SUBJECTS)
+        if ego is not None:
+            obs = replace(obs, ego=ego, frame_width=1280)
         return self._keep(self.s.on_frame(obs, self.clock()))
 
     def tick(self) -> list[dict[str, Any]]:
@@ -580,3 +585,55 @@ def test_the_confirmation_is_validated() -> None:
 
     with pytest.raises(Exception, match="confirm_hits"):
         make_config(guidance={"confirm_hits": 6, "confirm_window": 5})
+
+
+def pan(dx: float) -> EgoResult:
+    """The camera turned so that the background moved dx pixels to the right (and nothing else)."""
+    return EgoResult((1.0, 0.0, dx, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), 200, 190)
+
+
+def _lost_then_acquire(r: Rig) -> None:
+    r.lock()
+    r.node(released(reason="lost"))
+    r.node(acquire("req-2"))
+
+
+def test_a_relock_after_a_turn_follows_the_picture_motion_chain() -> None:
+    # 25 frames of a pan, 10 px each: the target pad is 250 px (0.195 frame widths) from where it was lost, beyond the
+    # gate without the camera's motion and inside it with. No attitude is asked of anyone: the picture measures it.
+    with_ego, without = Rig(), Rig()
+    for r in (with_ego, without):
+        _lost_then_acquire(r)
+    for _ in range(25):
+        with_ego.see(ego=pan(10.0))
+        without.see()
+    moved = pad(x=640 + 250)
+    assert with_ego.see(moved, ego=pan(10.0))[0]["type"] == "candidate"
+    assert with_ego.counts["relock-followed"] == 1 and with_ego.counts["ego-measured"] == 26
+    assert without.see(moved) == [] and without.counts["relock-refused:outside-gate"] == 1
+
+
+def test_a_camera_motion_that_could_not_be_measured_widens_the_gate_and_moves_nothing() -> None:
+    r = Rig()
+    _lost_then_acquire(r)
+    for _ in range(25):
+        r.see(ego=EgoResult(None, 3, 0))  # blind, featureless: no matrix
+    assert r.counts["ego-failed"] == 25
+    track = r.s.acquire.prior if r.s.acquire else None
+    assert track is not None and track.position[0] == pytest.approx(0.5, abs=0.002)  # held: not extrapolated
+    assert track.sigma[0] > 0.1  # 25 transitions of 25 px added: the uncertainty says what is not known
+    assert r.see(pad(x=640 + 150))[0]["type"] == "candidate"  # near enough: inside the gate
+
+
+def test_the_filter_state_is_carried_through_each_frames_matrix_even_without_a_detection() -> None:
+    r = Rig()
+    r.lock()
+    for _ in range(10):
+        r.see(pad(x=640), ego=pan(0.0))
+    for _ in range(5):
+        r.see(ego=pan(8.0))  # the target pad is not detected for five frames, the camera pans 8 px each
+    track = r.s.track
+    assert track is not None
+    assert track.position[0] * 1280 == pytest.approx(640 + 40, abs=2.0)
+    [m] = r.see(pad(x=640 + 48), ego=pan(8.0))  # it is detected again exactly where the chain says
+    assert m["visible"] and m["track_id"] == track.id

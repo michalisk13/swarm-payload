@@ -72,6 +72,10 @@ class Motion:
     # factor is 0 here (the mechanism stays for closer targets).
     size_sigma: float = 0.0  # added to the sigma per frame width of the box's width
     edge_sigma_factor: float = 1.6
+    # Camera motion measured from the picture (egomotion.py): the error of carrying a point through the
+    # homography of one frame transition, and what is added for a transition that could not be measured.
+    h_sigma_px: float = 1.5
+    noh_sigma_px: float = 25.0
 
     @property
     def threshold(self) -> float:
@@ -151,6 +155,10 @@ class _Axis:
         p11 = self.p11 + q2 * dt * dt
         return self.p + self.v * dt, self.v, p00, p01, p11
 
+    def advance(self, dt: float, q: float) -> None:
+        """Move the posterior forward by dt: the filter's own prediction, stored."""
+        self.p, self.v, self.p00, self.p01, self.p11 = self.predict(dt, q)
+
     def reset(self, position: float, meas_var: float, velocity_var: float) -> None:
         """Start again from one measurement: the velocity estimate is not carried over a long silence."""
         self.p, self.v = position, 0.0
@@ -179,10 +187,13 @@ class Track:
         self.hits: deque[bool] = deque([True], maxlen=confirm[1])
         r2, v2 = motion.meas_sigma ** 2, motion.velocity_sigma ** 2
         self._axes = (_Axis(first.u, r2, v2), _Axis(first.v, r2, v2))
-        self.last_ns = first.capture_mono_ns  # capture time of the last detection taken
+        self.last_ns = first.capture_mono_ns  # the instant the filter's state is at: the last detection or coast
+        self.seen_ns = first.capture_mono_ns  # capture time of the last detection taken
+        self.coasted_s = 0.0  # seconds the state has been moved on without a detection (coast)
         self.u, self.v = first.u, first.v  # the last measured position
         self.missed = 0  # looked-at frames in a row without it
         self.updates = 1
+        self.size = (float(getattr(first, "width", 0.0)), float(getattr(first, "height", 0.0)))  # box, frame widths
 
     def _dt(self, t_ns: int) -> float:
         return max(0.0, (t_ns - self.last_ns) / NS)  # a reordered frame is judged at the last update
@@ -200,9 +211,9 @@ class Track:
         replaced by the small residual `attitude_sigma`."""
         m = self.motion
         dt, q, r2 = self._dt(t_ns), m.accel_sigma, (m.meas_sigma if meas_sigma is None else meas_sigma) ** 2
-        held = min(dt, m.velocity_horizon_s)
+        held = min(dt, max(0.0, m.velocity_horizon_s - self.coasted_s))
         extra = (m.attitude_sigma ** 2 if shift is not None
-                 else (m.drift_sigma * max(0.0, dt - m.velocity_horizon_s)) ** 2)
+                 else (m.drift_sigma * max(0.0, dt - held)) ** 2)
         out: list[float] = []
         for axis, d in zip(self._axes, shift or (0.0, 0.0), strict=True):
             at_horizon = axis.predict(held, q)
@@ -247,9 +258,14 @@ class Track:
             else:
                 axis.update(z, dt, q, r2, d)
         self.last_ns = max(self.last_ns, point.capture_mono_ns)
+        self.seen_ns, self.coasted_s = max(self.seen_ns, point.capture_mono_ns), 0.0
         self.u, self.v, self.missed = point.u, point.v, 0
         self.updates += 1
         self.hits.append(True)
+        width, height = float(getattr(point, "width", 0.0)), float(getattr(point, "height", 0.0))
+        if width > 0 and height > 0:
+            self.size = (0.7 * self.size[0] + 0.3 * width if self.size[0] else width,
+                         0.7 * self.size[1] + 0.3 * height if self.size[1] else height)
 
     def miss(self) -> None:
         """A frame it was looked for in without it."""
@@ -259,6 +275,47 @@ class Track:
     @property
     def confirmed(self) -> bool:
         return sum(self.hits) >= self.confirm[0]
+
+    def coast(self, t_ns: int, h: tuple[float, ...] | None, width_px: float) -> None:
+        """Move the state to the frame captured at `t_ns` without a detection, through the camera's own motion.
+
+        `h` is the homography (egomotion.EgoResult.h, full-frame pixels) from the previous frame to this one; the
+        position goes through it, the velocity through its Jacobian, and the variance grows by the transfer
+        error `h_sigma` per frame. Without it (None: blind, too few features) nothing is guessed: the variance
+        grows by `noh_sigma` instead. The velocity moves the position for the first `velocity_horizon_s` of
+        coasting only; past it the position is held and the stated drift (`drift_sigma`) widens the variance.
+        Frame widths are the unit of the state, so pixels are `width_px` times that."""
+        from .egomotion import apply_h, jacobian  # noqa: PLC0415  (cv2 is not needed without ego-motion)
+
+        m = self.motion
+        dt = max(0.0, (t_ns - self.last_ns) / NS)
+        if dt == 0.0:
+            return
+        believed = min(dt, max(0.0, m.velocity_horizon_s - self.coasted_s))
+        for axis in self._axes:
+            axis.advance(believed, m.accel_sigma)
+            axis.p00 += (m.drift_sigma * (dt - believed)) ** 2
+        x, y = self._axes[0].p * width_px, self._axes[1].p * width_px
+        if h is not None:
+            nx, ny = apply_h(h, x, y)
+            jxx, jxy, jyx, jyy = jacobian(h, x, y)
+            vu, vv = self._axes[0].v, self._axes[1].v
+            self._axes[0].p, self._axes[1].p = nx / width_px, ny / width_px
+            lx, ly = apply_h(h, self.u * width_px, self.v * width_px)  # the last measured place moves with the picture
+            self.u, self.v = lx / width_px, ly / width_px
+            self._axes[0].v, self._axes[1].v = jxx * vu + jxy * vv, jyx * vu + jyy * vv
+            # Variance through the Jacobian, the cross terms neglected (the Jacobian is near the identity or a
+            # small rotation of it for a camera that turns a few degrees between two frames).
+            self._axes[0].p00 = jxx * jxx * self._axes[0].p00 + (m.h_sigma_px / width_px) ** 2
+            self._axes[1].p00 = jyy * jyy * self._axes[1].p00 + (m.h_sigma_px / width_px) ** 2
+        else:
+            for axis in self._axes:
+                axis.p00 += (m.noh_sigma_px / width_px) ** 2
+        self.coasted_s += dt
+        self.last_ns = t_ns
+        if self.coasted_s >= m.velocity_horizon_s:
+            for axis in self._axes:
+                axis.v, axis.p01, axis.p11 = 0.0, 0.0, m.velocity_sigma ** 2
 
     @property
     def position(self) -> tuple[float, float]:
@@ -273,4 +330,4 @@ class Track:
 
     def unseen_s(self, t_ns: int) -> float:
         """Seconds from the last detection taken to `t_ns`."""
-        return self._dt(t_ns)
+        return max(0.0, (t_ns - self.seen_ns) / NS)
