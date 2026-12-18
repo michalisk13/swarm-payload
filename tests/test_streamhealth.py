@@ -18,16 +18,23 @@ from swarm_payload.framequeue import FrameQueue
 from swarm_payload.health import Health
 from swarm_payload.model import Detection, Frame, Sighting
 from swarm_payload.pipeline import DetectorStage
-from swarm_payload.streamhealth import StreamHealth, blind_reason
+from swarm_payload.streamhealth import StreamHealth, blind_features, blind_reason
 
 CFG = BlindConfig()
 RNG = np.random.default_rng(3)
 
 
-def concealed(scene_rows: int = 0) -> np.ndarray:
-    """What libavcodec shows for lost references: mid grey with faint texture; the top rows may still hold the
-    picture (as on 2026-12-18, where the first concealed frames kept a strip of the scene)."""
-    image = np.clip(128 + RNG.normal(0, 4, (720, 1280, 3)), 0, 255).astype(np.uint8)
+MID = 130  # the decoder's fill in BGR: Y = U = V = 128
+
+
+def concealed(scene_rows: int = 0, flat_share: float = 1.0) -> np.ndarray:
+    """What libavcodec shows for lost references (frames 624..674 of the A8's recording of 2026-12-18): blocks of
+    exactly (130, 130, 130); `flat_share` of the blocks are that, the others keep colourless luma texture (the
+    share fell from 0.73 to 0.12 in the real spell). The top rows may still hold the picture."""
+    image = np.full((720, 1280, 3), MID, np.uint8)
+    textured = RNG.random((90, 160)) >= flat_share
+    for by, bx in zip(*np.nonzero(textured), strict=True):
+        image[by * 8:by * 8 + 8, bx * 8:bx * 8 + 8] = RNG.integers(100, 156, (8, 8, 1), dtype=np.uint8)
     image[:scene_rows] = scene()[:scene_rows]
     return image
 
@@ -45,12 +52,53 @@ def scene() -> np.ndarray:
 def test_concealment_grey_is_blind_and_a_picture_is_not() -> None:
     assert blind_reason(concealed(), CFG) == "grey"
     assert blind_reason(concealed(scene_rows=200), CFG) == "grey"  # 28 % of the frame still a picture
+    assert blind_reason(concealed(flat_share=0.12), CFG) == "grey"  # the last concealed frames of 2026-12-18
     assert blind_reason(scene(), CFG) is None
 
 
-def test_a_blank_frame_is_blind() -> None:
-    assert blind_reason(np.zeros((720, 1280, 3), np.uint8), CFG) == "flat"
-    assert blind_reason(np.full((720, 1280, 3), 250, np.uint8), CFG) == "flat"
+GREY_GROUND = ["concrete", "smooth_asphalt_grain", "overcast_sky", "sky_clipped_concrete"]
+
+
+@pytest.mark.parametrize("name", GREY_GROUND)
+def test_plain_grey_ground_through_a_real_encoder_is_not_blind(name: str) -> None:
+    """Concrete, asphalt, an overcast sky and a clipped sky over concrete, as a camera makes them (luma texture,
+    chroma 128 plus noise of 1) and libx265 at 600 kbit/s codes them (tests/fixtures: 20 frames of 1280 x 720
+    each, the lowest rate tried; at it the codec zeroes the residual and leaves exactly flat blocks). The
+    review of 2026-12-18 flagged these with a colourless-and-flat rule; the check needs the decoder's one value."""
+    cv2 = pytest.importorskip("cv2")
+    capture = cv2.VideoCapture(str(Path(__file__).with_name("fixtures") / f"grey_ground_{name}.mkv"))
+    seen = 0
+    while True:
+        ok, image = capture.read()
+        if not ok:
+            break
+        seen += 1
+        mid, solid = blind_features(image, CFG)
+        assert blind_reason(image, CFG) is None, (name, seen, mid, solid)
+        assert mid < CFG.mid_fraction / 2 and solid < CFG.solid_fraction * 0.7  # margins of 2 and 1.4 or more
+    assert seen == 20
+
+
+def test_colourless_texture_and_blown_out_sky_are_not_the_concealment() -> None:
+    luma = RNG.integers(60, 200, (720, 1280, 1), dtype=np.uint8)
+    assert blind_reason(np.repeat(luma, 3, axis=2), CFG) is None  # a grey-scale-like picture, textured
+    field = scene()
+    field[:240] = 255  # a third of the frame blown out, flat blocks of 255, not the decoder's value
+    assert blind_reason(field, CFG) is None
+    odd_grey = np.full((720, 1280, 3), 150, np.uint8)
+    odd_grey[::7] = RNG.integers(0, 255, (103, 1280, 3), dtype=np.uint8)  # flat blocks of 150: not 130 +- 3
+    assert blind_reason(odd_grey, CFG) is None
+
+
+def test_a_blank_frame_is_blind_in_any_colour() -> None:
+    for colour in ((0, 0, 0), (250, 250, 250), (0, 135, 0), (0, 0, 200), (200, 30, 90)):
+        image = np.empty((720, 1280, 3), np.uint8)
+        image[:] = colour
+        assert blind_reason(image, CFG) == "flat", colour
+    # One value over nearly all of it, a strip of picture left: still blank.
+    image = np.full((720, 1280, 3), (0, 135, 0), np.uint8)
+    image[:48] = scene()[:48]
+    assert blind_reason(image, CFG) == "flat"
 
 
 def test_no_pixels_is_not_judged() -> None:
@@ -98,12 +146,12 @@ def test_off_judges_nothing() -> None:
 
 
 def test_the_config_is_checked() -> None:
-    cfg = make_config(camera={"blind": {"grey_fraction": 0.5, "gap_ms": 300}})
-    assert cfg.camera.blind.grey_fraction == 0.5 and cfg.camera.blind.gap_ms == 300
-    with pytest.raises(ConfigError, match="grey_fraction"):
-        make_config(camera={"blind": {"grey_fraction": 2}})
+    cfg = make_config(camera={"blind": {"mid_fraction": 0.6, "gap_ms": 300}})
+    assert cfg.camera.blind.mid_fraction == 0.6 and cfg.camera.blind.gap_ms == 300
+    with pytest.raises(ConfigError, match="mid_fraction"):
+        make_config(camera={"blind": {"mid_fraction": 2}})
     with pytest.raises(ConfigError, match="unknown"):
-        make_config(camera={"blind": {"grey": 0.4}})
+        make_config(camera={"blind": {"grey_fraction": 0.4}})  # the first version's key is gone
 
 
 class Offers:

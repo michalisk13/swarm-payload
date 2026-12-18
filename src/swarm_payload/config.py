@@ -108,10 +108,12 @@ class BlindConfig:
     """Corrupt and blank frames and stream gaps: streamhealth.py has the thresholds' evidence."""
 
     enabled: bool = True
-    grey_fraction: float = 0.40
-    grey_tolerance: int = 12
-    flat_std: float = 2.0
-    stride: int = 8
+    mid_value: int = 130  # the decoder's concealment fill in BGR (Y = U = V = 128 after the colour conversion)
+    mid_tolerance: int = 3
+    mid_fraction: float = 0.06  # grey: this share of the examined blocks flat at one exact mid value
+    solid_fraction: float = 0.90  # flat: this share flat at one exact value of any colour (a blank frame)
+    block: int = 8  # the codec's block, pixels
+    block_stride: int = 3  # every n-th block row and column is examined
     gap_ms: float = 250.0
 
 
@@ -357,10 +359,14 @@ class GuidanceConfig:
     # A locked track coasts until the node's lost-after (welcome limits.lost_after_ms, else lost_after_s).
     max_missed_frames: int = 25
     lost_after_s: float = 3.0
-    # After a lock ends, the next track of its subject is the detection nearest the old track's prediction,
-    # within relock_gate frame widths, for relock_window_s; one outside the gate is refused.
+    # After a lock was LOST (the node's lost / stale-stream), the next acquire's track of its subject is the detection
+    # nearest the old track's prediction, within relock_gate frame widths, for relock_window_s; one outside the gate
+    # is refused. Any other end leaves nothing to follow. The velocity is believed for velocity_horizon_s only;
+    # past it the position is held and the gate grows by drift_sigma frame widths per second.
     relock_gate: float = 0.15
     relock_window_s: float = 15.0
+    velocity_horizon_s: float = 0.3
+    drift_sigma: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -460,10 +466,12 @@ def _node(s: _Section) -> NodeConfig:
 def _blind(s: _Section) -> BlindConfig:
     out = BlindConfig(
         enabled=s.flag("enabled", BlindConfig.enabled),
-        grey_fraction=float(s.num("grey_fraction", BlindConfig.grey_fraction, 0.05, 1.0)),
-        grey_tolerance=s.num("grey_tolerance", BlindConfig.grey_tolerance, 0, 64, integer=True),
-        flat_std=float(s.num("flat_std", BlindConfig.flat_std, 0.0, 50.0)),
-        stride=s.num("stride", BlindConfig.stride, 1, 64, integer=True),
+        mid_value=s.num("mid_value", BlindConfig.mid_value, 0, 255, integer=True),
+        mid_tolerance=s.num("mid_tolerance", BlindConfig.mid_tolerance, 0, 32, integer=True),
+        mid_fraction=float(s.num("mid_fraction", BlindConfig.mid_fraction, 0.005, 1.0)),
+        solid_fraction=float(s.num("solid_fraction", BlindConfig.solid_fraction, 0.1, 1.0)),
+        block=s.num("block", BlindConfig.block, 4, 32, integer=True),
+        block_stride=s.num("block_stride", BlindConfig.block_stride, 1, 16, integer=True),
         gap_ms=float(s.num("gap_ms", BlindConfig.gap_ms, 20.0, 10_000.0)),
     )
     s.done()
@@ -867,6 +875,8 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         lost_after_s=float(s.num("lost_after_s", GuidanceConfig.lost_after_s, 0.1, 30.0)),
         relock_gate=float(s.num("relock_gate", GuidanceConfig.relock_gate, 0.01, 1.0)),
         relock_window_s=float(s.num("relock_window_s", GuidanceConfig.relock_window_s, 0.0, 120.0)),
+        velocity_horizon_s=float(s.num("velocity_horizon_s", GuidanceConfig.velocity_horizon_s, 0.0, 2.0)),
+        drift_sigma=float(s.num("drift_sigma", GuidanceConfig.drift_sigma, 0.0, 1.0)),
     )
     s.done()
     if out.enabled and len(set(reports.subjects.values())) > MAX_GUIDANCE_LABELS:

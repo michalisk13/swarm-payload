@@ -37,7 +37,6 @@ Decoder errors are not used: OpenCV's capture (FFmpeg or GStreamer) does not rep
 
 from __future__ import annotations
 
-import functools
 import logging
 import threading
 from collections.abc import Callable
@@ -51,37 +50,65 @@ from .model import Frame
 
 LOG = logging.getLogger("swarm_payload.streamhealth")
 NS = 1_000_000_000
-CONCEALMENT_VALUE = 128  # libavcodec's grey for a block it cannot reconstruct (8-bit, mid-scale)
+
+
+def blind_features(image: Any, cfg: BlindConfig) -> tuple[float, float] | None:
+    """(concealment share, solid share) of a picture, or None for one that is not a numpy array with three colour
+    channels (the synthetic source, a grey-scale image). Separate from `blind_reason` so that tools/blind_scan.py
+    measures exactly the numbers the check compares.
+
+    Every `block_stride`-th row and column of `block` x `block` pixel blocks is examined (a ninth of the picture at
+    the default), every pixel of an examined block at full size. A block is *flat* when its pixels are one value in
+    all three channels, exactly: the codec's reconstruction of a block with nothing to code, and the decoder's fill
+    for one it cannot reconstruct. Both shares are fractions of the examined blocks:
+
+    - concealment share: the flat blocks of the one most common value that is exactly colourless (B = G = R) and
+      within `mid_tolerance` of `mid_value`, the decoder's mid-scale (Y = U = V = 128 is 130 in BGR);
+    - solid share: the flat blocks of the one most common value, any colour."""
+    import numpy as np  # noqa: PLC0415  (numpy is there whenever a real image is)
+
+    shape = getattr(image, "shape", None)
+    b, k = cfg.block, cfg.block_stride
+    if shape is None or len(shape) != 3 or shape[2] != 3 or shape[0] < b or shape[1] < b:
+        return None
+    rows, cols = shape[0] // b, shape[1] // b
+    # Rows first (a view of a contiguous picture), then the columns of the rows that are examined.
+    strips = image[:rows * b].reshape(rows, b, shape[1], 3)[::k]
+    blocks = strips[:, :, :cols * b].reshape(strips.shape[0], b, cols, b, 3)[:, :, ::k]
+    lo, hi = blocks.min(axis=(1, 3)), blocks.max(axis=(1, 3))
+    flat = (lo == hi).all(axis=2)
+    total = flat.size
+    if not flat.any():
+        return 0.0, 0.0
+    values = lo[flat].astype(np.int64)  # (n, 3) BGR of each flat block
+    codes = values[:, 0] | (values[:, 1] << 8) | (values[:, 2] << 16)
+    solid = float(np.bincount(np.unique(codes, return_inverse=True)[1]).max()) / total
+    neutral = (values[:, 0] == values[:, 1]) & (values[:, 1] == values[:, 2]) \
+        & (np.abs(values[:, 0] - cfg.mid_value) <= cfg.mid_tolerance)
+    mid = 0.0
+    if neutral.any():
+        mid = float(np.bincount(values[neutral, 0]).max()) / total
+    return mid, solid
 
 
 def blind_reason(image: Any, cfg: BlindConfig) -> str | None:
-    """`grey`, `flat` or None (a picture). An image that is not a numpy array (the synthetic source) is None."""
-    shape = getattr(image, "shape", None)
-    if shape is None or len(shape) < 2 or shape[0] == 0 or shape[1] == 0:
-        return None
-    import numpy as np  # noqa: PLC0415  (numpy is there whenever a real image is)
+    """`flat` (the picture is one value, any colour), `grey` (the decoder's concealment) or None (a picture). An
+    image that is not a colour numpy array (the synthetic source) is None.
 
-    # One contiguous copy of the samples (cache-friendly), then a lookup table instead of two comparisons.
-    sample = np.ascontiguousarray(image[::cfg.stride, ::cfg.stride])
-    if sample.size == 0:
+    The concealment's signature is one exact value over a share of the picture's blocks: libavcodec fills what it
+    cannot reconstruct with mid-scale, colourless and *identical* in every such block. Plain grey ground (concrete,
+    asphalt, an overcast sky) is not that: through an H.265 encoder it also produces exactly flat blocks (the
+    residual is zeroed where the texture is faint), but at the scene's own grey, which varies from block to block
+    and is not the decoder's mid-scale, so no single mid value reaches the share (README "Camera blind")."""
+    features = blind_features(image, cfg)
+    if features is None:
         return None
-    near = _near_grey(cfg.grey_tolerance)[sample]
-    grey = near if near.ndim == 2 else np.logical_and.reduce(near, axis=2)
-    if np.count_nonzero(grey) >= cfg.grey_fraction * grey.size:
+    mid, solid = features
+    if mid >= cfg.mid_fraction:
         return "grey"
-    if float(sample.std(dtype=np.float32)) < cfg.flat_std:
+    if solid >= cfg.solid_fraction:
         return "flat"
     return None
-
-
-@functools.cache
-def _near_grey(tolerance: int) -> Any:
-    """For each 8-bit value: is it within `tolerance` of the concealment value?"""
-    import numpy as np  # noqa: PLC0415
-
-    lut = np.zeros(256, dtype=bool)
-    lut[max(0, CONCEALMENT_VALUE - tolerance):min(255, CONCEALMENT_VALUE + tolerance) + 1] = True
-    return lut
 
 
 class StreamHealth:

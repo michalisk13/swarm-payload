@@ -23,14 +23,7 @@ from typing import Any
 import numpy as np
 
 from swarm_payload.config import BlindConfig
-from swarm_payload.streamhealth import CONCEALMENT_VALUE, blind_reason
-
-
-def features(image: Any, cfg: BlindConfig) -> tuple[float, float]:
-    """The grey fraction and the standard deviation the check compares with its thresholds."""
-    sample = image[::cfg.stride, ::cfg.stride]
-    lo, hi = CONCEALMENT_VALUE - cfg.grey_tolerance, CONCEALMENT_VALUE + cfg.grey_tolerance
-    return float(((sample >= lo) & (sample <= hi)).all(axis=2).mean()), float(sample.std())
+from swarm_payload.streamhealth import blind_features, blind_reason
 
 
 def scan(path: str, width: int, height: int, cfg: BlindConfig) -> dict[str, Any]:
@@ -45,7 +38,8 @@ def scan(path: str, width: int, height: int, cfg: BlindConfig) -> dict[str, Any]
     while len(buf := proc.stdout.read(size)) == size:
         image = np.frombuffer(buf, np.uint8).reshape(height, width, 3)
         reason = blind_reason(image, cfg)
-        (bad if reason is not None else good).append(features(image, cfg))
+        if (f := blind_features(image, cfg)) is not None:
+            (bad if reason is not None else good).append(f)
         if reason is not None:
             flagged[reason].append(n)
         n += 1
@@ -55,12 +49,12 @@ def scan(path: str, width: int, height: int, cfg: BlindConfig) -> dict[str, Any]
     def extremes(rows: list[tuple[float, float]]) -> dict[str, float] | None:
         if not rows:
             return None
-        grey, std = zip(*rows, strict=True)
-        return {"grey_max": round(max(grey), 4), "grey_min": round(min(grey), 4),
-                "std_min": round(min(std), 2), "std_max": round(max(std), 2)}
+        mid, solid = zip(*rows, strict=True)
+        return {"mid_max": round(max(mid), 4), "mid_min": round(min(mid), 4),
+                "solid_max": round(max(solid), 4), "solid_min": round(min(solid), 4)}
 
     return {"file": path, "frames": n, "grey": len(flagged["grey"]), "flat": len(flagged["flat"]),
-            "flagged_frames": flagged["grey"] + flagged["flat"], "good": extremes(good), "blind": extremes(bad),
+            "flagged_frames": sorted(flagged["grey"] + flagged["flat"]), "good": extremes(good), "blind": extremes(bad),
             "decoder_errors": errors[:20]}
 
 
@@ -70,9 +64,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--grey-fraction", type=float, default=BlindConfig.grey_fraction)
+    parser.add_argument("--mid-fraction", type=float, default=BlindConfig.mid_fraction)
+    parser.add_argument("--solid-fraction", type=float, default=BlindConfig.solid_fraction)
     args = parser.parse_args(argv)
-    cfg = replace(BlindConfig(), grey_fraction=args.grey_fraction)
+    cfg = replace(BlindConfig(), mid_fraction=args.mid_fraction, solid_fraction=args.solid_fraction)
     files = [f for f in args.files if Path(f).stat().st_size > 0]
     with ProcessPoolExecutor(args.jobs) as pool:
         for result in pool.map(scan, files, [args.width] * len(files), [args.height] * len(files),
