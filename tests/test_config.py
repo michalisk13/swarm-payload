@@ -19,6 +19,30 @@ def test_example_config_loads() -> None:
     assert cfg.reports.kind == "bearing_sighting.v1"
 
 
+def _uncomment(text: str, name: str) -> str:
+    """The example with the commented block `name:` switched on (its own lines only, comments inside stay)."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if re.fullmatch(rf"\s*# {name}:\s*", line))
+    indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
+    lines[start] = lines[start].replace("# ", "", 1)
+    for i in range(start + 1, len(lines)):
+        if not lines[i].startswith(f"{indent}#   "):
+            break
+        lines[i] = lines[i].replace("# ", "", 1)
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("block", ["blind", "confirm", "airframe_mask", "gimbal"])
+def test_the_example_loads_with_each_commented_block_switched_on(block: str, tmp_path: Path) -> None:
+    """Regression (review 2): the example's blind keys were ones the code rejects, so a documented setting failed
+    the service's start."""
+    path = tmp_path / "config.yaml"
+    path.write_text(_uncomment(EXAMPLE.read_text(), block))
+    cfg = load(path)
+    if block == "blind":
+        assert cfg.camera.blind.enabled and cfg.camera.blind.mid_value == 130 and cfg.camera.blind.gap_ms == 250.0
+
+
 def test_defaults_are_local_and_front_camera() -> None:
     cfg = make_config()
     assert cfg.node.url.startswith("http://127.0.0.1")

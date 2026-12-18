@@ -57,11 +57,12 @@ camera:
   # with thresholds measured on drone 1's 55,549 frames of 2026-12-18 (no good frame flagged, all 51 concealed).
   # blind:
   #   enabled: true
-  #   chroma_tolerance: 2        # colourless: B, G, R within 2 (decoder chroma 128 +- 1)
-  #   neutral_fraction: 0.50     # grey = this share colourless AND ...
-  #   flat_block_fraction: 0.02  # ... this share of 8 x 8 blocks without any variance
-  #   flat_std: 2.0              # flat: every channel's std below this (one colour, any colour)
-  #   stride: 8
+  #   mid_value: 130             # the decoder's concealment writes this one colour (B = G = R = 130) ...
+  #   mid_tolerance: 3           # ... counted within this of it, in a colourless block
+  #   mid_fraction: 0.06         # blind when this share of the examined 8 x 8 blocks is flat at that value
+  #   solid_fraction: 0.90       # or this share is flat at one exact value of any colour (a blank frame)
+  #   block: 8
+  #   block_stride: 3            # every 3rd block row and column is examined
   #   gap_ms: 250
   #
   # backend: rtsp (an Ethernet camera's RTSP stream; the SIYI A8 mini). README "SIYI A8 mini over RTSP".
@@ -172,7 +173,7 @@ video_out:
 # and the pitch are set and confirmed.
 # gimbal:
 #   mode: fpv                          # lock | follow | fpv
-#   pitch_deg: -40                     # negative is down (-90..25); in fpv it must be camera.mount.pitch_deg
+#   pitch_deg: 0                       # negative is down (-90..25); in fpv it must be camera.mount.pitch_deg (0 above)
 #   host: 192.168.144.25               # the camera's SDK address (UDP 37260)
 
 # The node's local target stream, which the Scenario A standoff is steered on (README "Guidance stream").
