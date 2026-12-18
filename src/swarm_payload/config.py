@@ -164,6 +164,26 @@ class PipelineConfig:
     max_frame_age_s: float = 0.5  # a frame waiting longer than this (receipt time) is dropped, counted
 
 
+MAX_MASK_REGIONS = 8
+
+
+@dataclass(frozen=True)
+class MaskRegion:
+    """One part of the picture where the camera sees its own airframe (a landing leg, a propeller guard): a
+    detection whose box centre lies in it is never reported (filters.py, counted `ignored:airframe`).
+
+    `rect` is x0, y0, x1, y1 as fractions of the picture (0, 0: top left; 1, 1: bottom right), so it holds at any
+    stream size. The pitch bounds limit the region to the camera pitches at which the part is in view (the
+    configured `gimbal.pitch_deg`, else `camera.mount.pitch_deg`; negative is down): both None, always."""
+
+    rect: tuple[float, float, float, float]
+    pitch_min_deg: float | None = None
+    pitch_max_deg: float | None = None
+    # True: only a box that also touches the picture's border (within reports.EDGE_PX) is ignored. An airframe
+    # part enters from the border, a target fully in view does not touch it: narrower, and it keeps such targets.
+    touching_edge: bool = False
+
+
 @dataclass(frozen=True)
 class ReportsConfig:
     kind: str = "bearing_sighting.v1"
@@ -184,6 +204,8 @@ class ReportsConfig:
     pose_wait_ms: int = 300
     max_age_s: float = 5.0  # a sighting older than this (capture time) is never published
     max_retry_s: float = 15.0
+    # Where the camera sees its own airframe: detections there are not reported. Empty (the default): no mask.
+    airframe_mask: tuple[MaskRegion, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -530,9 +552,37 @@ def _reports(s: _Section) -> ReportsConfig:
         pose_wait_ms=s.num("pose_wait_ms", ReportsConfig.pose_wait_ms, 0, 2000, integer=True),
         max_age_s=s.num("max_age_s", 5.0, 0.5, 60.0),
         max_retry_s=s.num("max_retry_s", 15.0, 1.0, 255.0),
+        airframe_mask=_airframe_mask(s),
     )
     s.done()
     return out
+
+
+def _airframe_mask(s: _Section) -> tuple[MaskRegion, ...]:
+    raw = s._get("airframe_mask") or []
+    where = f"{s.where}.airframe_mask"
+    if not isinstance(raw, list) or len(raw) > MAX_MASK_REGIONS:
+        raise ConfigError(f"{where}: must be a list of at most {MAX_MASK_REGIONS} regions")
+    out = []
+    for n, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ConfigError(f"{where}[{n}]: must be a mapping with `rect`")
+        r = _Section(item, f"{where}[{n}]")
+        rect = r._get("rect")
+        if (not isinstance(rect, list) or len(rect) != 4
+                or not all(isinstance(v, int | float) and not isinstance(v, bool) for v in rect)
+                or not (0.0 <= rect[0] < rect[2] <= 1.0 and 0.0 <= rect[1] < rect[3] <= 1.0)):
+            raise ConfigError(f"{r.where}.rect: [x0, y0, x1, y1] as fractions of the picture, "
+                              "0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+        lo = None if r.data.get("pitch_min_deg") is None else float(r.num("pitch_min_deg", 0.0, -90.0, 90.0))
+        hi = None if r.data.get("pitch_max_deg") is None else float(r.num("pitch_max_deg", 0.0, -90.0, 90.0))
+        r.used.update(("pitch_min_deg", "pitch_max_deg"))
+        if lo is not None and hi is not None and lo > hi:
+            raise ConfigError(f"{r.where}: pitch_min_deg is above pitch_max_deg")
+        out.append(MaskRegion((float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])), lo, hi,
+                              r.flag("touching_edge", False)))
+        r.done()
+    return tuple(out)
 
 
 VIDEO_FILE_SUFFIXES = (".ts", ".mp4")

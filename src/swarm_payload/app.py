@@ -145,6 +145,8 @@ class App:
         if directory is not None:
             self.detection_log = DetectionLog(directory, {
                 "subjects": dict(cfg.reports.subjects), "min_confidence": cfg.reports.min_confidence,
+                "airframe_mask": [[*r.rect, r.pitch_min_deg, r.pitch_max_deg, r.touching_edge]
+                                  for r in cfg.reports.airframe_mask],
                 "camera": cfg.camera.backend, "size": [cfg.camera.width, cfg.camera.height],
                 "gimbal": None if cfg.gimbal is None else [cfg.gimbal.mode, cfg.gimbal.pitch_deg]}, now_ns)
             backend = DetectorTap(backend, self.detection_log.show, now_ns)

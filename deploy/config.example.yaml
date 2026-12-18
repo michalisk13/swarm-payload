@@ -111,6 +111,16 @@ reports:
   pose_wait_ms: 300                    # >= one node attitude period (200 ms at 5 Hz) + link latency - 60 ms
   max_age_s: 5
   max_retry_s: 15
+  # Where this camera sees the drone itself: a detection whose box centre lies in a region is not reported
+  # (counted ignored:airframe). rect: [x0, y0, x1, y1] as fractions of the picture,
+  # 0 0 top left. Optional per region: pitch_min_deg / pitch_max_deg (the region applies only while the
+  # configured camera pitch, gimbal.pitch_deg, is within them) and touching_edge: true (only boxes clipped by
+  # the picture's border). Default: no mask. Measure it per airframe from a recording (README, "Which
+  # detections are reported"). Drone 1's left landing leg with its red band, flights of 2026-12-18:
+  # airframe_mask:
+  #   - rect: [0.0, 0.55, 0.08, 1.0]   # at any tilt (seen at -35 in the climb and when the drone leans)
+  #   - rect: [0.0, 0.40, 0.12, 1.0]   # at a steep tilt the leg reaches further into the picture
+  #     pitch_max_deg: -50
 
 status:
   path: /run/swarm-payload/status.json

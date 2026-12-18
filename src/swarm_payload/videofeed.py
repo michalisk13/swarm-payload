@@ -5,8 +5,8 @@ sees is made the same way in both:
 
 - `DetectorTap` wraps the configured detector and shows each frame's result as it is produced (the
   detector stage itself runs unchanged);
-- `reported()` is the detector stage's three checks (a valid box, a mapped label, the confidence floor), so
-  the boxes drawn are the ones the service reports;
+- `reported()` is the detector stage's checks (filters.py: a valid box, a mapped label, not in the airframe
+  mask, the confidence floor), so the boxes drawn are the ones the service reports;
 - `VideoFeed.show()` draws the overlay on the frame the detections were found in and hands the picture to
   the sink (`videoout.VideoOut`: one slot, never waits). `repeat_if_quiet()` sends the last picture again
   with its real age when no new one came, so a viewer sees STALE and not a frozen picture that looks live.
@@ -25,7 +25,8 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from . import overlay
-from .config import Config, ReportsConfig
+from .config import Config
+from .filters import camera_pitch_deg, verdict
 from .health import Health
 from .logs import log
 from .model import Detection, Detector, Frame
@@ -79,10 +80,10 @@ class DetectorTap:
         self.inner.close()
 
 
-def reported(rc: ReportsConfig, frame: Frame, detections: list[Detection]) -> list[Detection]:
-    """The detections the service reports (pipeline.DetectorStage's three checks)."""
-    return [d for d in detections if d.valid_for(frame.width, frame.height) and d.label in rc.subjects
-            and d.confidence >= rc.min_confidence]
+def reported(cfg: Config, frame: Frame, detections: list[Detection]) -> list[Detection]:
+    """The detections the service reports (pipeline.DetectorStage's checks: filters.verdict)."""
+    rc, pitch = cfg.reports, camera_pitch_deg(cfg)
+    return [d for d in detections if verdict(rc, d, frame.width, frame.height, pitch) is None]
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,7 @@ class VideoFeed:
 
     def show(self, frame: Frame, detections: list[Detection], looked: bool, note: str = "") -> Shown:
         """One detected frame (`looked` False: no detector looked at it). Never raises."""
-        kept = reported(self.cfg.reports, frame, detections) if looked else []
+        kept = reported(self.cfg, frame, detections) if looked else []
         with self._lock:
             self._last = (frame, kept, looked)
             overlay_ms, handoff_ms = self._draw(frame, kept, looked, note)

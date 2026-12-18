@@ -129,6 +129,46 @@ test, never in flight.
 to load until its `hef_sha256` placeholder is filled in. The installer never enables or starts the
 service when the check fails.
 
+### Which detections are reported
+
+One rule decides for the publisher, the video overlay and the guidance stream alike (`src/swarm_payload/filters.py`).
+A detection is not reported when, in this order, its box is not inside the picture
+(`dropped:invalid-detection`), its class is not in `reports.subjects` (`ignored:label`), its box centre lies in
+the airframe mask (`ignored:airframe`), or its score is under `reports.min_confidence`
+(`ignored:low-confidence`). The names in brackets are the counters in the status file.
+
+**The airframe mask (`reports.airframe_mask`, default: none).** A camera tilted down sees parts of its own drone.
+Drone 1's left landing leg carries a red band; in the flights of 2026-12-18 the model called it `red` at up to
+93 %, and the node turned each into a bearing far from any target (56 boxes in one recording at 60 degrees down,
+8 at 35). The mask is a list of at most 8 regions; a detection whose **box centre** lies in one is not reported:
+
+```yaml
+reports:
+  airframe_mask:
+    - rect: [0.0, 0.55, 0.08, 1.0]   # x0, y0, x1, y1 as fractions of the picture; 0 0 is the top left
+    - rect: [0.0, 0.40, 0.12, 1.0]
+      pitch_max_deg: -50             # only while the configured camera pitch is -50 or steeper
+```
+
+- `rect` is in fractions of the picture, so it holds at any stream size.
+- `pitch_min_deg`, `pitch_max_deg` (optional): the region applies only while the camera pitch is within them.
+  The pitch is the configured one (`gimbal.pitch_deg`, else `camera.mount.pitch_deg`; negative is down), not a
+  reading from the gimbal.
+- `touching_edge: true` (optional): only boxes clipped by the picture's border are ignored (the report's
+  `edge_clipped` rule, 2 px). An airframe part always enters from the border; a target wholly in view inside the
+  region is then kept. In the recordings about a quarter of the leg's boxes did not touch the border, so the
+  example does not use it.
+- A masked detection is neither a sighting nor a guidance candidate or measurement, and is not drawn on video
+  out. The detection log still has every box.
+
+The example above is drone 1's, measured from the recordings of 2026-12-18 (1280 x 720, gimbal in follow): the
+band appears at the left border between x 0 and about 165 px and y 430 to 700 px, its boxes are centred at
+x under 95 px. In follow mode the gimbal holds the camera level while the airframe leans, so the leg comes and
+goes with the drone's attitude (in the climb, when it brakes or accelerates) and is larger at a steeper tilt.
+**The cost:** a real target whose centre is in that strip (3 to 7 % of the picture) is not reported while it is
+there; it is reported again as soon as it leaves the strip. Measure another airframe's own regions from a
+recording and its detection log before copying these numbers.
+
 ### Cameras
 
 The drone has two cameras. The detector uses the **front** camera only; the downward OV9281 (mono,

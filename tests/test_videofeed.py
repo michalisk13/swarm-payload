@@ -73,7 +73,15 @@ def test_reported_keeps_exactly_what_the_detector_stage_reports() -> None:
              Detection("tank", 0.9, 100, 100, 150, 150),  # a label with no subject
              Detection("red", 0.9, 200, 100, 900, 150),  # not inside the frame
              Detection("blue", 0.8, 250, 150, 300, 200)]
-    assert reported(rig.cfg.reports, frame, found) == [found[3]]
+    assert reported(rig.cfg, frame, found) == [found[3]]
+
+
+def test_reported_leaves_out_what_lies_in_the_airframe_mask() -> None:
+    cfg = make_config(camera={"width": W, "height": H},
+                      reports={"subjects": {"red": "red"}, "airframe_mask": [{"rect": [0.0, 0.5, 0.1, 1.0]}]})
+    frame = Rig(None).frame()
+    leg, sheet = Detection("red", 0.9, 0, H * 0.7, W * 0.05, H * 0.8), Detection("red", 0.9, W * 0.4, 10, W * 0.5, 40)
+    assert reported(cfg, frame, [leg, sheet]) == [sheet]
 
 
 def test_a_frame_goes_to_the_sink_with_its_boxes_and_the_callers_frame_is_not_drawn_on() -> None:
