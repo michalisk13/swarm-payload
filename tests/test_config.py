@@ -185,3 +185,9 @@ def test_what_the_node_must_declare_for_each_gimbal_mode() -> None:
     assert gimbal_stabilisation(make_config(gimbal={"mode": "fpv", "pitch_deg": 0}).gimbal) == "none"
     assert gimbal_stabilisation(make_config(gimbal={"mode": "follow", "pitch_deg": 0}).gimbal) == "pitch_roll"
     assert gimbal_stabilisation(make_config(gimbal={"mode": "lock", "pitch_deg": 0}).gimbal) == "lock"
+
+
+def test_a_sighting_lives_as_long_as_the_nodes_fusion_uses_it_by_default() -> None:
+    # swarm-orchestrator swarm/scenarios/landing_pads/fusion.py max_age_s and swarm/apps/reports.py DEFAULT_TTL_S.
+    assert make_config().reports.ttl_s == 60
+    assert make_config(reports={"ttl_s": 20}).reports.ttl_s == 20

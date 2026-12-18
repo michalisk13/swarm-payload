@@ -105,6 +105,12 @@ restart): with a new token publishing resumes at once, with the same one after 2
 from the node are clamped to the known API v2 set (else `other`) before they become counter keys or
 readiness reasons.
 
+A sighting lives `reports.ttl_s` in the swarm: 60 s by default, the node's own default for a report and the age
+up to which its fusion still uses a sighting (`swarm/scenarios/landing_pads/fusion.py` `max_age_s`). The default
+was 20 s until 2026-12-18: in that day's flights the swarm's decision came later than 20 s after the last
+sighting and found none left. A longer life also keeps a wrong sighting longer; the kind's cap is 255 s. The
+retry deadline of one report is not changed by it (`max_retry_s`, 15 s).
+
 Detector labels map to the signed mission's subjects in `reports.subjects` (e.g. `red: red` for the
 targets model). A sighting of a subject the mission does not name is dropped before any request. The
 stock COCO model is refused at `--check` and at start (exit 2): a person would be published as a landing

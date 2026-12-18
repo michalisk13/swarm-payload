@@ -169,7 +169,10 @@ class ReportsConfig:
     kind: str = "bearing_sighting.v1"
     subjects: dict[str, str] = field(default_factory=dict)  # detector label -> mission subject
     min_confidence: float = 0.5
-    ttl_s: int = 20
+    # How long the swarm keeps a sighting. 60: the node's own default (API v2 section 5.1) and the age up to which
+    # its fusion uses a sighting (swarm/scenarios/landing_pads/fusion.py max_age_s). It was 20 until 2026-12-18:
+    # a decision taken later than that after the last sighting found none left.
+    ttl_s: int = 60
     # API v2 §5.4: a subject reaches the radio about every 4 s; publishing faster only replaces the
     # queued version. 2 s is the procedure's recommended cadence.
     min_interval_s: float = 2.0
@@ -521,8 +524,8 @@ def _reports(s: _Section) -> ReportsConfig:
     out = ReportsConfig(
         kind=kind,
         subjects=dict(raw),
-        min_confidence=s.num("min_confidence", 0.5, 0.0, 1.0),
-        ttl_s=s.num("ttl_s", 20, 1, 255, integer=True),
+        min_confidence=s.num("min_confidence", ReportsConfig.min_confidence, 0.0, 1.0),
+        ttl_s=s.num("ttl_s", ReportsConfig.ttl_s, 1, 255, integer=True),
         min_interval_s=s.num("min_interval_s", 2.0, 0.5, 60.0),
         pose_wait_ms=s.num("pose_wait_ms", ReportsConfig.pose_wait_ms, 0, 2000, integer=True),
         max_age_s=s.num("max_age_s", 5.0, 0.5, 60.0),

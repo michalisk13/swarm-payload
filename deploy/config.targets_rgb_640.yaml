@@ -88,7 +88,7 @@ reports:
     blue: blue                         # (people, cars) is refused: it is never a mission target detector
     yellow: yellow
   min_confidence: 0.5
-  ttl_s: 20
+  ttl_s: 60                            # how long the swarm keeps a sighting: the node fuses sightings up to 60 s old
   min_interval_s: 2.0
   pose_wait_ms: 300                    # >= one node attitude period (200 ms at 5 Hz) + link latency - 60 ms
   max_age_s: 5
