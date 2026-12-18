@@ -68,10 +68,21 @@ HANG_WATCHED = ("camera", "detector", "publisher")
 FPS_WINDOW = 26  # pictures the header's frame rate is averaged over: one second at 25 fps
 # The gimbal's status fields an audit line carries (gimbal.GimbalKeeper.status): its last read-back.
 GIMBAL_AUDIT_KEYS = frozenset({"state", "mode", "pitch_read_deg", "roll_read_deg", "yaw_read_deg", "pitch_measured_deg",
-                               "pitch_wanted_deg", "pitch_stated"})
+                               "pitch_wanted_deg", "pitch_stated", "read_mono_ns"})
 DAEMON_WORKERS = ("watcher", "gimbal", "guidance", "tilt")
 # The camera stage's counters that tick whenever the stream had to be opened again.
 CAMERA_REOPEN_COUNTERS = ("camera-open-failed", "camera-read-failed", "camera-stall-reopen")
+
+
+def gimbal_audit(status: dict[str, Any], configured_pitch_deg: float, now_ns: int) -> dict[str, Any]:
+    """The gimbal's part of an audit line: its last read-back, WHEN it was read (`read_mono_ns`, the keeper's
+    monotonic clock, the Pi's clock of the node's run record) and how old that is now (`read_age_ms`). The
+    read-back is from the last pointing or re-check, not from the report: its age says how far the angle the ray
+    was drawn with may have moved since (null: no read-back yet)."""
+    fields = {k: v for k, v in status.items() if k in GIMBAL_AUDIT_KEYS}
+    read = fields.get("read_mono_ns")
+    fields["read_age_ms"] = None if read is None else round((now_ns - read) / 1e6, 1)
+    return {"configured_pitch_deg": configured_pitch_deg, **fields}
 
 
 def airframe_reader(api: NodeApi) -> Airframe:
@@ -181,9 +192,7 @@ class App:
         self.publisher.audit = detection_log.record
         gimbal, cfg = self.gimbal, self.cfg.gimbal
         if gimbal is not None and cfg is not None:
-            pitch = cfg.pitch_deg
-            self.publisher.gimbal_attitude = lambda: {
-                "configured_pitch_deg": pitch, **{k: v for k, v in gimbal.status().items() if k in GIMBAL_AUDIT_KEYS}}
+            self.publisher.gimbal_attitude = lambda: gimbal_audit(gimbal.status(), cfg.pitch_deg, self.now_ns())
 
     def _camera_reopens(self) -> int:
         return sum(self.health.counters[name] for name in CAMERA_REOPEN_COUNTERS)
