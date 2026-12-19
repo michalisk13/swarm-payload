@@ -200,6 +200,11 @@ class Track:
         self.unmeasured = False
         self.u, self.v = first.u, first.v  # the last measured position
         self.missed = 0  # looked-at frames in a row without it
+        # What a STATIC object's carried place can be wrong by, in frame widths squared: only the camera-motion
+        # measure's own error since the last real detection (h_sigma_px per measured frame, noh_sigma_px per frame
+        # that could not be measured). The filter's velocity and drift terms are for things that move; the ground
+        # check (groundgate.py) judges a target pad that does not, so it uses this alone.
+        self.carry_var = 0.0
         self.updates = 1
         self.size = (float(getattr(first, "width", 0.0)), float(getattr(first, "height", 0.0)))  # box, frame widths
 
@@ -274,6 +279,7 @@ class Track:
             self.updates += 1
             return
         self.seen_ns, self.coasted_s = max(self.seen_ns, point.capture_mono_ns), 0.0
+        self.carry_var = 0.0
         self.missed = 0
         self.updates += 1
         self.hits.append(True)
@@ -327,10 +333,12 @@ class Track:
             # small rotation of it for a camera that turns a few degrees between two frames).
             self._axes[0].p00 = jxx * jxx * self._axes[0].p00 + (m.h_sigma_px / width_px) ** 2
             self._axes[1].p00 = jyy * jyy * self._axes[1].p00 + (m.h_sigma_px / width_px) ** 2
+            self.carry_var += (m.h_sigma_px / width_px) ** 2
         else:
             self.unmeasured = True
             for axis in self._axes:
                 axis.p00 += (m.noh_sigma_px / width_px) ** 2
+            self.carry_var += (m.noh_sigma_px / width_px) ** 2
         self.coasted_s += dt
         self.last_ns = t_ns
         if self.coasted_s >= m.velocity_horizon_s:

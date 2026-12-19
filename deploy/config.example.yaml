@@ -60,6 +60,8 @@ camera:
   #   try_penalties: [[1200, 0.47], [2500, 0.39], [null, 0.29]]   # recalibrate for another camera with
   #   veto: 0.15                        # tools/identity_calibrate.py (README "A new camera") and paste its block here
   #   hue_tolerance: 15
+  # (under `guidance:`) ground_gate: {enabled: false}   # a ground-distance check for a re-acquisition, off by default; README
+  #   "Ground-distance gate": enabled, sigma_height_m, sigma_pitch_deg, ceiling_frac * spacing_m (25), height_poll_s
   # blind:
   #   enabled: true
   #   mid_value: 130             # the decoder's concealment writes this one colour (B = G = R = 130) ...

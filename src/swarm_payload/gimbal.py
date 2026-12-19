@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, Protocol
@@ -116,6 +117,10 @@ class GimbalKeeper:
         self._requested: tuple[float, bool] = (cfg.pitch_deg, False)
         self._stated = False  # under the lock: sightings state the measured pitch (the node declares a dynamic tilt)
         self._measured_deg: float | None = None  # under the lock: the read-back the current confirmation rests on
+        # Read-backs of the gimbal's own attitude, (when in hand, pitch, roll) deg, newest last: the pitch and roll a
+        # frame was taken with are looked up by its capture time (attitude_at), not taken from the latest one.
+        self._readings: deque[tuple[int, float, float, int]] = deque(maxlen=64)
+        self._epoch = 0  # counts the confirmations: a read-back belongs to the one it was taken in
         self._moved_ns = -1  # when the last move to a new pitch began: nothing captured up to then has that pitch
         self._status: dict[str, Any] = {"state": "starting", "mode_wanted": cfg.mode, "pitch_wanted_deg": cfg.pitch_deg}
         health.degrade("starting:gimbal")
@@ -126,6 +131,19 @@ class GimbalKeeper:
         """Whether a frame captured at that instant was taken with the gimbal confirmed (and still so now)."""
         with self._lock:
             return self._confirmed and capture_mono_ns >= self._confirmed_since_ns
+
+    def attitude_at(self, capture_mono_ns: int) -> tuple[float, float, float] | None:
+        """(pitch, roll, seconds between the read-back and the capture) for a frame captured at that instant: the
+        read-back nearest in time within the current confirmation (the gimbal pointed, and still so now). None when
+        the gimbal was not confirmed at that instant or has no read-back of that confirmation."""
+        with self._lock:
+            if not (self._confirmed and capture_mono_ns >= self._confirmed_since_ns):
+                return None
+            epoch = [r for r in self._readings if r[3] == self._epoch]
+        if not epoch:
+            return None
+        read_ns, pitch, roll, _ = min(epoch, key=lambda r: abs(r[0] - capture_mono_ns))
+        return pitch, roll, abs(read_ns - capture_mono_ns) / 1e9
 
     def stamp(self, capture_mono_ns: int) -> tuple[bool, float | None]:
         """For a frame captured at that instant: (may it be published, the pitch it must state).
@@ -241,6 +259,8 @@ class GimbalKeeper:
             # must never be given the new one.
             self._confirmed, self._confirmed_since_ns, self._ever = True, max(now, self._moved_ns + 1), True
             self._measured_deg = done.attitude.pitch_deg if done.pitch_judged else None
+            self._epoch += 1
+            self._readings.append((read_ns, done.attitude.pitch_deg, done.attitude.roll_deg, self._epoch))
             self._status.update(
                 pitch_measured_deg=self._measured_deg,
                 state="confirmed", mode=done.mode, mode_changed=done.mode_changed, pitch_judged=done.pitch_judged,
@@ -302,6 +322,7 @@ class GimbalKeeper:
         read_ns = self.now_ns()
         with self._lock:
             self._measured_deg = att.pitch_deg
+            self._readings.append((read_ns, att.pitch_deg, att.roll_deg, self._epoch))
             self._status.update(pitch_measured_deg=att.pitch_deg, pitch_read_deg=att.pitch_deg, read_mono_ns=read_ns)
         return True
 

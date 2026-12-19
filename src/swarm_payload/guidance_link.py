@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 from . import __version__
 from .config import Config
 from .gimbal import GimbalGuard
+from .groundgate import make_view
 from .guidance import (
     BACKOFF_FACTOR,
     BACKOFF_INITIAL_S,
@@ -153,6 +154,11 @@ class GuidanceLink:
         # Set by the app when the gimbal's tilt may follow the height (GimbalKeeper.stamp): for a frame captured
         # at an instant, whether it may be sent and the pitch it must state. None here: nothing is ever stated.
         self.stamp: Callable[[int], tuple[bool, float | None]] | None = None
+        # Set by the app when guidance.ground_gate is on (groundgate.HeightSource.height_at): the node's height above
+        # home near a capture instant and how old the reading is there. None: the check is unavailable, not guessed.
+        self.height_at: Callable[[int], tuple[float | None, float]] | None = None
+        # Set by the app with the gimbal keeper (GimbalKeeper.attitude_at): (pitch, roll, age) read back for a capture.
+        self.attitude_at: Callable[[int], tuple[float, float, float] | None] | None = None
 
     def _count(self, name: str) -> None:
         self.health.count(f"guidance:{name}")
@@ -240,6 +246,8 @@ class GuidanceLink:
                                lost_after_s=g.lost_after_s, relock_gate=g.relock_gate,
                                relock_window_s=g.relock_window_s, confirm=(g.confirm_hits, g.confirm_window),
                                bridge_s=g.bridge_s)
+        if g.ground_gate.enabled:
+            self.session.ground_cfg = g.ground_gate
         try:
             self._send(conn, self.session.start(now))
         except WsClosed as closed:
@@ -309,6 +317,7 @@ class GuidanceLink:
             return
         if grey is not None:
             obs = self._compare(obs, session, grey, bridged, self._bgr(frame))
+        pitch: float | None = None
         if self.stamp is not None:
             publish, pitch = self.stamp(frame.capture_mono_ns)
             if not publish:  # the gimbal moved since the frame: its angles belong to no pitch we can state
@@ -319,6 +328,8 @@ class GuidanceLink:
                 obs = replace(obs, camera_pitch_deg=pitch)
         if ego is not None:
             obs = replace(obs, ego=ego, frame_width=frame.width)
+        if self.cfg.guidance.ground_gate.enabled:
+            obs = self._ground(obs, pitch)
         now = self.now_ns()
         sent = self._send(conn, session.on_frame(obs, now))
         if grey is not None:
@@ -326,6 +337,25 @@ class GuidanceLink:
         if sent:
             self.metrics.observe("guidance_detected_to_sent_ms", (now - done_ns) / MS)
             self.metrics.observe("guidance_capture_to_sent_ms", (now - obs.capture_mono_ns) / MS)
+
+    def _ground(self, obs: Observation, stamped_pitch: float | None) -> Observation:
+        """The frame's ground view (groundgate.py): the node's height above home near the capture, and the camera's
+        pitch against the horizon: the gimbal's read-back when the tilt states one, else the pitch the gimbal is kept
+        at (follow: earth-frame) or the mount (fpv: the airframe's own pitch is unknown, so a larger sigma)."""
+        cfg = self.cfg
+        height, age = (None, 0.0) if self.height_at is None else self.height_at(obs.capture_mono_ns)
+        gimbal = cfg.gimbal
+        body_fixed = gimbal is None or gimbal.mode == "fpv"
+        read = None if self.attitude_at is None else self.attitude_at(obs.capture_mono_ns)
+        if read is not None:  # the gimbal's own read-back nearest the capture, within its confirmation
+            pitch, roll, pitch_age = read[0], read[1], read[2]
+        else:
+            pitch = stamped_pitch if stamped_pitch is not None else (
+                cfg.camera.mount.pitch_deg if gimbal is None else gimbal.pitch_deg)
+            roll, pitch_age = 0.0, 0.0
+        view, why = make_view(cfg.guidance.ground_gate, height, age, pitch, body_fixed, roll, pitch_age,
+                              0.0 if gimbal is None else gimbal.tolerance_deg)
+        return replace(obs, ground=view, ground_why=why)
 
     # ---- appearance (appearance.py), on the worker's thread -------------------------------------------
 
