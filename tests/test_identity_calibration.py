@@ -29,7 +29,7 @@ def test_the_a8_block_is_what_the_tool_derives_from_the_recordings_evidence() ->
         shipped.size_boundary_px, shipped.try_penalties, shipped.veto, shipped.hue_tolerance)
     by = {r["lock"]: r for r in rows}
     assert set(by) == {"11_4", "8_4", "8_2", "8_13"}
-    for r in rows:  # colour decides at every size here: the real pad is never refused, turned or later
+    for r in rows:  # colour decides at every size here: the real target pad is never refused, turned or later
         assert r["turned_refused"][0] == 0 and r["real_refused"][0] == 0, r
     assert by["8_2"]["lock_px"] == [31.0, 44.0]
     text = render(cfg, rows)
@@ -37,8 +37,8 @@ def test_the_a8_block_is_what_the_tool_derives_from_the_recordings_evidence() ->
 
 
 def test_a_boundary_is_found_when_structure_separates_and_the_table_follows_it() -> None:
-    """Synthetic evidence where structure is informative from 4,000 px up (pad 0.9, strangers 0.1) and not below
-    (pad 0.3, strangers 0.3): the tool puts the boundary at the lowest candidate size that is informative."""
+    """Synthetic evidence where structure is informative from 4,000 px up (target pad 0.9, strangers 0.1) and not below
+    (target pad 0.3, strangers 0.3): the tool puts the boundary at the lowest candidate size that is informative."""
     rng = np.random.default_rng(1)
     def rec(px: float, grey: float, match: float) -> list[float]:
         g = float(np.clip(grey + rng.normal(0, 0.02), 0, 1))
@@ -63,7 +63,7 @@ def test_collect_finds_the_pad_in_a_recording_and_writes_evidence_of_every_kind(
     for k in range(0, 40, 5):
         grey = rng.integers(90, 100, (200, 320, 1), dtype=np.uint8)  # texture, but no colour
         image = np.repeat(grey, 3, axis=2)
-        image[60:100, 100:150] = (20, 20, 220)  # a red pad (BGR)
+        image[60:100, 100:150] = (20, 20, 220)  # a red target pad (BGR)
         image[120:160, 200:240] = (30, 200, 30)  # something green
         frames[k] = image
         pads[k], others[k] = find_blobs(image, "red", "green")
@@ -74,5 +74,5 @@ def test_collect_finds_the_pad_in_a_recording_and_writes_evidence_of_every_kind(
     assert lock["lock"][0] == pytest.approx(55.0, abs=1)
     assert all(lock[kind] for kind in ("turned", "real", "ground", "other", "same_colour"))
     assert all(len(r) == 5 for r in lock["turned"])
-    assert out["locks"]["synthetic"]["real"][0][3] == pytest.approx(1.0)  # the pad against its own colour
-    assert max(r[3] for r in lock["ground"] + lock["other"]) < 0.5  # grey ground and green are not the pad's colour
+    assert out["locks"]["synthetic"]["real"][0][3] == pytest.approx(1.0)  # the target pad against its own colour
+    assert max(r[3] for r in lock["ground"] + lock["other"]) < 0.5  # grey ground, green: not its colour

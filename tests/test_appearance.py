@@ -246,7 +246,7 @@ def _crop(d: Any, key: str) -> tuple[Any, tuple[float, float, float, float]]:
 def test_real_ground_and_green_strangers_are_rejected_by_colour_and_the_turned_real_pad_is_not(lock: str) -> None:
     """Round 5, real data (drone 1, 2026-12-18, recordings 8_video-002-00004 mid range 89 x 82 px and 8_video-002-00002
     far range 31 x 44 px; tests/fixtures/real_pad_locks.npz: the lock, later frames, and the ground and green boxes that
-    grey structure ALONE accepted at 0.45 or more). Grey correlation of a small box cannot tell ground from a pad
+    grey structure ALONE accepted at 0.45 or more). Grey correlation of a small box cannot tell ground from a target pad
     (HEAD: 6.2 % and 23.7 % of strangers at 0.45); colour can. Red things that are not the target pad (a red roof) are
     not in this set: colour does not separate them, README says so. The turned set is the lock's own pixels yawed 30, 45
     and 60 degrees either way at 0.7, 1.0 and 1.4 times the size, held at the lock's size and at its own."""
@@ -277,7 +277,8 @@ def test_real_ground_and_green_strangers_are_rejected_by_colour_and_the_turned_r
     assert worst >= 0.45, worst  # measured 0.46 (8_4) and 0.57 (8_2): thin at mid range, said so in the README
     for key in [k for k in d.files if k.startswith(f"{lock}_real") and not k.endswith("_box")][:2]:
         crop, b = _crop(d, key)
-        assert (appearance.similarity(to_grey(crop), b, size, bgr=crop) or 0.0) > 0.9  # the real pad a moment later
+        similar = appearance.similarity(to_grey(crop), b, size, bgr=crop) or 0.0
+        assert similar > 0.9  # the real target pad a moment later
 
 
 def test_colour_is_the_target_s_hue_in_enough_of_the_box() -> None:
@@ -310,11 +311,12 @@ def test_a_try_pays_the_measured_median_by_box_size() -> None:
 
 
 def test_the_far_pad_is_recognised_by_colour_when_its_grey_structure_cannot_say() -> None:
-    """Round 6, real data (drone 1, 2026-12-18, recording 8_video-002-00002, the pad at 31 x 44 px = 1,364 native px,
-    tests/fixtures/real_pad_locks.npz): 2b97c81 multiplied a grey score that a box this small cannot make reliable by
-    the colour match, and refused the real pad's own later frames (0.29 on the fourth), so a lost far lock could not
-    take its pad back for up to 15 s. Under 5,000 px identity is the colour against the lock (the position gate does
-    the rest); the A8's measured numbers come from camera.identity. The strangers that were accepted by grey
+    """Round 6, real data (drone 1, 2026-12-18, recording 8_video-002-00002, the target pad at 31 x 44 px = 1,364
+    native px, tests/fixtures/real_pad_locks.npz): 2b97c81 multiplied a grey score that a box this small cannot make
+    reliable by the colour match, and refused the real target pad's own later frames (0.29 on the fourth), so a lost
+    far lock could not take its target pad back for up to 15 s. Under 5,000 px identity is the colour against the
+    lock (the position gate does the rest); the A8's measured numbers come from camera.identity.
+    The strangers that were accepted by grey
     structure alone stay rejected (the test above); a box with the wrong colour is still refused."""
     d = _locks()
     picture, box = _crop(d, "8_2_lock")

@@ -532,7 +532,7 @@ detection, a false one too, cancelled frames 634..674); the concealment is colou
 a saturation share of **0.35** at most (the airframe's leg); the real target pad's detector box **0.59** (14 more target
 pads found by colour in 24 recordings: 0.59 to 0.65); a shadow of x0.35 takes it to 0.52 (a plain channel difference, the
 former rule, 0.38: refused); the box at 1.2 times 0.42 and at 1.5 times 0.28, both **refused** (the frame then stays blind and
-the stream silent, the safe side). The threshold 0.45 sits 0.10 above the spell and 0.07 to 0.14 below the pad; the
+the stream silent, the safe side). The threshold 0.45 sits 0.10 above the spell and 0.07 to 0.14 below the target pad; the
 synthetic fixtures (share 1.0) say nothing about it. One spell and one drone: not a proof for other ground. **Migration:** `seen_chroma` was an integer channel difference (50) in the
 third review's commit and is now a saturation fraction (0.35), `seen_chroma_share` 0.4 became 0.45; the old value is not
 converted: a configuration that still says `seen_chroma: 50` is refused at start with a `ConfigError` naming the key (the
@@ -1061,18 +1061,18 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   round 6 a camera setting: 0.47 under 1,200 native pixels, 0.39 under 2,500, 0.29 above, the round-5 measure on 2,217
   random ground boxes of four recordings; the A8 file now ships 0.45, 0.41, 0.31 from `tools/identity_calibrate.py`). Where each constant comes
   from (all drone 1, 2026-12-18, four recordings; none was moved to make a test pass): hue tolerance 15 = the largest
-  measured drift of a real pad's hue (1.4, 0.5 and 11.5 units at the near, mid and far lock) rounded up to 5; the hue is
-  one number per box because the histogram of a 27 x 40 px pad was too noisy (its intersection with the lock's fell to
+  measured drift of a real target pad's hue (1.4, 0.5 and 11.5 units at the near, mid and far lock) rounded up to 5; the hue is
+  one number per box because the histogram of a 27 x 40 px target pad was too noisy (its intersection with the lock's fell to
   0.70); the try penalty = the median of (best of all tries minus the single direct try) over strangers, per size class
   (0.47, 0.39, 0.29; the three large classes 0.285, 0.289, 0.314); `GOOD_ENOUGH` 0.75 only ends a search that has already
   succeeded (any value above the 0.45 limit decides nothing differently, it saves the cost); `SCALES` and `ROTATIONS_DEG`:
-  a 10 % size error or a 5 degree turn costs the true pad 0.2 to 0.3 of its score near, so the steps are 17 % and 10 to
-  15 degrees and no finer (more tries, more penalty). **Measured per lock** (the real pad red, random ground and green
+  a 10 % size error or a 5 degree turn costs the true target pad 0.2 to 0.3 of its score near, so the steps are 17 % and 10 to
+  15 degrees and no finer (more tries, more penalty). **Measured per lock** (the real target pad red, random ground and green
   boxes of 0.7 to 1.4 times the lock; `evalr5` method: three recordings, locks 114 x 72, 89 x 82 and 31 x 44 px; "turned"
   = the real frame yawed 15 to 60 degrees at 0.7, 1.0 and 1.4 times, held at the lock's size and its own; strangers at or
   above 0.45):
 
-  | lock | ground+green strangers at or above 0.45: 71060fc / 93535dc / now | turned pad: min, p05, below 0.45 (71060fc / 93535dc / now) |
+  | lock | ground+green strangers at or above 0.45: 71060fc / 93535dc / now | turned target pad: min, p05, below 0.45 (71060fc / 93535dc / now) |
   |---|---|---|
   | near 114 x 72 | 6 of 724 / 7 of 724 / **0 of 724** | 0.28, 0.30, 32 of 54 / 0.53, 0.53, 0 / 0.44, 0.44, 5 of 54 |
   | mid 89 x 82 | 28 of 725 / 56 of 725 / **0 of 725** | 0.31, 0.32, 113 of 216 / 0.52, 0.56, 0 / 0.43, 0.47, 6 of 216 |
@@ -1080,10 +1080,10 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
 
   **What colour cannot do, said plainly:** other RED things are not separated by it (a red roof, another red target pad;
   the "red-other" boxes of the recordings, at or above 0.45: 0 of 37 near, 14 of 32 mid, 1 of 49 far (3 and 11 before), 47
-  of 49 at a 16 x 24 px lock; some of those boxes are plainly red pads like the lock, so this is an upper bound). **The far lock lost
-  recall at round 5** (the real pad over its later frames below 0.45: 12 of 15 at its own size, 5 of 15 at 93535dc):
-  grey structure of a 31 x 44 px box cannot prove identity. **Round 6 fixes that, see "Identity by box size" below.** Hue was fixed at the lock, so a pad that changes hue (a light change) is not
-  followed by it. The data are one drone, one flight, one red pad colour: green and blue pads were not locked (their
+  of 49 at a 16 x 24 px lock; some of those boxes are plainly red target pads like the lock, so this is an upper bound). **The far lock lost
+  recall at round 5** (the real target pad over its later frames below 0.45: 12 of 15 at its own size, 5 of 15 at 93535dc):
+  grey structure of a 31 x 44 px box cannot prove identity. **Round 6 fixes that, see "Identity by box size" below.** Hue was fixed at the lock, so a target pad that changes hue (a light change) is not
+  followed by it. The data are one drone, one flight, one red target pad colour: green and blue target pads were not locked (their
   hue is compared the same way, untested). **Cost** (laptop, 2 cpus, loaded; not measured on the Pi 5): a matching box returns after the direct try
   (0.1 ms), a turned one 5 to 8 ms, a stranger **3 to 6 ms median, 8 to 16 ms p95**, against 0.13 ms without `expected`.
   It is bounded per frame: only boxes of the **followed colour**, the nearest to the expected place first, at most
@@ -1096,36 +1096,36 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   constant in the code: `size_boundary_px`, `try_penalties`, `veto`, `hue_tolerance` (`config.IdentityConfig`, validated;
   code defaults 5,000 px, 0.47/0.39/0.29, 0.15, 15, "measured on SIYI A8 mini 1280x720; recalibrate for another camera").
   `appearance.identity_score` is the one rule, used by the service and by the calibration tool: from the boundary up,
-  grey structure times colour; below it, **colour against the lock decides** (hue and share, always relative to the pad
+  grey structure times colour; below it, **colour against the lock decides** (hue and share, always relative to the target pad
   at lock time, never an absolute hue) **and the position gate does the rest**, and structure may only veto when even
-  the best of its tries is under `veto` (the lowest of the real pad's best tries over the small boxes, 0.23, rounded
+  the best of its tries is under `veto` (the lowest of the real target pad's best tries over the small boxes, 0.23, rounded
   down by a 0.05 step after 0.05 of margin). `uncompared` boxes are still never accepted. Correctness does not depend on
   the 25 m spacing of the target pads: the gate (`relock_gate`, the chi-square gate) is the position evidence; the
   spacing could only justify its size. **What the A8 data say** (`tools/identity_calibrate.py` on the four locks, the
-  evidence is `tests/fixtures/identity_records.json`): structure never reached 95 % recall of the real pad at under 5 %
+  evidence is `tests/fixtures/identity_records.json`): structure never reached 95 % recall of the real target pad at under 5 %
   false acceptance at any size class (recall times colour: 0.67, 0.61, 0.81, 0.33, 0.97, 0.88, 0.90 for the classes
   under 1,000, 2,000, 3,500, 5,000, 8,000, 12,000 and above; cumulative from 5,000: 0.92), so the derived boundary is
   "never": colour and the gate decide at every size on this camera. **Cost, said plainly:** colour cannot separate other
-  red pads. Measured with the same collector, same-colour boxes (red blobs of other recordings, some plainly red pads
+  red target pads. Measured with the same collector, same-colour boxes (red blobs of other recordings, some plainly red target pads
   like the lock) at or above 0.45: colour only 37/37, 32/32, 49/49 (near, mid, far), against 25/37, 28/32, 33/49 with
-  structure times colour from 5,000 px (and 24/37, 28/32, 31/49 from 3,500); the real pad's later frames refused 0/12,
-  0/81, 0/30 with colour only, against 2/12, 0/81, 0/30 at 5,000 (turned pad refused 0/54, 0/216, 0/162 against 9/54,
+  structure times colour from 5,000 px (and 24/37, 28/32, 31/49 from 3,500); the real target pad's later frames refused 0/12,
+  0/81, 0/30 with colour only, against 2/12, 0/81, 0/30 at 5,000 (turned target pad refused 0/54, 0/216, 0/162 against 9/54,
   15/216, 0/162). Ground and green strangers at or above 0.45 with colour only: 6/724, 7/725, 1/741 (and 1/745 at the 18
-  x 26 px lock), against 0/724, 0/725, 1/741 with structure from 5,000. So **colour only never refuses its own pad and
-  admits a few ground boxes and many red pads; structure times colour refuses some real frames and admits fewer.** Which
-  to ship is the owner's: set `size_boundary_px: 5000` in the camera file for the second. Telling red pads of one colour
+  x 26 px lock), against 0/724, 0/725, 1/741 with structure from 5,000. So **colour only never refuses its own target pad and
+  admits a few ground boxes and many red target pads; structure times colour refuses some real frames and admits fewer.** Which
+  to ship is the owner's: set `size_boundary_px: 5000` in the camera file for the second. Telling red target pads of one colour
   apart needs the ground position (backlog C10). **The measured limit of the pixel gate (2026-12-18
   flights, flight height from the flight controller's relative altitude, gimbal pitch per session, fx 712.55, flat
   ground assumed; scratch script `rng.py`, not in the repository):** every red detection was 18 to 68 m away. A red
   object about 25 m BEHIND the target pad (along the line of sight) appears 87 to 234 px from it (median 234), inside the
   relock gate of about 190 px in 37 % of detections; beside it the object is at least 262 px away and never inside; in
   front of it 10 of 2,035 were inside. So today such an object is separated only by that pixel gate, and colour does
-  not stop red. Only one red pad was out per flight, so a second red target pad was never present in the data: its
+  not stop red. Only one red target pad was out per flight, so a second red target pad was never present in the data: its
   behaviour is not measured. A ground-distance gate is planned (backlog C10), not built. Round 5 measured against round 6 on the far lock (2b97c81 against
-  this): the real pad's later frames refused 12/15 against 0/30; turned pad min 0.19, 44/162 refused against 0.81,
+  this): the real target pad's later frames refused 12/15 against 0/30; turned target pad min 0.19, 44/162 refused against 0.81,
   0/162. **Not modelled:** a target pad of another colour (green, blue: untested), a second camera, the Pi's cost (the
   colour path adds no tries). **Bad end** (assumed values, information, not a verdict; scored with the A8 block):
-  box edges jittered up to +-10 % of the size: turned pad min 0.88 / 0.83 / 0.54 / 0.77 (near, mid, far, 18 x 26),
+  box edges jittered up to +-10 % of the size: turned target pad min 0.88 / 0.83 / 0.54 / 0.77 (near, mid, far, 18 x 26),
   nothing refused, strangers 6/723, 6/727, 1/741, 1/745; plus the hue shifted 11.5 units on every picture **on top of
   the 11.5 the far lock already shows** (so up to about 23, beyond the tolerance of 15): near and mid unaffected, far
   96 of 162 and the tiny lock 46 of 108 refused. The tolerance of 15 holds up to about 15 units of total drift, not
@@ -1133,7 +1133,7 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   the 5 and 95 % criteria (`RECALL`, `FALSE_RATE`, set before looking).
 
   **A new camera** (recalibrate, do not copy the A8's numbers): 1. record a few flights with the camera over the target
-  pad and other ground (the same recorder, any codec you fly with); 2. `python tools/identity_calibrate.py REC1.mp4
+  target pad and other ground (the same recorder, any codec you fly with); 2. `python tools/identity_calibrate.py REC1.mp4
   REC2.mp4 ... --colour red --other green --save evidence.json` (several recordings, each with a lock; the first frame
   with a compact blob of the target colour is the lock; `--jitter 0.1 --hue-drift 11.5` runs the bad end); 3. paste the
   printed `camera.identity` block under `camera:` in the camera's config and read the table under it (false acceptance
@@ -1170,7 +1170,7 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   given up, the target pad came back 2 px from where it was under a new id, the lock got `visible: false` until
   the node released it as `lost`, and the relock took the most confident red in frame. Replayed through this
   code from that flight's detection log, the lock keeps `trk-1` from 259.4 to 298.7 s (928 frames visible, the
-  blind frames sent as nothing, one re-attachment); the old code gives the pad `trk-2` at 288.55 s and 306
+  blind frames sent as nothing, one re-attachment); the old code gives the target pad `trk-2` at 288.55 s and 306
   `visible: false`.
   **The noise model, measured again on the production association** (the first version built its chains with
   a 0.06 frame width limit and confidence 0.5, production gates at 0.15 and takes what the report floor lets

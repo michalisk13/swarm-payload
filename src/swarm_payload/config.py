@@ -119,7 +119,7 @@ class IdentityConfig:
       resized try pays (the measured median gain of the best of the tries over the direct one on ground strangers).
     - `veto`: below the boundary a box whose best grey correlation (before penalties) is under this is refused.
     - `hue_tolerance`: units (OpenCV hue, 2 degrees each) the box's hue may differ from the LOCK's: colour is always
-      relative to the pad at lock time, never an absolute hue, so white balance and camera do not matter.
+      relative to the target pad at lock time, never an absolute hue, so white balance and camera do not matter.
     - `source`: where the numbers come from (free text, logged)."""
 
     size_boundary_px: float = 5000.0

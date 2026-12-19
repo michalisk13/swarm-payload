@@ -4,14 +4,16 @@ Two steps, so that the numbers can be reproduced from the evidence without the r
 
 1. `collect`: for each lock (a frame where the target pad is seen, its box taken as a detector would) the evidence of
    every box of four kinds is recorded, with the lock's template: the real target pad turned 15 to 60 degrees at 0.7,
-   1.0 and 1.4 times its size, the real pad over its later frames, random ground boxes, boxes of other colours, and
-   boxes of the same colour that are not that pad. Evidence per box: native pixels, direct grey correlation, best
-   correlation of the turned and resized tries before any penalty, colour match against the lock, hue distance.
+   1.0 and 1.4 times its size, the real target pad over its later frames, random ground boxes, boxes of other colours,
+   and boxes of the same colour that are not that target pad. Evidence per box: native pixels, direct grey
+   correlation, best correlation of the turned and resized tries before any penalty, colour match against the lock,
+   hue distance.
 2. `derive`: the config and the per-lock table from those records alone (pure, deterministic).
 
 Method and what it assumes (README "A new camera"): strangers are random boxes of 0.7 to 1.4 times the lock's size
-away from every coloured blob of the pad's colour; "other" boxes are compact blobs of a different colour; the box a
-detector would give is the blob plus 5 % margin. Everything is a measurement on the recordings given; nothing is tuned.
+away from every coloured blob of the target pad's colour; "other" boxes are compact blobs of a different
+colour; the box a detector would give is the blob plus 5 % margin. Everything is a measurement on the recordings
+given; nothing is tuned.
 """
 
 from __future__ import annotations
@@ -32,7 +34,8 @@ from .config import IdentityConfig
 LIMIT = 0.45  # the similarity a re-acquisition needs (guidance.REACQUIRE_MIN_SIMILARITY)
 PENALTY_EDGES = (1200.0, 2500.0)  # native pixels: the classes whose median try-gain is measured
 BOUNDARY_EDGES = (1000.0, 2000.0, 3500.0, 5000.0, 8000.0)  # candidate boundaries
-# Structure is informative from a size up when, from there on, the real pad's recall at the limit is at least RECALL and
+# Structure is informative from a size up when, from there on, the real target pad's recall at the limit is at
+# least RECALL and
 # the strangers' rate at or above it at most FALSE_RATE.
 RECALL, FALSE_RATE = 0.95, 0.05
 MIN_CLASS = 30  # samples a penalty class needs, else it takes the next larger class's
@@ -255,7 +258,8 @@ def derive(records: Mapping[str, Any],
     def grey(r: Record) -> float:
         return penalised(r[1], r[2], try_penalty(r[0], cfg))
 
-    # 2. where grey structure becomes informative: the lowest candidate size from which the real pad's recall at the
+    # 2. where grey structure becomes informative: the lowest candidate size from which the real target pad's
+    #    recall at the
     #    limit is at least RECALL and the strangers (every kind, structure alone) pass at most FALSE_RATE of the time.
     true = [r for lock in locks.values() for r in (*lock["turned"], *lock["real"])]
     strangers = [r for lock in locks.values() for kind in ("ground", "other", "same_colour") for r in lock[kind]]
@@ -268,10 +272,10 @@ def derive(records: Mapping[str, Any],
             boundary = edge
         else:
             break
-    # 3. the veto: under what the real pad's best try ever scored below the boundary (5 % below its minimum).
+    # 3. the veto: under what the real target pad's best try ever scored below the boundary (5 % below its minimum).
     small = [r[2] for r in true if r[0] < boundary]
     veto = base.veto if not small else math.floor((min(small) - 0.05) / 0.05) * 0.05
-    # 4. the hue tolerance: the largest drift of the real pad's hue from the lock's, rounded up to 5 units.
+    # 4. the hue tolerance: the largest drift of the real target pad's hue from the lock's, rounded up to 5 units.
     drift = [r[4] for lock in locks.values() for r in lock["real"] if r[4] >= 0]
     hue = base.hue_tolerance if not drift else float(math.ceil(max(drift) / 5.0) * 5.0)
     names = ", ".join(sorted(locks))
@@ -286,7 +290,8 @@ def score(r: Record, cfg: IdentityConfig) -> float:
 
 
 def table(records: Mapping[str, Any], cfg: IdentityConfig) -> list[dict[str, Any]]:
-    """Per lock: strangers at or above the limit by kind, the turned real pad's minimum, p05 and how many were refused,
+    """Per lock: strangers at or above the limit by kind, the turned real target pad's minimum, p05 and how many
+    were refused,
     and the later real frames refused, under `cfg`."""
     rows = []
     for name, lock in records["locks"].items():
@@ -309,7 +314,8 @@ def render(cfg: IdentityConfig, rows: Sequence[Mapping[str, Any]]) -> str:
     lines = ["camera:", "  identity:", f"    size_boundary_px: {cfg.size_boundary_px:g}", f"    try_penalties: [{pen}]",
              f"    veto: {cfg.veto:g}", f"    hue_tolerance: {cfg.hue_tolerance:g}",
              f"    source: \"{cfg.source}\"", "",
-             "lock (px) | ground+other strangers >= 0.45 | same-colour boxes >= 0.45 | turned pad min / p05 / refused "
+             "lock (px) | ground+other strangers >= 0.45 | same-colour boxes >= 0.45 | "
+             "turned target pad min / p05 / refused "
              "| later real frames refused"]
     for r in rows:
         w, h = r["lock_px"]

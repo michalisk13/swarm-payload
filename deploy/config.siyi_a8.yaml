@@ -39,7 +39,7 @@ camera:
   # analysed 2026-12-18 with `python tools/identity_calibrate.py` (README "A new camera"), which reproduces this block
   # (tests/test_identity_calibration.py checks it against tests/fixtures/identity_records.json). Another camera needs
   # its own numbers: do not copy these. size_boundary_px 10000000: on this data grey structure never reached 95 %
-  # recall of the real pad at under 5 % false acceptance, so colour against the lock and the position gate decide at
+  # recall of the real target pad at under 5 % false acceptance, so colour against the lock and the position gate decide at
   # every size and structure only vetoes under `veto`.
   identity:
     size_boundary_px: 10000000

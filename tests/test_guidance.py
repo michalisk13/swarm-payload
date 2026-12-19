@@ -241,7 +241,7 @@ def test_target_lost_for_a_few_frames_is_the_same_track() -> None:
 
 def test_a_locked_target_coasts_until_the_nodes_lost_after_and_comes_back_under_its_own_id() -> None:
     # 2026-12-18, flight 3: the stream went blind for 2.0 s and the target pad came back 2 px from where it was;
-    # after 25 frames the track had been given up, the lock got `visible: false` and the pad a new id.
+    # after 25 frames the track had been given up, the lock got `visible: false` and the target pad a new id.
     r = Rig(max_missed=3)
     track = r.lock()
     for _ in range(50):  # two seconds without it: far more than max_missed, less than lost_after (3 s)
@@ -531,7 +531,7 @@ def test_boxes_of_one_pad_are_merged_and_the_sent_position_is_steady() -> None:
         assert m["track_id"] == track
         angles.append(m["angle_x_rad"])
     assert r.counts["ambiguous-target"] == 0
-    assert max(angles[10:]) - min(angles[10:]) < 1e-4  # the pad does not move, the report does not either
+    assert max(angles[10:]) - min(angles[10:]) < 1e-4  # the target pad does not move, the report does not either
 
 
 def test_the_sent_centre_is_the_filtered_one() -> None:

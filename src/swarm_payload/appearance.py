@@ -38,8 +38,9 @@ ROTATED_SHIFT = 0.05  # the turned template is searched this close around the bo
 # camera.identity (config.IdentityConfig), measured for the A8 and recalibrated per camera with
 # tools/identity_calibrate.py. What they mean: a turned or resized try (50 of them) lets the best match ground, the more
 # so the smaller the box, so each pays the median gain of the best over the direct one measured on ground strangers, by
-# native box pixels; below `size_boundary_px` grey structure cannot prove identity at all (the real pad's recall at the
-# 0.45 limit stays under 95 % while ground strangers pass 5 % or more of the time) and colour against the lock decides.
+# native box pixels; below `size_boundary_px` grey structure cannot prove identity at all (the real target pad's
+# recall at the 0.45 limit stays under 95 % while ground strangers pass 5 % or more of the time) and colour against
+# the lock decides.
 DEFAULT_IDENTITY = IdentityConfig()
 
 
@@ -77,7 +78,7 @@ ROTATION_SPAN_DEG = 8.0  # with a known rotation: that and this much either side
 # the box-level hue of the coloured pixels (circular mean, OpenCV units 0..179 = 2 degrees each) of the real target
 # pad stays within 1.4 / 0.5 / 11.5 units of its value at the lock over the later frames of three locks (near, mid,
 # far), while ground boxes land within 15 units of red in 0.6 to 0.9 % of cases and green blobs in none. So the hue is
-# compared as ONE number per box, not as a histogram (the histogram of a 27 x 40 px pad was too noisy: its
+# compared as ONE number per box, not as a histogram (the histogram of a 27 x 40 px target pad was too noisy: its
 # intersection with the lock's fell to 0.70).
 CHROMA = 0.35  # a pixel is coloured when (max - min) / max of its channels is this much (as streamhealth.py)
 MIN_VALUE = 30  # darker pixels are noise
