@@ -1181,6 +1181,33 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   replay carries the track with a perfect camera motion plus the stated errors, not the app's own `EgoMotion` on the
   flights' pictures: the logs hold boxes, not frames), no second red target pad was ever present in the data, and the
   pose lag of the height. The calibration tool does not learn the sigmas: there is no ground truth in the recordings.
+  **Time alignment (round 7).** The pitch and roll of a frame are the gimbal read-back nearest its capture time within
+  its confirmation (`GimbalKeeper.attitude_at`, never the latest one; frames captured while the gimbal moves are dropped
+  upstream, `dropped:gimbal-unconfirmed`, so a pitch step never reaches the gate at a stale pitch); the pitch sigma is
+  widened by `gimbal.tolerance_deg` and by `pitch_drift_dps` (0.1, assumed) times the read-back's age, and a read-back
+  older than `pitch_max_age_s` (60) is not used (`ground-gate-unavailable:pitch-stale`). The height is carried from its
+  reading to the capture at the last two readings' rate (at most 3 s; a dive of -6 m/s and a climb of +5 m/s tested)
+  and the age widens its sigma by `climb_mps`. A 10 degree roll moves one pixel by 2.0 m sideways and 3.1 m forward on
+  the ground; the check is a difference of two points of one frame, so a roll error both share mostly cancels, and the
+  roll sigma is in the covariance (tests). **Relock time on the real losses** (flight 3, losses of 1.4, 10.1 and 1.5 s at
+  438.8, 459.7 and 481.0 s of the payload log; the camera's motion over the gap taken from where the target pad
+  reappears, an oracle): the target pad is taken back at the frame it reappears with the gate off and on (0 extra
+  frames, 3 in one loss with a red distractor in view, equal off and on); a distractor 10 m behind never took the lock
+  in those replays even with the gate off, so they cannot show the gate's benefit: the 172-frame replay and the tests do.
+  **Cost** (`python tools/groundgate_bench.py`, laptop, 2 cpus, 5,000 runs): `make_view` 0.0015 ms, `height_at` 0.0004 ms,
+  one candidate 0.034 ms median (0.043 p99), six candidates 0.21 ms median (0.24 p99, 0.50 max); the Pi 5 is to be run
+  with the same script. **Known limits, accepted for Monday (owner, 2026-12-19):** a red object 10 m behind after a
+  gap of 8 to 15 s is refused only 60 % and 20 % of the time (the carried error has grown); an object within a few
+  metres of the target pad on the ground passes; the height is above home, not ground; every sigma is assumed; the
+  replay's camera motion is the track's own carry model, not the app's `EgoMotion` on the flights' pictures; no
+  second red target pad, run-in and dive only partly covered (the replay samples every 10th frame of all red
+  detections with a known height, the gimbal pitch from the 2 s status records); a pitch known only from the read-back is as good as
+  the gimbal's 30 s recheck keeps it within `gimbal.tolerance_deg`. **Seams, not built:** the height and the attitude
+  come in through two callables (`GuidanceLink.height_at`, `GuidanceLink.attitude_at`) that the pose stream
+  (`feat/pose-stream`) and the gimbal's per-frame 0x25 angles can replace without touching the gate; the ground
+  place is relative (forward, right) and becomes north/east by one rotation once a heading exists; the check is keyed
+  by the track it is asked about (`Session._on_the_ground(track, ...)`), so several target pads of one colour keep
+  their own predictions.
   `Appearance.similarity(rotation_deg=...)` takes a known rotation (the pose stream, later) and then tries only that and 8
   degrees either side. A template **update** is gated and aligned by the template at the lock (`anchor`), by the best match
   within 15 % of the box (a detector's few pixels of jitter no longer refuse it), so a box that slides off the target pad
