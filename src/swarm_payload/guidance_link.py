@@ -157,6 +157,8 @@ class GuidanceLink:
         # Set by the app when guidance.ground_gate is on (groundgate.HeightSource.height_at): the node's height above
         # home near a capture instant and how old the reading is there. None: the check is unavailable, not guessed.
         self.height_at: Callable[[int], tuple[float | None, float]] | None = None
+        # Set by the app with the gimbal keeper (GimbalKeeper.attitude_at): (pitch, roll, age) read back for a capture.
+        self.attitude_at: Callable[[int], tuple[float, float, float] | None] | None = None
 
     def _count(self, name: str) -> None:
         self.health.count(f"guidance:{name}")
@@ -344,9 +346,15 @@ class GuidanceLink:
         height, age = (None, 0.0) if self.height_at is None else self.height_at(obs.capture_mono_ns)
         gimbal = cfg.gimbal
         body_fixed = gimbal is None or gimbal.mode == "fpv"
-        pitch = stamped_pitch if stamped_pitch is not None else (
-            cfg.camera.mount.pitch_deg if gimbal is None else gimbal.pitch_deg)
-        view, why = make_view(cfg.guidance.ground_gate, height, age, pitch, body_fixed)
+        read = None if self.attitude_at is None else self.attitude_at(obs.capture_mono_ns)
+        if read is not None:  # the gimbal's own read-back nearest the capture, within its confirmation
+            pitch, roll, pitch_age = read[0], read[1], read[2]
+        else:
+            pitch = stamped_pitch if stamped_pitch is not None else (
+                cfg.camera.mount.pitch_deg if gimbal is None else gimbal.pitch_deg)
+            roll, pitch_age = 0.0, 0.0
+        view, why = make_view(cfg.guidance.ground_gate, height, age, pitch, body_fixed, roll, pitch_age,
+                              0.0 if gimbal is None else gimbal.tolerance_deg)
         return replace(obs, ground=view, ground_why=why)
 
     # ---- appearance (appearance.py), on the worker's thread -------------------------------------------

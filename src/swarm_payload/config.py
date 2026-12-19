@@ -405,6 +405,8 @@ class GroundGateConfig:
     sigma_pitch_deg: float = 2.0  # assumed: the gimbal's earth-frame pitch (follow), read back or kept
     sigma_pitch_body_deg: float = 8.0  # assumed: the camera fixed to the airframe (fpv): the drone's own pitch unknown
     sigma_roll_deg: float = 2.0  # assumed
+    pitch_drift_dps: float = 0.1  # assumed: how far the read-back's pitch may have moved per second of its age
+    pitch_max_age_s: float = 60.0  # a read-back older than this (rechecked every recheck_s, 30) is not used
     min_depression_deg: float = 8.0  # a ray this near the horizon (or above it) is not placed on the ground
     height_poll_s: float = 1.0  # one node pose lookup this often (height_source in app.py)
     height_max_age_s: float = 3.0
@@ -1029,6 +1031,8 @@ def _ground_gate(s: _Section) -> GroundGateConfig:
         sigma_pitch_deg=float(s.num("sigma_pitch_deg", d.sigma_pitch_deg, 0.0, 30.0)),
         sigma_pitch_body_deg=float(s.num("sigma_pitch_body_deg", d.sigma_pitch_body_deg, 0.0, 45.0)),
         sigma_roll_deg=float(s.num("sigma_roll_deg", d.sigma_roll_deg, 0.0, 30.0)),
+        pitch_drift_dps=float(s.num("pitch_drift_dps", d.pitch_drift_dps, 0.0, 30.0)),
+        pitch_max_age_s=float(s.num("pitch_max_age_s", d.pitch_max_age_s, 1.0, 600.0)),
         min_depression_deg=float(s.num("min_depression_deg", d.min_depression_deg, 1.0, 60.0)),
         height_poll_s=float(s.num("height_poll_s", d.height_poll_s, 0.2, 60.0)),
         height_max_age_s=float(s.num("height_max_age_s", d.height_max_age_s, 0.5, 60.0)),

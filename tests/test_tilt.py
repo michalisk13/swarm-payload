@@ -161,6 +161,27 @@ def test_a_requested_pitch_moves_the_gimbal_and_every_sighting_states_the_pitch_
     assert len(camera.sent(siyi.CMD_SET_ANGLES)) == sent + 1
 
 
+def test_the_attitude_of_a_frame_is_the_read_back_of_its_own_confirmation_not_the_latest(
+        camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    """Round 7 (ground gate, README): a frame captured before a pitch step has no attitude (the keeper is
+    unconfirmed after it), one captured after it has the NEW read-back, with its age; the old read-back is never given
+    to a frame of the new confirmation."""
+    gimbal = Gimbal()
+    camera = camera_factory(gimbal)
+    rig = rig_for(camera)
+    rig.keeper.step()
+    rig.clock.advance(1.0)
+    before = rig.clock()
+    first = rig.keeper.attitude_at(before)
+    assert first is not None and first[0] == pytest.approx(-35.0) and first[2] >= 0.0
+    rig.keeper.request_pitch(-50.0)
+    rig.keeper.step()  # the step: commanded, read back, confirmed at -50
+    assert rig.keeper.attitude_at(before) is None  # captured at the old pitch: not vouched for
+    rig.clock.advance(0.4)
+    after = rig.keeper.attitude_at(rig.clock())
+    assert after is not None and after[0] == pytest.approx(-50.0) and after[2] == pytest.approx(0.4, abs=0.05)
+
+
 def test_while_the_gimbal_moves_nothing_is_vouched_for_and_a_move_that_fails_degrades_readiness(
         camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
     gimbal = Gimbal()

@@ -210,3 +210,85 @@ def test_every_refusal_and_every_fallback_is_logged_with_its_reason_and_counted(
     refused = [f for e, f in notes if e == "guidance-ground-refused"]
     assert refused and set(refused[0]) == {"track", "why", "metres", "chi2", "height_m", "depression_deg"}
     assert refused[0]["why"] in ("far", "ceiling") and refused[0]["height_m"] == 30.0
+
+
+# ---- time alignment: the height of a dive or a climb, the pitch at capture, the roll ---------------------------
+
+
+@pytest.mark.parametrize("rate", [-6.0, 5.0])
+def test_a_dive_and_a_climb_of_several_metres_a_second_are_carried_to_the_capture(rate: float) -> None:
+    """The node's height is read for an instant ~0.5 s old and polled once a second: at 6 m/s that is up to 9 m. The
+    readings' own rate carries it to the capture time; and with the carried height the target pad is accepted and the
+    lookalike 10 m behind refused, which they are not reliably with the old height."""
+    now = [0]
+    truth = lambda ns: 30.0 + rate * ns / 1e9  # noqa: E731
+
+    class Node:
+        def pose_at(self, ns: int) -> dict[str, Any]:
+            return {"position": {"alt_rel_home_m": truth(ns)}}
+
+    src = HeightSource(CFG, Node().pose_at, lambda: now[0], 0.5)
+    for second in (1, 2, 3):
+        now[0] = second * 1_000_000_000
+        src.step()
+    capture = now[0] - 100_000_000  # the frame is 0.1 s old; the last reading was for 0.5 s before `now`
+    height, age = src.height_at(capture)
+    assert height is not None and abs(age - 0.4) < 1e-9
+    assert height == pytest.approx(truth(capture), abs=0.01)  # carried at the rate: exact on a steady dive or climb
+    stale = truth(now[0] - 500_000_000)  # what the last reading says without the rate
+    assert abs(stale - truth(capture)) >= 2.0
+    v, _ = make_view(CFG, height, age, -45.0, False)
+    assert v is not None and v.sigma_height_m > CFG.sigma_height_m  # the age widens sigma
+    t = truth(capture)
+    pad_ray = ray(640, 360)
+    assert check(v, CFG, pad_ray, pad_ray, (1e-5, 1e-5)).ok
+    zc = (t + 10) * math.cos(math.radians(45)) + t * math.sin(math.radians(45))
+    yc = -(t + 10) * math.sin(math.radians(45)) + t * math.cos(math.radians(45))
+    assert not check(v, CFG, (0.0, math.atan(yc / zc)), pad_ray, (1e-5, 1e-5)).ok
+
+
+def test_a_pitch_step_never_refuses_the_target_pad_and_the_pitch_sigma_covers_the_read_back() -> None:
+    """Dynamic tilt, -30 -> -50 degrees. Frames captured while the gimbal moves are dropped upstream (the keeper is
+    unconfirmed: tests/test_gimbal.py), so the gate sees only a pitch within the confirmation's tolerance of its
+    read-back. A stale-by-a-step pitch (the OLD one, 20 degrees off) is not a case the gate can meet; a pitch off by
+    the tolerance, and an old read-back, only widen sigma, and the target pad is still accepted."""
+    for read, true, age in ((-50.0, -50.0, 0.0), (-50.0, -48.0, 0.0), (-50.0, -47.5, 30.0)):
+        v, _ = make_view(CFG, 30.0, 0.5, read, False, 0.0, age, 2.0)  # tolerance_deg 2 as gimbal.tolerance_deg
+        assert v is not None
+        dep = math.radians(-true)  # the camera really points at `true`; the gate was told `read`
+
+        def ground_ray(forward: float, dep: float = dep) -> tuple[float, float]:
+            zc = forward * math.cos(dep) + 30.0 * math.sin(dep)
+            return 0.0, math.atan((-forward * math.sin(dep) + 30.0 * math.cos(dep)) / zc)
+
+        pad_ray = ground_ray(30.0 / math.tan(dep))  # the target pad 30 m of height away from the point below
+        assert check(v, CFG, pad_ray, pad_ray, (1e-5, 1e-5)).ok  # carried exactly: a pitch error moves both alike
+        behind = ground_ray(30.0 / math.tan(dep) + 10.0)  # 10 m further along the line of sight
+        assert not check(v, CFG, behind, pad_ray, (1e-5, 1e-5)).ok, (read, true, age)
+    assert make_view(CFG, 30.0, 0.5, -50.0, False, 0.0, 61.0, 2.0) == (None, "pitch-stale")
+    wide, _ = make_view(CFG, 30.0, 0.5, -50.0, False, 0.0, 30.0, 2.0)
+    base, _ = make_view(CFG, 30.0, 0.5, -50.0, False, 0.0, 0.0, 0.0)
+    assert wide is not None and base is not None and wide.sigma_pitch_deg > base.sigma_pitch_deg
+
+
+def test_roll_of_ten_degrees_moves_the_sideways_offset_and_the_covariance_covers_it() -> None:
+    """A gust rolls the camera 10 degrees: a pixel 300 px right of the axis and 100 px below it swings sideways on the
+    ground by metres. The check is a DIFFERENCE of two points of one frame, so a roll error that both share cancels to
+    first order; the target pad is accepted whether the read-back roll is right or 10 degrees wrong, while the sideways
+    offset of the same pixel differs by metres between the two."""
+    right = ray(940, 460)
+    plain, _ = make_view(CFG, 30.0, 0.0, -45.0, False, 0.0)
+    rolled, _ = make_view(CFG, 30.0, 0.0, -45.0, False, 10.0)
+    assert plain is not None and rolled is not None
+    a, b = delta(plain, right, (0.0, 0.0)), delta(rolled, right, (0.0, 0.0))
+    assert a is not None and b is not None and abs(a[1] - b[1]) > 1.5  # measured 2.0 m
+    # read-back roll wrong by 10 degrees: the target pad (same pixel as its prediction, 5 px of carried error) passes
+    for v in (plain, rolled):
+        assert check(v, CFG, right, ray(945, 460), (1e-5, 1e-5)).ok
+    # and the roll sigma is part of the covariance: removing it makes the chi-square larger for a pixel offset
+    tight = replace(CFG, sigma_roll_deg=0.0)
+    narrow, _ = make_view(tight, 30.0, 0.0, -45.0, False, 10.0)
+    assert narrow is not None
+    loose = check(rolled, CFG, right, ray(800, 460), (1e-6, 1e-6)).chi2
+    hard = check(narrow, tight, right, ray(800, 460), (1e-6, 1e-6)).chi2
+    assert loose is not None and hard is not None and loose < hard

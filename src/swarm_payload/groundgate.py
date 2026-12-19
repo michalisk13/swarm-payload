@@ -35,6 +35,8 @@ from typing import Any
 from .config import GroundGateConfig
 
 NS = 1_000_000_000
+MAX_RATE_MPS = 15.0  # a climb or dive faster than this is not believed from two readings
+MAX_AGE_EXTRAP_S = 3.0  # the rate carries a reading this far, no further
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,8 +159,12 @@ def replace_view(view: GroundView, name: str, step: float) -> GroundView:
 
 
 def make_view(cfg: GroundGateConfig, height_m: float | None, height_age_s: float, pitch_deg: float | None,
-              body_fixed: bool, roll_deg: float = 0.0) -> tuple[GroundView | None, str]:
-    """(the view, "") or (None, why it is unavailable). `pitch_deg` negative is down (the config's convention)."""
+              body_fixed: bool, roll_deg: float = 0.0, pitch_age_s: float = 0.0,
+              tolerance_deg: float = 0.0) -> tuple[GroundView | None, str]:
+    """(the view, "") or (None, why it is unavailable). `pitch_deg` negative is down (the config's convention);
+    `pitch_age_s` is how old the read-back it comes from is at the capture, `tolerance_deg` how far the gimbal may sit
+    from it while it counts as confirmed (gimbal.tolerance_deg): both widen the pitch's and the roll's sigma. A pitch
+    that is changing is never seen here: frames captured while the gimbal is not confirmed are dropped upstream."""
     if height_m is None or not math.isfinite(height_m):
         return None, "no-height"
     if height_age_s > cfg.height_max_age_s:
@@ -168,9 +174,14 @@ def make_view(cfg: GroundGateConfig, height_m: float | None, height_age_s: float
     if pitch_deg is None or not math.isfinite(pitch_deg):
         return None, "no-pitch"
     sigma_h = math.hypot(cfg.sigma_height_m, cfg.climb_mps * max(0.0, height_age_s))
-    sigma_p = cfg.sigma_pitch_body_deg if body_fixed else cfg.sigma_pitch_deg
-    return GroundView(height_m, -pitch_deg, roll_deg, sigma_h, sigma_p, cfg.sigma_roll_deg,
-                      cfg.min_depression_deg), ""
+    if pitch_age_s > cfg.pitch_max_age_s:
+        return None, "pitch-stale"
+    if not math.isfinite(roll_deg):
+        roll_deg = 0.0
+    wide = math.hypot(tolerance_deg, cfg.pitch_drift_dps * max(0.0, pitch_age_s))
+    sigma_p = math.hypot(cfg.sigma_pitch_body_deg if body_fixed else cfg.sigma_pitch_deg, wide)
+    sigma_r = math.hypot(cfg.sigma_roll_deg, wide)
+    return GroundView(height_m, -pitch_deg, roll_deg, sigma_h, sigma_p, sigma_r, cfg.min_depression_deg), ""
 
 
 class HeightSource:
@@ -185,6 +196,7 @@ class HeightSource:
         self._due_ns = 0
         self._lock = threading.Lock()
         self._reading: tuple[float, int] | None = None  # (height, the instant it is the height at)
+        self._rate_mps = 0.0  # from the last two readings, 0 until there are two
 
     def step(self) -> bool:
         now = self.now_ns()
@@ -202,13 +214,22 @@ class HeightSource:
             self.on_error("no-height-in-pose")
             return True
         with self._lock:
+            previous = self._reading
             self._reading = (float(height), at)
+            dt = 0.0 if previous is None else (at - previous[1]) / NS
+            # The rate of the last two readings, so a dive or a climb of several m/s does not leave the height of
+            # half a second ago in force; unusable (too close, or too far apart) it is 0 and only the age widens sigma.
+            usable = previous is not None and 0.2 <= dt <= 5.0
+            rate = (float(height) - previous[0]) / dt if usable and previous is not None else 0.0
+            self._rate_mps = max(-MAX_RATE_MPS, min(MAX_RATE_MPS, rate))
         return True
 
     def height_at(self, capture_ns: int) -> tuple[float | None, float]:
-        """(height above home, seconds between the reading's instant and `capture_ns`); (None, 0) without one."""
+        """(height above home carried to `capture_ns` at the readings' rate, seconds between the reading's instant and
+        `capture_ns`); (None, 0) without one. The age still widens the view's sigma (make_view)."""
         with self._lock:
-            reading = self._reading
+            reading, rate = self._reading, self._rate_mps
         if reading is None:
             return None, 0.0
-        return reading[0], abs(capture_ns - reading[1]) / NS
+        age = (capture_ns - reading[1]) / NS
+        return reading[0] + rate * max(-MAX_AGE_EXTRAP_S, min(MAX_AGE_EXTRAP_S, age)), abs(age)

@@ -247,6 +247,8 @@ class App:
         if self.tilt is not None and self.gimbal is not None:
             guidance.stamp = self.gimbal.stamp
         if cfg.guidance.ground_gate.enabled:
+            if self.gimbal is not None:
+                guidance.attitude_at = self.gimbal.attitude_at
             node = cfg.node
             api = NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s)
             self.height = HeightSource(cfg.guidance.ground_gate, api.pose_at, now_ns,
