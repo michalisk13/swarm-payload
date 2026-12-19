@@ -53,6 +53,7 @@ flowchart LR
 | `config.py` | the one YAML file, validated whole into frozen dataclasses (unknown keys, repeated keys and out-of-range values refused) |
 | `cameras.py` | picamera2 (mid-exposure capture time from the request's own `SensorTimestamp` and `ExposureTime`, CLOCK_MONOTONIC; one capture job carried across reads, every request released), video file, synthetic; camera selection by libcamera Id or sensor model, checked again on the opened camera |
 | `framequeue.py` | bounded drop-oldest queue: the camera never waits for the detector |
+| `streamhealth.py` | the camera-blind check on every frame (decoder-concealed grey, blank) and stream gaps ("Camera blind"); `tools/blind_scan.py` runs it on recordings |
 | `detectors.py`, `hailo.py` | mock detector; YOLOv8 `.hef` on the Hailo-8 via HailoRT 4.23 (scheduler, NMS on chip in every output wrapping, letterbox fill 114, labels and threshold from the model's `metadata.yaml`/`nms_config.json`, `.hef` sha256 pin) |
 | `reports.py` | **the report mapping**: pixels to API angles with the declared intrinsics, the `bearing_sighting.v1` body |
 | `node.py` | the API v2 boundary: the vendored client, problem+json as one `Problem`, a token bucket |
@@ -68,6 +69,7 @@ flowchart LR
 | `videofeed.py`, `overlay.py`, `videoout.py` | video out (off by default): the detections drawn on their frame, a one-slot hand-off, an `ffmpeg` child process; shared by the service and the preview |
 | `provision.py`, `doctor.py` | for the installer: the addresses the unit must allow, read from the configuration, and the `--video` edit; the read-only checks behind `install.sh status` |
 | `guidance.py`, `guidance_link.py`, `wsclient.py` | the node's local target stream, off by default: the mapping, the one-target association and the protocol (no I/O); the worker with its one slot and reconnects; a minimal WebSocket client on the standard library |
+| `track.py` | one target across frames: a constant-velocity Kalman filter in the image plane, gated nearest neighbour in the Mahalanobis distance ("Guidance stream") |
 | `siyi.py`, `siyi_cli.py` | the SIYI SDK client (UDP) and the operator tool |
 | `_vendor/swarm_apps_v2.py` | the generated API v2 client, byte for byte from the swarm repo (`VENDORED.md`) |
 
@@ -147,9 +149,10 @@ Drone 1's left landing leg carries a red band; in the flights of 2026-12-18 the 
 ```yaml
 reports:
   airframe_mask:
-    - rect: [0.0, 0.55, 0.08, 1.0]   # x0, y0, x1, y1 as fractions of the picture; 0 0 is the top left
-    - rect: [0.0, 0.40, 0.12, 1.0]
-      pitch_max_deg: -50             # only while the configured camera pitch is -50 or steeper
+    - rect: [0.0, 0.63, 0.19, 1.0]   # x0, y0, x1, y1 as fractions of the picture; 0 0 is the top left
+    - rect: [0.92, 0.90, 1.0, 1.0]
+    # - rect: [...]
+    #   pitch_max_deg: -50           # optional: only while the configured camera pitch is -50 or steeper
 ```
 
 - `rect` is in fractions of the picture, so it holds at any stream size.
@@ -163,13 +166,33 @@ reports:
 - A masked detection is neither a sighting nor a guidance candidate or measurement; on video out it is drawn
   dimmed with `ignored: airframe`. The detection log still has every box.
 
-The example above is drone 1's, measured from the recordings of 2026-12-18 (1280 x 720, gimbal in follow): the
-band appears at the left border between x 0 and about 165 px and y 430 to 700 px, its boxes are centred at
-x under 95 px. In follow mode the gimbal holds the camera level while the airframe leans, so the leg comes and
-goes with the drone's attitude (in the climb, when it brakes or accelerates) and is larger at a steeper tilt.
-**The cost:** a real target whose centre is in that strip (3 to 7 % of the picture) is not reported while it is
-there; it is reported again as soon as it leaves the strip. Measure another airframe's own regions from a
+The example above is drone 1's, sized from the recordings and detection logs of 2026-12-18 (1280 x 720, gimbal in
+follow), every episode checked on the video (frames drawn with the logged boxes): the leg's band was detected
+in three episodes, flight 3 at 252.9..253.1 s and 257.0..258.0 s and the 12:15 flight at 275.4..276.6 s, with
+box centres from x 0 to 218 px and y 478 to 713 px (87 boxes at 0.5 and above); the right leg once, at the
+bottom-right corner (flight 3, 236.4 s, centre 1246, 704). The rects add about 25 px of margin: x under 243 px
+and y over 454 px on the left, the corner from 1178, 648. They take all 87 (the 2026-12-18 example before this,
+`[0, 0.55, 0.08, 1]` and `[0, 0.40, 0.12, 1]` under -50 degrees, took 57: the 12:15 flight's leg reached x 218).
+In follow mode the gimbal holds the camera level while the airframe leans, so the leg comes and goes with the
+drone's attitude (in turns, when it brakes or accelerates) and is larger at a steeper tilt.
+**The cost, measured:** at 0.5 and above, 276 boxes of other things are centred in these rects in the four logs
+(the old example: 277), most of them real target pads at the left border: in the 12:24 flight a blue and a red
+target pad sat at the left edge for 6 s and 3 s (seen on the video), and flight 3's red target pads at 251.4 s and
+320.9 s were there for a moment. Run through `replay` with the heights of each flight (`min_confidence` 0.5,
+`min_height_m` 10), the reports at `min_interval_s` change from 58/57/50 without a mask to 56/56/45 (flight 3,
+12:15, 12:24): the paced reports barely change, because a target pad is reported again as soon as it leaves the
+strip. A position mask cannot tell the leg from a target pad in the same place; a mask that follows the
+airframe's attitude against the camera's would (backlog C8). Measure another airframe's own regions from a
 recording and its detection log (`python -m swarm_payload.replay`, below) before copying these numbers.
+
+**Do not make the mask a default; tape the band instead.** A fixed mask is a position, and the leg is not at a
+position: while the gimbal follows the nose (`follow`) it holds the camera level and the airframe leans under it, so
+the leg moves with the drone's attitude (box centres from x 0 to 218 px and y 478 to 713 px in the three episodes
+above, larger at a steeper tilt), while a target pad at the border is exactly where the mask is. The mask costs
+276 boxes of other things in these four logs, most of them real target pads, and it cannot be right for both. The
+cause is the red band on the leg: **cover it with matt black tape, or take the colour off the leg (hardware)**, and
+nothing needs masking. Keep `airframe_mask` empty by default; use it only as an opt-in, for a drone that cannot be
+taped, knowing that cost, and measure that drone's regions.
 
 **The confidence floor (`reports.min_confidence`, default 0.5).** What `targets_rgb_640` scored in the flights
 of 2026-12-18 (on-chip threshold 0.2; the drone flew with 0.3):
@@ -268,15 +291,19 @@ reports:
   ttl_s: 60
   min_height_m: 10
   airframe_mask:
-    - rect: [0.0, 0.55, 0.08, 1.0]
-    - rect: [0.0, 0.40, 0.12, 1.0]
-      pitch_max_deg: -50
+    - rect: [0.0, 0.63, 0.19, 1.0]
+    - rect: [0.92, 0.90, 1.0, 1.0]
 ```
 
-Of the 197 sightings the node accepted from drone 1 that day, these settings would have published 40: none of
-the 91 from the ground, none of the 23 centred in the leg's strip (three of those, in one approach with the
-sheet at the picture's left border, may have been the sheet), and 40 of the other 83, the ones at 0.5 and above.
-Not flown with these settings yet. `confirm` stays off.
+The mask is the one sized above ("The airframe mask"). With the earlier mask (`[0, 0.55, 0.08, 1]`,
+`[0, 0.40, 0.12, 1]` under -50 degrees), of the 197 sightings the node accepted from drone 1 that day these settings
+would have published 40: none of the 91 from the ground, none of the 23 centred in the leg's strip, and 40 of the
+other 83, the ones at 0.5 and above. **Of flight 3's five published sightings at the picture's edge** (captured at
+236.2, 251.4, 253.1, 257.0 and 320.9 s), the video shows the leg only at 253.1 s; 236.2 and 320.9 s are a red target
+pad beside a green one at the left border, 257.0 s a red target pad at the right border, and 251.4 s a red object
+sweeping out of the picture in a turn (no leg there). This mask removes 251.4, 253.1 and 320.9 s; a position mask
+cannot keep the two real ones. Not flown with these settings yet; drone 1's configuration is not changed by this
+repository. `confirm` stays off.
 
 **Trying settings on a recorded flight.** `python -m swarm_payload.replay --config CONFIG LOG.jsonl ...` runs
 detection logs ("The detection log", below) through the same code with the `reports:` section of a
@@ -367,11 +394,28 @@ the URL are never logged.
   the network, the decoder and the scheduler; the camera's frame timestamps do not. With this key set, the
   offset between the two clocks is the median over the last 250 frames, the arrival is replaced by
   `timestamp + offset`, and this sigma is sent. `latency_ms` is still subtracted, so the sigma must include
-  that number's own uncertainty: no timestamp can reveal it. The first 25 frames after an open, and after
-  any shift of the timestamps (GStreamer's default buffer mode makes one of 19 to 36 ms, 1 to 3 s after opening the A8; the shipped
-  `buffer-mode=none` made none in 270 s), keep
-  their arrival and `latency_sigma_ms`. Counted in the status file as `stream_clock_fallbacks` and
-  `stream_clock_steps`.
+  that number's own uncertainty: no timestamp can reveal it.
+  **Late frames (a defensive guard).** A frame that arrives seconds after its capture (a stall, a decoder backlog
+  flushed at once) would be timed from its arrival minus the latency, and in a turn its ray would be tens of degrees
+  off. The 1.8 s bursts (a 38 degree error at flight 3, 236.4 s) were seen in the front recorder's `pictures-*.txt`
+  (`deploy/record_camera.py`), not in this app's reader; they were most likely a recorder artefact (SD writes block
+  the recorder's RTSP reading: 40 % of bursts began during an SD stall over 1 s, against 10 % at random times), which is
+  likely but not proven. The armed-only RAM-ring recorder on branch `fix/recorder-armed-only` removes that SD
+  blocking. This app has no evidence of late frames. With this key set it is timed by its timestamp and the offset of the frames before it, whatever
+  its arrival: a lag of `LATE_MS` (100 ms) or more is counted (`stream_clock_late`, logged `stream-late-frame`), and is not
+  taken for a clock step unless it lasts 100 frames (the offset is the median of the frames that were not late, and no time is given until a second of on-time frames is known, so a lag soon after an open, in the first half second too, cannot drag it onto itself; every span of the clock is in seconds and made into frames by the camera's rate: window 10 s, baseline 1 s, step 0.48 s, lag 4 s) (4 s; then it cannot be told from one). **While the clock is not
+  known** (the first 25 frames after an open, and after any shift, wrap or reset of the timestamps; GStreamer's
+  default buffer mode makes a shift of 19 to 36 ms, 1 to 3 s after opening the A8, the shipped `buffer-mode=none` none
+  in 270 s) **the frame is dropped** (`stream_clock_dropped`), not timed from its arrival, for at most 1.8 s; a clock
+  still unknown after that (timestamps that do not tick evenly) is unusable: frames keep their arrival and
+  `latency_sigma_ms` (`stream_clock_fallbacks`, `stream_clock_unusable`, readiness `camera-clock`, logged). Without
+  `stream_clock_sigma_ms` nothing separates a late frame from a recent one: **set it** (the shipped A8 configuration
+  does). The guidance session also refuses a frame captured no later than the last one it took
+  (`dropped:out-of-order-frame`) before any track sees it. OpenCV exposes the stream timestamp only as
+  `CAP_PROP_POS_MSEC` (FFmpeg and GStreamer backends; the RTP timestamp itself is not reachable). **Evidence:** the
+  three payload logs of 2026-12-18 (38,870 frames) show no stall: the longest gap between arrivals is 0.11 s, so
+  the payload shows no late frames at all; no recording carries the per-frame stream timestamp next to the arrival, so the guard is proved on synthetic stalls, flushed
+  backlogs, a wrap and a restart (tests/test_streamclock.py, tests/test_rtsp_source.py), **not on a replay of flight 3's own bursts**.
 - **FFmpeg (default):** `OPENCV_FFMPEG_CAPTURE_OPTIONS` is set to
   `rtsp_transport;<udp|tcp>|fflags;nobuffer|flags;low_delay|timeout;<open_timeout_s in µs>` immediately
   before each open (the variable is process-wide and read at open; the app opens one stream), and OpenCV's
@@ -419,12 +463,100 @@ the GStreamer reader when the stream stalls or the camera restarts, hardware dec
 and **the service itself reading this camera inside the unit's sandbox with the drop-in** (it has run only on
 a laptop, with fakes).
 
+### Camera blind (corrupt and blank frames, stream gaps)
+
+On drone 1's flight 3 of 2026-12-18 (286.47..288.51 s) the A8's H.265 stream lost its references for 2.0 s: the
+decoder filled 51 frames with its concealment (the separate recorder saw the same frames, so it is the stream). The
+detector ran on them, saw nothing, and the guidance stream reported "looked and saw nothing" 25 times a second. The
+camera stage now judges every frame as it arrives (`streamhealth.py`; 0.9 ms per frame on the laptop, **not
+measured on the Pi**):
+
+```yaml
+camera:
+  blind:
+    enabled: true
+    mid_value: 130          # the decoder's concealment fill in BGR (Y = U = V = 128)
+    mid_tolerance: 3
+    mid_enter_fraction: 0.5 # blind "grey" begins at this share of the examined blocks flat at ONE exact mid value ...
+    mid_fraction: 0.06      # ... and lasts while it stays at this one (the real spell: 0.72 falling to 0.12)
+    solid_fraction: 0.90    # blind "flat": this share flat at one exact value of any colour (a blank frame)
+    block: 8                # the codec's block; every 3rd block row and column is examined (block_stride)
+    gap_ms: 250             # a frame captured this long after the previous one ends a counted gap
+    seen_max_mid: 0.5       # a detection whose box holds less than this share of the concealment's blocks proves it sees
+```
+
+**The signature, and why not "grey".** What libavcodec fills in for what it cannot reconstruct is one value,
+mid-scale, colourless and identical in every such block: BGR (130, 130, 130). The first version called any
+mostly-colourless frame blind, which flagged plain grey ground; the independent review of 2026-12-18 encoded
+synthetic concrete, smooth asphalt, overcast sky and clipped sky over concrete with libx265 and a colourless-and-flat
+rule flagged up to 20 of 20 frames at 600 kbit/s, because the codec zeroes the residual of faint texture and leaves
+exactly flat blocks. Those blocks are at the scene's own grey (many values, none the decoder's); the concealment is
+one value. A blank frame in any colour, e.g. (0, 135, 0) or (0, 0, 200), is one value over the picture, which a
+global standard deviation could not tell from a colourful scene.
+
+**The evidence** (`tools/blind_scan.py`, the service's own function on every frame, decoded by FFmpeg at full size):
+all of drone 1's recordings of 2026-12-18, 55,549 frames in 189 files. The 51 concealed frames (segment `-11/00004`,
+frames 624..674) have a concealment share of **0.120 to 0.723** (threshold 0.06); **all 55,498 other frames have
+0.0**; their solid share is at most 0.051 (threshold 0.90). Exactly the 51 were flagged, none of the others. The
+same function on 23,367 frames of the earlier archive (`drone1-camera-archive`, 443 files, the first 595 files of
+the scan): none flagged, solid share at most 0.393. The four H.265 grey-ground scenes (`tests/fixtures`, 600 kbit/s, 20
+frames each; 1.5 and 4 Mbit/s were also tried) have a concealment share of at most 0.027 and a solid share of at
+most 0.574. Zero false alarms in 55,498 frames bounds the per-frame rate below 5.4e-5 at 95 % confidence (3/n);
+consecutive frames are correlated, so the independent evidence is smaller, and nothing is claimed for scenes
+unlike these (fog, a lens cap, another camera, a decoder with another fill value, GStreamer's colour conversion
+on the Pi, which was not part of the scan). A uniform blown-out sky filling 90 % of the picture is also "flat":
+a picture with nothing in it to see. Gaps: the detector's spacing on the same flights was at most 90 ms (40 ms
+typical), so 250 ms is 2.8 times anything seen.
+
+**The decoder's own flag.** PyAV 19.1.0 installs from an `abi3` aarch64 wheel (`manylinux_2_28`, Python 3.12 and
+up, so Debian 13's 3.13 qualifies; **not tried on the Pi 5**). On the recording of flight 3 its `frame.is_corrupt` was
+false for all 51 concealed frames, but FFmpeg logged one error line per broken frame ("Could not find ref with POC
+n", "Error constructing the frame RPS", 51 of them, POC 0..50, in the first loop of the test): a PyAV capture
+backend that counts those log lines per decode call would give the decoder's own signal. That means replacing
+OpenCV's capture by PyAV for the RTSP source, which changes the default path, so it is **not done**: opt-in only
+once proven on the Pi with the live stream. The pixel signature stays the always-on check.
+
+**Ground of exactly the decoder's grey (second review, 2026-12-18).** A red target pad (160 px) on luma-128 ground with
+noise of sigma 1 to 2, libx265 at 600 kbit/s (`tests/fixtures/target_pad_on_mid_grey_*.mkv`, 20 frames each) has the
+concealment's blocks over 0.34 to 0.96 of every frame, so the per-frame signature flagged 20 of 20 with the target pad in plain
+view. No number of one frame tells this from the real spell (0.72 falling to 0.12), and the share's *rise* does not
+either: on such ground consecutive frames move it by 0.13 (tried and dropped). What a concealed picture cannot do
+is show a target on real colour, so **a detection of 32 px and more whose box holds less than `seen_max_mid` (0.5) of the
+concealment's 8 x 8 blocks AND at least `seen_chroma_share` (0.45) of pixels whose saturation, (max - min) / max, is `seen_chroma` (0.35)
+or more (pixels under value 30 never count as coloured and stay in the share's denominator) proves the camera sees** (`streamhealth.blind_unless_seen`): that frame is used as a picture (counter
+`blind-seen`; the detection log still records the frame's `blind` flag, the signature). The block share alone was
+too loose (third review: from frame 634 of the real spell most boxes hold under 0.5, the picture is still grey noise, so any
+detection, a false one too, cancelled frames 634..674); the concealment is colourless. Measured over the real spell
+(frames 624..674, 450,330 boxes of 32 to 300 px on a 20 px grid, every one a false detection): **0 excused**. **Real margins
+(drone 1, 2026-12-18; round 4):** the real spell's boxes holding under 0.5 concealment (779,947 of 32 to 96 px) reach
+a saturation share of **0.35** at most (the airframe's leg); the real target pad's detector box **0.59** (14 more target
+pads found by colour in 24 recordings: 0.59 to 0.65); a shadow of x0.35 takes it to 0.52 (a plain channel difference, the
+former rule, 0.38: refused); the box at 1.2 times 0.42 and at 1.5 times 0.28, both **refused** (the frame then stays blind and
+the stream silent, the safe side). The threshold 0.45 sits 0.10 above the spell and 0.07 to 0.14 below the target pad; the
+synthetic fixtures (share 1.0) say nothing about it. One spell and one drone: not a proof for other ground. **Migration:** `seen_chroma` was an integer channel difference (50) in the
+third review's commit and is now a saturation fraction (0.35), `seen_chroma_share` 0.4 became 0.45; the old value is not
+converted: a configuration that still says `seen_chroma: 50` is refused at start with a `ConfigError` naming the key (the
+range is 0.05 to 1). It was never in a deployed file (the shipped examples have it commented out). A box inside the concealment, or under 32 px, excuses
+nothing; with no detection the flag stands, so on such ground with no target pad
+in view the guidance stream is silent (the node holds, then releases `stale-stream`) instead of saying `visible:
+false`. Limits: a concealed frame with a detection on its still-valid part is used (no such frame occurred in
+the 51); decoder error lines (above) would remove the ambiguity, and are not wired.
+
+**Smooth grey at the A8's rate (second review, 1.6 Mbit/s).** Luma-128 smooth ground coded at 1.6 Mbit/s reaches a concealment share of 0.10 to 0.33 and was flagged in 11 to 18 of 20 frames by the 0.06 threshold alone. A spell now **begins** at 0.5 (`mid_enter_fraction`; the real one began at 0.72) and lasts while the share stays at 0.06 or more; on 2026-12-18's frames 618..680 that still flags exactly 624..674 (51 of 51) and none of the 12 around them; the two smooth fixtures (`tests/fixtures/grey_ground_*128_1600k.mkv`) give none. The cost: a concealment that begins below 0.5 is not caught until it grows (one event is the whole evidence). The check above (a detection on real content) remains for ground that is grey enough to begin a spell.
+
+**What a blind frame does:** it is still drawn and logged (`blind` in the detection log), its boxes are not
+sightings (`dropped:camera-blind`), and the guidance stream sends nothing for it (above, "Guidance stream").
+Readiness carries `camera-blind` while it lasts; the log says `camera-blind` and `camera-sees` (with the spell's
+length); counters `camera-blind:grey|flat` and `stream-gaps`. **Tested on a laptop and on the recorded video only;
+not yet run on the Pi.**
+
 ### Readiness
 
 `/run/swarm-payload/status.json` (rewritten every `interval_s`, only above the `min_free_mb` floor):
 `ready`, `reasons` (`starting:*`, `camera`, `camera-stalled`, `detector`, `node-unreachable`,
-`node:<code>`, `not-permitted:<code>`, `camera-mount-mismatch`, `gimbal`, `guidance:<code>`, `hung:<worker>`, ...), counters,
-queue depth, and with those parts configured `gimbal` (its state, the mode, the pitch wanted and read) and
+`node:<code>`, `not-permitted:<code>`, `camera-mount-mismatch`, `gimbal`, `guidance:<code>`, `camera-blind`,
+`hung:<worker>`, ...), counters, queue depth, `stream` (blind frames and spells, gaps, the longest of each: "Camera
+blind"), and with those parts configured `gimbal` (its state, the mode, the pitch wanted and read) and
 `video_out` (the encoder's counters). Video out is never a readiness reason. systemd gets `READY=1`, a `STATUS=` line, and `WATCHDOG=1` only while the camera, detector and
 publisher workers make progress (a call stuck in a driver gets the service restarted).
 
@@ -814,7 +946,15 @@ from the AI app: either runs without the other, and neither the node nor the fli
 The service writes one JSON line per detected picture to `/var/lib/swarm-payload/detections/<UTC start>-<n>.jsonl`
 (`src/swarm_payload/detectionlog.py`): the capture, receipt and finish times on the Pi's monotonic clock (the clock of
 the node's run record), and every box with its label and score, also those below the report floor and pictures with
-nothing in them. Every 10 s it adds the service's status with wall and monotonic time together. With the raw recording
+nothing in them, and `blind` on a corrupt or blank picture ("Camera blind"). Every report sent to the node adds an
+audit line (`t: r`): the subject, capture time, box and centre in pixels, the angles sent (`angle_x_rad` right,
+`angle_y_rad` down, from the optical axis), the camera pitch stated with it (null: the node's declared tilt
+applies) and the gimbal's last read-back attitude with the configured pitch. **The read-back is not from the
+report's moment:** it is the one of the last pointing or re-check (every `recheck_s`, 5 s apart at first), so the
+line carries `read_mono_ns` (when it was read, the Pi's monotonic clock) and `read_age_ms` (how old it is when the
+line is written); a reader judges the angle's age from them. Every ray the node was given can then be drawn
+again and checked after a flight. Every 10 s it adds the service's status with wall and monotonic time
+together. With the raw recording
 this is enough to draw the boxes again after a flight; line the two up by time (`pictures-*.txt`), not by picture number.
 
 - On without any setting where systemd gives the service its state directory; the status has `detection_log`
@@ -876,8 +1016,17 @@ app measures; the node grants the lock, decides and flies.
 ```yaml
 guidance:
   enabled: false          # off by default
-  association_gate: 0.15  # frame widths (0.01..1): further from its last position, it is another target pad
-  max_missed_frames: 25   # 0..300: frames in a row without it, after which the track is over
+  association_gate: 0.15  # frame widths (0.01..1): the ceiling of any gate (from the prediction or last position)
+  gate_probability: 0.999 # chi-square, 2 dof (0.5..0.999999): the filter's own gate
+  accel_sigma: 1.0        # frame widths/s^2: the image motion's white acceleration (measured, below)
+  measurement_sigma: 0.003 # frame widths: a box centre's 1-sigma (3.8 px at 1280)
+  velocity_sigma: 0.2     # frame widths/s: a new track's velocity 1-sigma
+  max_missed_frames: 25   # 0..300: looked-at frames without it after which an UNLOCKED track is over
+  lost_after_s: 3.0       # a locked track coasts this long; the node's welcome limits.lost_after_ms wins
+  relock_gate: 0.15       # frame widths: a relock takes only a detection this near the previous lock
+  relock_window_s: 15.0   # how long a LOST lock's track is followed (by every acquire in that time)
+  velocity_horizon_s: 0.3 # the image velocity is believed this long; past it the position is held
+  drift_sigma: 0.05       # frame widths per second of gate growth past the horizon
 ```
 
 The address is `node.url`, the token `node.token_file`: the node takes the client that the token belongs to as
@@ -888,10 +1037,184 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   frame that shows one of its labels (two of that colour: the more confident one, counted `ambiguous-target`).
   Under the lock every detected frame is one measurement, `visible: false` included, from the same detections
   the reports use and with the same angles. Capture time, basis and sigma are the frame's own.
-- **The same target pad across frames** is the nearest detection of its colour within `association_gate` of where
-  it was last seen; there is no motion model. Missed frames are `visible: false`, and the target pad is taken up
-  again if it comes back within the gate. After `max_missed_frames` the track is over: this lock gets only
-  `visible: false` until the node ends it (`lost`, 3 s), and what is seen then is proposed under a new track id.
+- **Lock continuity: the same target pad across frames** (`track.py`). Each track is a constant-velocity Kalman
+  filter in the image plane (state: position and velocity per axis, in frame widths; white acceleration
+  `accel_sigma`; measurement noise `measurement_sigma`). A detection is the track's when its squared Mahalanobis
+  distance to the prediction is within the chi-square gate of 2 degrees of freedom at `gate_probability`
+  (13.8 at 0.999) **and** within `association_gate` of the predicted or last measured position; of those, the
+  nearest in that distance is taken (gated nearest neighbour), never the most confident. Missed frames are
+  `visible: false` and the filter coasts. **The velocity is believed for `velocity_horizon_s` (0.3 s) only:** the
+  prediction then holds its position (the estimate is of a calm hover, and a turn since is not in it; in the
+  first version 10 s at 0.1 frame widths/s predicted 1280 px ahead and a red object 636 px away was taken), the
+  covariance is the filter's at that time, and for the time past it the gate grows by the stated `drift_sigma`
+  (0.05 frame widths per second, about 5 degrees/s of turn at 90 degrees of field of view), always inside
+  `association_gate`. A track that was silent past the horizon restarts its velocity from the next detection.
+  **A locked track lives until the node's own lost-after** (`welcome`
+  `limits.lost_after_ms`, 3 s; `lost_after_s` until a node says), so a target pad that comes back while the node
+  still holds the lock is measured under the same track id (`track-reattached`); an unlocked track is over after
+  `max_missed_frames`.
+  **A relock follows only a lost lock.** When the node releases a lock as `lost` or `stale-stream` its track
+  becomes the prior of **every acquire until it expires or a lock is granted** (the node re-issues an acquire when one lapses): that request's candidate is the detection nearest
+  the prior's prediction within `relock_gate` (`relock-followed`); one outside is not proposed
+  (`relock-refused:outside-gate`); the prior is dropped after `relock_window_s` without it (`relock-prior-expired`)
+  or a lock is granted. After any other end (`task-ended`, the operator, a failsafe) nothing is
+  followed: the next request is a new target pad and takes the most confident of the colour (the first version
+  refused it for 15 s).
+
+  **Through a turn: the picture measures it** (`egomotion.py`, `guidance.ego_motion`, on). Between the frames the
+  link sees, background features (the target's box and the picture's border masked out) are followed with
+  Lucas-Kanade, checked by following them back, and a RANSAC homography is fitted, at `ego_scale` 0.25 with `ego_max_features` 100 (the default since the third review): **4.3 to 5.3 ms median per frame on a laptop core, p95 error 2.0 px against a full-size reference** (12 flight recordings, 696 frames). **Measured on the Pi 5** (drone 1 on the bench, other services running, 2026-12-18, the other session's `pi-bench/ego_results.jsonl`, 696 real frames): 0.25 / 100 median 6.25 ms, p95 7.26, p99 7.96, max 41.0 with OpenCV's default 4 threads, 8.18 ms median single-threaded; 0.4 / 200 median 9.84 ms (4 threads), 16.0 single-threaded. `guidance.opencv_threads` (default 1: the app shares the Pi with the VIO and the node) sets OpenCV's thread count at service start; `guidance.ego_budget_ms` (default 25) abandons a measure between its stages when it has used that much (the tracks widen by the no-matrix variance for that frame, counted as `ego-motion-overrun`), so the 41 ms outlier cannot hold the worker for more than its one slow stage. **`setNumThreads(1)` is process-wide** (set when the guidance link starts, with the motion measure or the template on): it also reaches the other OpenCV calls of the live path, which were checked (round 4): the detector's letterbox resize (`hailo.py`), the grey conversion and the overlay drawing. The video encoder is an `ffmpeg` child process and the camera's decoder uses FFmpeg's own threads (`DECODER_THREADS`), neither uses OpenCV's pool. On the laptop (2 cpus, 1 against 4 threads): letterbox resize 1280x720 to 640x360 1.73 against 1.54 ms, grey conversion 0.93 against 0.21 ms, overlay of 8 boxes 0.34 against 0.25 ms: about 1 ms more a frame; on the Pi 5 only the motion measure was timed (+1.9 ms median, above), the others not; the former 0.4 / 200 took 8 to 11 ms (median, 10 to 17 p95) for 1.7 px. It is skipped while no track is held, the airframe regions are masked from its features (`guidance.ego_mask`, fractions of the picture; default the regions of `reports.airframe_mask`; **drone 1's zone is not agreed yet** (open on the orchestrator's `fix/ray-gate-and-decision`) and none is set), and it sits behind `GuidanceLink._measure_ego` so an attitude-based source can replace it with this one as the fallback. The velocity learnt over frames whose motion could not be measured (it holds the camera's turn) is dropped when a matrix returns, so the turn is not counted twice; a scene whose motion is never measured keeps learning it. A template find is sent with `confidence_pct` at most 30 (0.3 times its similarity), below any detection the app sends in practice; the contract has no field to say "find", so backlog C9 stays open. Every track the
+  session holds (the followed one, a lost lock's prior) is carried through each frame's homography whether or not
+  it was detected: position through the matrix, velocity through its Jacobian, variance plus `h_sigma_px` (1.5 px)
+  per transition (`ego-measured`). A transition that could not be measured (blind, featureless, a gap) gives no
+  matrix and **no guess**: the variance grows by `noh_sigma_px` (25 px) instead and the position stays
+  (`ego-failed`). The velocity moves the position for the first 0.3 s of coasting only. The camera's attitude
+  (`Session attitude_at`, with `track.rotation_shift`) is a backup for a frame without a measurement and is **not
+  wired on the drone**: the node answers a pose only for a past instant (about 0.5 s later, API v2 section 4.3), the
+  frames are sent within 100 ms, and no capture-time stamp of the gimbal's yaw exists in this app, so none can be
+  proven. The 25 m spacing of the target pads (site design) is not used: the gate must hold without it.
+  **Identity by appearance** (`appearance.py`, `guidance.appearance`, on): a 48 px grey template of the followed
+  target (updated with weight 0.3 from accepted detections only, and only from one that looks at least `reacquire_min_similarity` like it, counted `template-update-refused`; a box of another shape is resized to the template's, never swapped in), compared with normalised correlation (the best match within 15 % of the box's size around it, so a box a few pixels off still matches; a box cut by the picture's border is compared by its visible part at the target's scale: measured on synthetic textures 0.56, 0.26, 0.12 for cuts of 10, 25 and 40 px before, 1.0 after, and 0.26 for another object). **The target pad turned** (the drone yawed; third review): the template is also tried turned by 10, 20, 30, 45 and
+  60 degrees either way and at 0.7, 0.85, 1.0, 1.2 and 1.4 times `expected` (the track's box is an average of boxes, a
+  turned square's box is up to 1.41 times its side, and the range changes), near the box. **Round 5, what it is and what
+  it is not.** The grey correlation of a small box has too little information to tell a target pad from ground: of the
+  50 tries the best one matches ground, the more so the smaller the box, and the old flat 0.2 per try was below the
+  measured median gain at every size. So the score is the grey correlation **times a colour match**
+  (`appearance.colour_match`: the hue of the box's coloured pixels, one circular mean, within 15 units (30 degrees) of the
+  lock's, falling to 0 at 30, and at least half of the lock's coloured share: a turned sheet fills at least half its box)
+  **and every turned or resized try pays the measured median gain of its box size** (`camera.identity.try_penalties`, since
+  round 6 a camera setting: 0.47 under 1,200 native pixels, 0.39 under 2,500, 0.29 above, the round-5 measure on 2,217
+  random ground boxes of four recordings; the A8 file now ships 0.45, 0.41, 0.31 from `tools/identity_calibrate.py`). Where each constant comes
+  from (all drone 1, 2026-12-18, four recordings; none was moved to make a test pass): hue tolerance 15 = the largest
+  measured drift of a real target pad's hue (1.4, 0.5 and 11.5 units at the near, mid and far lock) rounded up to 5; the hue is
+  one number per box because the histogram of a 27 x 40 px target pad was too noisy (its intersection with the lock's fell to
+  0.70); the try penalty = the median of (best of all tries minus the single direct try) over strangers, per size class
+  (0.47, 0.39, 0.29; the three large classes 0.285, 0.289, 0.314); `GOOD_ENOUGH` 0.75 only ends a search that has already
+  succeeded (any value above the 0.45 limit decides nothing differently, it saves the cost); `SCALES` and `ROTATIONS_DEG`:
+  a 10 % size error or a 5 degree turn costs the true target pad 0.2 to 0.3 of its score near, so the steps are 17 % and 10 to
+  15 degrees and no finer (more tries, more penalty). **Measured per lock** (the real target pad red, random ground and green
+  boxes of 0.7 to 1.4 times the lock; `evalr5` method: three recordings, locks 114 x 72, 89 x 82 and 31 x 44 px; "turned"
+  = the real frame yawed 15 to 60 degrees at 0.7, 1.0 and 1.4 times, held at the lock's size and its own; strangers at or
+  above 0.45):
+
+  | lock | ground+green strangers at or above 0.45: 71060fc / 93535dc / now | turned target pad: min, p05, below 0.45 (71060fc / 93535dc / now) |
+  |---|---|---|
+  | near 114 x 72 | 6 of 724 / 7 of 724 / **0 of 724** | 0.28, 0.30, 32 of 54 / 0.53, 0.53, 0 / 0.44, 0.44, 5 of 54 |
+  | mid 89 x 82 | 28 of 725 / 56 of 725 / **0 of 725** | 0.31, 0.32, 113 of 216 / 0.52, 0.56, 0 / 0.43, 0.47, 6 of 216 |
+  | far 31 x 44 | 89 of 741 / 208 of 741 / **0 of 741** | 0.33, 0.38, 33 of 162 / 0.43, 0.47, 2 / 0.19, 0.30, 44 of 162 |
+
+  **What colour cannot do, said plainly:** other RED things are not separated by it (a red roof, another red target pad;
+  the "red-other" boxes of the recordings, at or above 0.45: 0 of 37 near, 14 of 32 mid, 1 of 49 far (3 and 11 before), 47
+  of 49 at a 16 x 24 px lock; some of those boxes are plainly red target pads like the lock, so this is an upper bound). **The far lock lost
+  recall at round 5** (the real target pad over its later frames below 0.45: 12 of 15 at its own size, 5 of 15 at 93535dc):
+  grey structure of a 31 x 44 px box cannot prove identity. **Round 6 fixes that, see "Identity by box size" below.** Hue was fixed at the lock, so a target pad that changes hue (a light change) is not
+  followed by it. The data are one drone, one flight, one red target pad colour: green and blue target pads were not locked (their
+  hue is compared the same way, untested). **Cost** (laptop, 2 cpus, loaded; not measured on the Pi 5): a matching box returns after the direct try
+  (0.1 ms), a turned one 5 to 8 ms, a stranger **3 to 6 ms median, 8 to 16 ms p95**, against 0.13 ms without `expected`.
+  It is bounded per frame: only boxes of the **followed colour**, the nearest to the expected place first, at most
+  **6 of them** and **30 % of the frame's period** together (`COMPARE_CAP`, `COMPARE_BUDGET_FRAC`, 12 ms at 25 fps; the
+  nearest is always compared). A box left over is **not proven**: it is marked `uncompared`, counted
+  `appearance-skipped`, and never taken on a re-acquisition (`identity-refused:uncompared`; it can be on a later frame);
+  this is not the same as a box with no template at all (no OpenCV), which the gate alone decides.
+  **Identity by box size (round 6, `camera.identity`).** Where grey structure is informative is a property of the camera
+  (resolution, optics, compression), so it is a setting, in native pixels of the box (the information it holds), not a
+  constant in the code: `size_boundary_px`, `try_penalties`, `veto`, `hue_tolerance` (`config.IdentityConfig`, validated;
+  code defaults 5,000 px, 0.47/0.39/0.29, 0.15, 15, "measured on SIYI A8 mini 1280x720; recalibrate for another camera").
+  `appearance.identity_score` is the one rule, used by the service and by the calibration tool: from the boundary up,
+  grey structure times colour; below it, **colour against the lock decides** (hue and share, always relative to the target pad
+  at lock time, never an absolute hue) **and the position gate does the rest**, and structure may only veto when even
+  the best of its tries is under `veto` (the lowest of the real target pad's best tries over the small boxes, 0.23, rounded
+  down by a 0.05 step after 0.05 of margin). `uncompared` boxes are still never accepted. Correctness does not depend on
+  the 25 m spacing of the target pads: the gate (`relock_gate`, the chi-square gate) is the position evidence; the
+  spacing could only justify its size. **What the A8 data say** (`tools/identity_calibrate.py` on the four locks, the
+  evidence is `tests/fixtures/identity_records.json`): structure never reached 95 % recall of the real target pad at under 5 %
+  false acceptance at any size class (recall times colour: 0.67, 0.61, 0.81, 0.33, 0.97, 0.88, 0.90 for the classes
+  under 1,000, 2,000, 3,500, 5,000, 8,000, 12,000 and above; cumulative from 5,000: 0.92), so the derived boundary is
+  "never": colour and the gate decide at every size on this camera. **Cost, said plainly:** colour cannot separate other
+  red target pads. Measured with the same collector, same-colour boxes (red blobs of other recordings, some plainly red target pads
+  like the lock) at or above 0.45: colour only 37/37, 32/32, 49/49 (near, mid, far), against 25/37, 28/32, 33/49 with
+  structure times colour from 5,000 px (and 24/37, 28/32, 31/49 from 3,500); the real target pad's later frames refused 0/12,
+  0/81, 0/30 with colour only, against 2/12, 0/81, 0/30 at 5,000 (turned target pad refused 0/54, 0/216, 0/162 against 9/54,
+  15/216, 0/162). Ground and green strangers at or above 0.45 with colour only: 6/724, 7/725, 1/741 (and 1/745 at the 18
+  x 26 px lock), against 0/724, 0/725, 1/741 with structure from 5,000. So **colour only never refuses its own target pad and
+  admits a few ground boxes and many red target pads; structure times colour refuses some real frames and admits fewer.** Which
+  to ship is the owner's: set `size_boundary_px: 5000` in the camera file for the second. Telling red target pads of one colour
+  apart needs the ground position (backlog C10). **The measured limit of the pixel gate (2026-12-18
+  flights, flight height from the flight controller's relative altitude, gimbal pitch per session, fx 712.55, flat
+  ground assumed; scratch script `rng.py`, not in the repository):** every red detection was 18 to 68 m away. A red
+  object about 25 m BEHIND the target pad (along the line of sight) appears 87 to 234 px from it (median 234), inside the
+  relock gate of about 190 px in 37 % of detections; beside it the object is at least 262 px away and never inside; in
+  front of it 10 of 2,035 were inside. So today such an object is separated only by that pixel gate, and colour does
+  not stop red. Only one red target pad was out per flight, so a second red target pad was never present in the data: its
+  behaviour is not measured. A ground-distance gate is planned (backlog C10), not built. Round 5 measured against round 6 on the far lock (2b97c81 against
+  this): the real target pad's later frames refused 12/15 against 0/30; turned target pad min 0.19, 44/162 refused against 0.81,
+  0/162. **Not modelled:** a target pad of another colour (green, blue: untested), a second camera, the Pi's cost (the
+  colour path adds no tries). **Bad end** (assumed values, information, not a verdict; scored with the A8 block):
+  box edges jittered up to +-10 % of the size: turned target pad min 0.88 / 0.83 / 0.54 / 0.77 (near, mid, far, 18 x 26),
+  nothing refused, strangers 6/723, 6/727, 1/741, 1/745; plus the hue shifted 11.5 units on every picture **on top of
+  the 11.5 the far lock already shows** (so up to about 23, beyond the tolerance of 15): near and mid unaffected, far
+  96 of 162 and the tiny lock 46 of 108 refused. The tolerance of 15 holds up to about 15 units of total drift, not
+  beyond it. Assumed values: the 5 % detector margin, the hue shift, the jitter, the collector's 0.7 to 1.4 ground boxes,
+  the 5 and 95 % criteria (`RECALL`, `FALSE_RATE`, set before looking).
+
+  **A new camera** (recalibrate, do not copy the A8's numbers): 1. record a few flights with the camera over the target
+  target pad and other ground (the same recorder, any codec you fly with); 2. `python tools/identity_calibrate.py REC1.mp4
+  REC2.mp4 ... --colour red --other green --save evidence.json` (several recordings, each with a lock; the first frame
+  with a compact blob of the target colour is the lock; `--jitter 0.1 --hue-drift 11.5` runs the bad end); 3. paste the
+  printed `camera.identity` block under `camera:` in the camera's config and read the table under it (false acceptance
+  and recall per lock, the same table as above); 4. `python -m pytest` again. The block's `source` records where it came
+  from.
+  `Appearance.similarity(rotation_deg=...)` takes a known rotation (the pose stream, later) and then tries only that and 8
+  degrees either side. A template **update** is gated and aligned by the template at the lock (`anchor`), by the best match
+  within 15 % of the box (a detector's few pixels of jitter no longer refuse it), so a box that slides off the target pad
+  by a pixel a frame is learnt 23 times in 199, not 199, and the template still matches the true target pad at 0.92. A
+  border-cut box showing under 30 % of the target's full box is not compared (no appearance check, the gate decides). **The
+  anchor gate refuses updates from 30 and 45 degrees turned (and accepts 0 to 20), so the template stops learning in a
+  turn and keeps the look it had: stated and acceptable, the turned search finds the target pad meanwhile.**
+  Of several
+  candidates inside the gate the one with the best look and place together is taken (`identity-by-appearance`: the similarity less
+  half the way to the gate's edge, so a rival that looks 0.15 better does not outrank the expected one, one that looks 0.75 better does); a target found again after
+  more than 0.3 s without a detection, and every relock, needs a similarity of at least 0.45 and a width within 2.5 times
+  the old track's (`identity-refused:appearance`, `identity-refused:size`), so another red object inside the gate
+  does not take the lock; a relock inherits the lost track's template. Where the detector gave nothing for the
+  locked target, the template is searched within 0.75 box sizes of the expected place for at most `bridge_s` (1 s), and a
+  find of at least 0.6 is a visible measurement with three times the noise that never feeds the template
+  (`bridge-found`; each run is logged `guidance-bridge-start` / `guidance-bridge-end`: the measurement has no field to mark it, backlog C9). A find is not a detection: it does not count as a confirmation hit and does not restart the
+  clocks, so a lock lives at most `bridge_s` on finds alone and is lost after `lost_after_s` (3 s) without a real
+  detection, however well the template matches. **A new track is proposed once seen in 3 of the last 5 frames** (`candidate-unconfirmed`
+  counts the frames before). Measurement noise is the base 0.003 frame widths, 1.6 times it for a box cut off by
+  the picture's border (measured: those boxes have 2 to 2.5 times the innovation variance of the others);
+  nothing in the logs shows it growing with the box's width in the 0.02..0.15 frame widths the flights had, so that
+  term is 0.
+  **Duplicate boxes are merged** before association (`merge_duplicates`: of two boxes of one label with IoU of 0.5 or
+  more, or one 80 % inside the other, the more confident is kept), and **the position sent is the filter's**
+  (the measurement smoothed with the track's history, moved through the camera model's local scale), not the raw
+  box centre. The filter's covariance has no field in stream 1.1 (a gap for the node's 1.2, backlog C9); the node
+  receives the filtered angles and the box's own size.
+  **Why (drone 1, 2026-12-18, flight 3):** the stream went blind for 2.0 s; after 25 frames (1 s) the track was
+  given up, the target pad came back 2 px from where it was under a new id, the lock got `visible: false` until
+  the node released it as `lost`, and the relock took the most confident red in frame. Replayed through this
+  code from that flight's detection log, the lock keeps `trk-1` from 259.4 to 298.7 s (928 frames visible, the
+  blind frames sent as nothing, one re-attachment); the old code gives the target pad `trk-2` at 288.55 s and 306
+  `visible: false`.
+  **The noise model, measured again on the production association** (the first version built its chains with
+  a 0.06 frame width limit and confidence 0.5, production gates at 0.15 and takes what the report floor lets
+  through, 0.3 in those flights, and used them to tune the gate: circular). Now every frame of the four 2026-12-18
+  detection logs goes through the production path (`merge_duplicates`, the report floor of each log, `Track` with
+  the production `Motion`, gate 0.15, 25 missed frames): 6,302 accepted associations in 82 tracks, 105 frames
+  whose nearest same-colour box fell outside the gate (1.6 % of the 6,407 tried; 41 of them within 0.15 frame
+  widths). Normalised innovation squared of the accepted: mean 0.29, median 0.013, p90 0.51, p99 7.3, p99.9 12.1,
+  max 13.6 (a consistent filter has mean 2, p99 9.2, p99.9 13.8), 39 above 9.21 (0.62 %), none above the 13.8 gate
+  (which truncates what is accepted). Reading: most frames are calm (the median is a hundredth of the expected),
+  the tail is heavy: 1.6 % of nearest boxes are not the track's (their median NIS is 33; what they are was not
+  characterised, and the gate is not widened to take them). The gate is not retuned from this. Boxes touching the border:
+  mean NIS 0.58 and 0.77 at widths 0.04..0.10 against 0.28..0.33 for the others. On data drawn from the filter's
+  own model the filter is consistent and the gate keeps its probability (`tests/test_track.py`). Not modelled: a
+  target that turns faster than the gate allows (a new track then), a parallax of near objects.
+- **A blind camera sends nothing** (camera.blind, "Camera blind" below): a corrupt or blank frame is no
+  measurement, counted `dropped:camera-blind:<reason>`. The node then sees silence, which the contract reads as
+  "the stream died" (holding `stale` after 500 ms, released `stale-stream` after 3 s), not `visible: false`
+  ("looked and saw nothing"). The track coasts meanwhile. `camera_fit.rate_hz` counts usable frames only.
 - **Never late.** One slot holds the newest frame; a frame too old at send time, or one the socket does not take
   at once, is dropped and counted, not queued. Detection never waits for the stream.
 - **Limits** (frame age, capture sigma, rates) are taken from the node's `welcome`, with `task_limits.target_servo`

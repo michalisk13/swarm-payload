@@ -6,7 +6,10 @@ import random
 
 import pytest
 
-from swarm_payload.streamclock import MIN_FRAMES, STEP_FRAMES, StreamClock
+from swarm_payload.streamclock import StreamClock
+
+MIN_FRAMES = StreamClock(25).min_frames  # 25: the spans are in seconds, these are their frames at 25 fps
+STEP_FRAMES = StreamClock(25).step_frames  # 12
 
 START = 5_000_000.0  # the Pi's clock when the stream's timestamps are 0
 
@@ -85,3 +88,81 @@ def test_a_camera_that_restarts_its_clock_starts_again() -> None:
     run(clock, jittered(100))
     out = run(clock, [(40.0 * i, START + 9000 + 40 * i) for i in range(40)])
     assert clock.steps == 1 and out[0] is None and out[-1] == pytest.approx(START + 9000 + 40 * 39)
+
+
+Run = tuple[StreamClock, list[tuple[float, float]], list[float | None]]
+
+
+def late_run(lag_ms: float, frames: int, at: int = 300, n: int = 420) -> Run:
+    """Regular frames; `frames` of them from index `at` arrive `lag_ms` late (a stall or a decoder's backlog)."""
+    series = [(40.0 * i, START + 40.0 * i + (lag_ms if at <= i < at + frames else 0.0)) for i in range(n)]
+    clock = StreamClock(25)
+    return clock, series, run(clock, series)
+
+
+def test_frames_that_arrive_seconds_late_keep_their_true_capture_time_and_are_not_a_clock_step() -> None:
+    """Third round: ~1 % of the A8's frames arrive more than 1.8 s after capture; timed from their arrival minus the
+    latency, in a turn the ray is off by tens of degrees. Late frames are on one side of the offset for as long as the
+    lag lasts, which looked like a step (12 frames in a row) and was adopted as the new offset."""
+    clock, series, out = late_run(1800.0, 45)
+    assert clock.steps == 0
+    for (pts, _), t in zip(series[300:345], out[300:345], strict=True):
+        assert t is not None and abs(t - (START + pts)) < 2.0  # the true time, not the arrival's
+    assert clock.late_ms == 0.0  # recovered: the last frames were on time
+    clock, series, _ = late_run(1800.0, 1, at=300)
+    assert clock.steps == 0
+
+
+def test_a_backlog_flushed_at_once_is_timed_by_its_stream_timestamps() -> None:
+    """A stall of 1.8 s, then the 45 frames it held arrive within a few ms."""
+    frames = [(40.0 * i, START + 40.0 * i) for i in range(300)]
+    frames += [(40.0 * i, START + 40.0 * 344 + 0.1 * (i - 300)) for i in range(300, 345)]  # all arrive at ~344 * 40
+    frames += [(40.0 * i, START + 40.0 * i) for i in range(345, 420)]
+    clock = StreamClock(25)
+    out = run(clock, frames)
+    assert clock.steps == 0
+    pairs = zip(frames[300:420], out[300:], strict=True)
+    assert all(t is not None and abs(t - (START + pts)) < 2.0 for (pts, _), t in pairs)
+
+
+def test_a_lag_that_does_not_end_is_in_the_end_a_new_offset_and_the_frames_in_between_are_not_mis_timed() -> None:
+    clock, series, out = late_run(500.0, 400)  # 0.5 s later for ever (a changed path): after LAG_FRAMES, a step
+    assert clock.steps == 1
+    # The first LAG_FRAMES are timed true; then the lag is taken for the new offset (it cannot be told from one) and
+    # the frames after it are timed by it, 500 ms behind, after the 24 that are not timed at all.
+    pairs = zip(series[300:399], out[300:399], strict=True)
+    assert all(t is not None and abs(t - (START + pts)) < 2.0 for (pts, _), t in pairs)
+    assert out[400:400 + MIN_FRAMES - 1].count(None) >= MIN_FRAMES - 1 - STEP_FRAMES
+
+
+def test_a_timestamp_wrap_or_reset_is_not_stamped_from_the_old_offset() -> None:
+    clock = StreamClock(25)
+    # the timestamps start again at 0
+    frames = jittered(100) + [(40.0 * i, START + 40.0 * (100 + i)) for i in range(60)]
+    out = run(clock, frames)
+    assert clock.bad_timestamps >= 1 and clock.steps >= 1
+    assert out[100:100 + MIN_FRAMES - 1] == [None] * (MIN_FRAMES - 1)
+
+
+@pytest.mark.parametrize("before", [30, 60, 120])
+def test_a_lag_soon_after_an_open_does_not_drag_the_offset_onto_itself(before: int) -> None:
+    """Round 4: with a short window the median moved onto the lagged frames (60 frames, then 99 of 1.8 s late: 40
+    frames mis-timed by up to 1800 ms). The offset is held over the frames that were not late."""
+    clock, series, out = late_run(1800.0, 99, at=before, n=before + 99 + 50)
+    lagged = [(p, t) for (p, _), t in zip(series[before:before + 99], out[before:before + 99], strict=True)]
+    assert clock.steps == 0
+    assert all(t is not None and abs(t - (START + p)) < 2.0 for p, t in lagged)
+
+
+@pytest.mark.parametrize("fps", [25, 50])
+def test_a_lag_in_the_first_half_second_after_an_open_is_never_timed_by_the_lag(fps: int) -> None:
+    """Round 5: a lag that began 12 frames after an open (87 frames of 1.8 s) was still taken into the offset, as only
+    25 frames were needed and fewer than that were on time: 87 frames came out 1.8 s wrong. A frame is now given a time
+    only when the offset rests on a second of on-time frames; spans are in seconds, so 50 fps gets the same ones."""
+    period = 1000.0 / fps
+    series = [(period * i, START + period * i + (1800.0 if fps // 2 <= i < fps // 2 + 87 else 0.0)) for i in range(600)]
+    out = run(StreamClock(fps), series)
+    pairs = enumerate(zip(series, out, strict=True))
+    wrong = [i for i, ((p, _), t) in pairs if t is not None and abs(t - START - p) > 2.0]
+    assert wrong == []
+    assert out[-1] is not None  # and it recovers once a second of on-time frames is known

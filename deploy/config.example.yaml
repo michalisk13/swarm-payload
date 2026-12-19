@@ -53,6 +53,26 @@ camera:
   fps: 10
   # readout_us: 16000                  # the rolling-shutter readout of the frame, measured in bench test T2:
   #                                      each sighting is then stamped at its own row (sigma 1 ms, not 20 ms)
+  # Corrupt (decoder-concealed grey) and blank frames, and stream gaps: README "Camera blind". On by default
+  # with thresholds measured on drone 1's 55,549 frames of 2026-12-18 (no good frame flagged, all 51 concealed).
+  # identity:                          # how a template is told from a stranger, by box size in native pixels; the defaults
+  #   size_boundary_px: 5000            # were measured on the SIYI A8 mini 1280x720 (config.siyi_a8.yaml has its own block):
+  #   try_penalties: [[1200, 0.47], [2500, 0.39], [null, 0.29]]   # recalibrate for another camera with
+  #   veto: 0.15                        # tools/identity_calibrate.py (README "A new camera") and paste its block here
+  #   hue_tolerance: 15
+  # blind:
+  #   enabled: true
+  #   mid_value: 130             # the decoder's concealment writes this one colour (B = G = R = 130) ...
+  #   mid_tolerance: 3           # ... counted within this of it, in a colourless block
+  #   mid_enter_fraction: 0.5    # a blind spell begins when this share of the examined 8 x 8 blocks is flat at that value
+  #   mid_fraction: 0.06         # and lasts while it stays at this share
+  #   solid_fraction: 0.90       # or this share is flat at one exact value of any colour (a blank frame)
+  #   block: 8
+  #   block_stride: 3            # every 3rd block row and column is examined
+  #   seen_max_mid: 0.5          # a detection on real content (less of this share concealment blocks) proves it sees
+  #   seen_chroma: 0.35          # ... and real colour: this share of its pixels (seen_chroma_share, 0.45) have a saturation
+  #   seen_chroma_share: 0.45    # of this or more (the concealment is colourless; the real spell's boxes reach 0.35, the target pad 0.59)
+  #   gap_ms: 250
   #
   # backend: rtsp (an Ethernet camera's RTSP stream; the SIYI A8 mini). README "SIYI A8 mini over RTSP".
   # Uncomment the block, set `backend: rtsp` above, and set width, height and fps to the stream's own
@@ -72,7 +92,7 @@ camera:
   #   # measures both. They have no default; do not fly on these two numbers.
   #   latency_ms: 200                  # PLACEHOLDER: capture -> decoded frame; capture time = arrival - this
   #   latency_sigma_ms: 50             # PLACEHOLDER: its 1-sigma, sent as the capture time's sigma
-  #   # stream_clock_sigma_ms: 15      # set: capture time from the stream's own timestamps, with this 1-sigma
+  #   # stream_clock_sigma_ms: 15      # set: capture time from the stream's own timestamps (a late frame keeps its true time; frames are dropped, not mis-timed, while the clock is unknown). SET IT with this camera.
   #   stall_timeout_s: 3               # no frame for this long: close and reopen (1, 2, 4 ... 30 s apart)
   #   max_frame_age_ms: 200            # a decoded frame older than this when handed on is dropped, counted
   #   open_timeout_s: 5                # the bound on connecting and on one network read
@@ -128,11 +148,11 @@ reports:
   # 0 0 top left. Optional per region: pitch_min_deg / pitch_max_deg (the region applies only while the
   # configured camera pitch, gimbal.pitch_deg, is within them) and touching_edge: true (only boxes clipped by
   # the picture's border). Default: no mask. Measure it per airframe from a recording (README, "Which
-  # detections are reported"). Drone 1's left landing leg with its red band, flights of 2026-12-18:
+  # detections are reported"). Drone 1's landing legs with their red bands, flights of 2026-12-18 (all 87 boxes
+  # of the leg seen on the video, centres x 0..218 y 478..713 px, plus the right leg once at 1246, 704; ~25 px margin):
   # airframe_mask:
-  #   - rect: [0.0, 0.55, 0.08, 1.0]   # at any tilt (seen at -35 in the climb and when the drone leans)
-  #   - rect: [0.0, 0.40, 0.12, 1.0]   # at a steep tilt the leg reaches further into the picture
-  #     pitch_max_deg: -50
+  #   - rect: [0.0, 0.63, 0.19, 1.0]   # left leg: comes and goes with the drone's lean (turns, braking)
+  #   - rect: [0.92, 0.90, 1.0, 1.0]   # right leg, bottom-right corner
 
 status:
   path: /run/swarm-payload/status.json
@@ -162,14 +182,38 @@ video_out:
 # and the pitch are set and confirmed.
 # gimbal:
 #   mode: fpv                          # lock | follow | fpv
-#   pitch_deg: -40                     # negative is down (-90..25); in fpv it must be camera.mount.pitch_deg
+#   pitch_deg: 0                       # negative is down (-90..25); in fpv it must be camera.mount.pitch_deg (0 above)
 #   host: 192.168.144.25               # the camera's SDK address (UDP 37260)
 
 # The node's local target stream, which the Scenario A standoff is steered on (README "Guidance stream").
 # The address and the token are the node section's; every limit is the one the node sends.
 guidance:
   enabled: false
-  association_gate: 0.15               # frame widths (0.01..1): further from its last position is another target
-  max_missed_frames: 25                # 0..300: frames in a row without it, then the track is over
+  # The track is a constant-velocity Kalman filter with a chi-square gate (README "Guidance stream": lock continuity).
+  association_gate: 0.15               # frame widths (0.01..1): the ceiling of any gate
+  gate_probability: 0.999              # chi-square, 2 dof
+  accel_sigma: 1.0                     # frame widths/s^2 (measured on drone 1, 2026-12-18)
+  measurement_sigma: 0.003             # frame widths
+  velocity_sigma: 0.2                  # frame widths/s, a new track's
+  max_missed_frames: 25                # 0..300: looked-at frames without it, then an UNLOCKED track is over
+  lost_after_s: 3.0                    # a locked track coasts this long; the node's welcome value wins
+  relock_gate: 0.15                    # frame widths: a relock takes only a detection this near the old lock
+  relock_window_s: 15.0                # a lost lock's track is followed for this long, and by every acquire in that time
+  velocity_horizon_s: 0.3              # the image velocity is believed this long; past it the position is held
+  drift_sigma: 0.05                    # frame widths per second of the gate's growth past it
+  ego_scale: 0.25                      # picture scale of the motion measure: 0.25 with 100 features, 4 to 5 ms (laptop core); 0.4 / 200 is 8 to 11 ms, p95 error 1.7 px vs 2.0
+  ego_max_features: 100                # Pi 5, measured on drone 1's bench (2026-12-18, 696 frames): 0.25 / 100 median 6.25 ms, p99 8.0, max 41 (4 threads; 8.2 single); 0.4 / 200 9.8 ms (16.0 single)
+  ego_budget_ms: 25                    # a motion measure that used this much between two stages gives no result for the frame (counted ego-motion-overrun)
+  opencv_threads: 1                    # cv2.setNumThreads at start: the app shares the Pi with the VIO and the node
+  # ego_mask: [[0.0, 0.83, 0.31, 1.0]]  # regions kept out of the motion measure's features (the airframe); default: reports.airframe_mask.
+  #                                      Drone 1's zone is NOT agreed yet (open on the orchestrator's fix/ray-gate-and-decision): none is set here.
+  ego_motion: true                     # the camera's own motion from the picture carries a track through a turn
+  appearance: true                     # identity by a grey template: re-acquisition and the bridge below
+  reacquire_min_similarity: 0.45       # normalised correlation a box needs to be the target found again
+  template_alpha: 0.3                  # weight of each accepted box in the template
+  bridge_s: 1.0                        # the template may carry the lock this long over a missed detection (0: off)
+  bridge_min_similarity: 0.6
+  confirm_hits: 3                      # a new track is proposed once seen in 3 ...
+  confirm_window: 5                    # ... of the last 5 frames
 
 log_level: INFO

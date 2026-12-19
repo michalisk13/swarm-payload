@@ -34,6 +34,19 @@ camera:
     source: node                       # from the node's camera declaration: calibrate each A8 (plan W5)
   width: 1280                          # the stream's own size, measured on drone 1 (2026-12-15); a frame of
   height: 720                          # another size is refused, never resized
+  # How a template is told from a stranger, by the box's size in native pixels: measured on the SIYI A8 mini at 1280 x 720
+  # from drone 1's recordings of 2026-12-08 (four locks of 114x72, 89x82, 31x44 and 18x26 px, 2,665 ground strangers),
+  # analysed 2026-12-18 with `python tools/identity_calibrate.py` (README "A new camera"), which reproduces this block
+  # (tests/test_identity_calibration.py checks it against tests/fixtures/identity_records.json). Another camera needs
+  # its own numbers: do not copy these. size_boundary_px 10000000: on this data grey structure never reached 95 %
+  # recall of the real target pad at under 5 % false acceptance, so colour against the lock and the position gate decide at
+  # every size and structure only vetoes under `veto`.
+  identity:
+    size_boundary_px: 10000000
+    try_penalties: [[1200, 0.45], [2500, 0.41], [null, 0.31]]
+    veto: 0.15
+    hue_tolerance: 15
+    source: "SIYI A8 mini 1280x720, drone 1 recordings 2026-12-08, tools/identity_calibrate.py 2026-12-18"
   # The stream measured 25 fps when read from the laptop on 2026-12-15, although the camera's own setting
   # reports 30. 25 is used: it sets the camera stage's read timeout and stall times, and a stream that is
   # really 30 fps works with it too. Settle which it is on the bench (plan W2).
@@ -113,11 +126,11 @@ reports:
   # 0 0 top left. Optional per region: pitch_min_deg / pitch_max_deg (the region applies only while the
   # configured camera pitch, gimbal.pitch_deg, is within them) and touching_edge: true (only boxes clipped by
   # the picture's border). Default: no mask. Measure it per airframe from a recording (README, "Which
-  # detections are reported"). Drone 1's left landing leg with its red band, flights of 2026-12-18:
+  # detections are reported"). Drone 1's landing legs with their red bands, flights of 2026-12-18 (all 87 boxes
+  # of the leg seen on the video, centres x 0..218 y 478..713 px, plus the right leg once at 1246, 704; ~25 px margin):
   # airframe_mask:
-  #   - rect: [0.0, 0.55, 0.08, 1.0]   # at any tilt (seen at -35 in the climb and when the drone leans)
-  #   - rect: [0.0, 0.40, 0.12, 1.0]   # at a steep tilt the leg reaches further into the picture
-  #     pitch_max_deg: -50
+  #   - rect: [0.0, 0.63, 0.19, 1.0]   # left leg: comes and goes with the drone's lean (turns, braking)
+  #   - rect: [0.92, 0.90, 1.0, 1.0]   # right leg, bottom-right corner
 
 status:
   path: /run/swarm-payload/status.json

@@ -19,6 +19,30 @@ def test_example_config_loads() -> None:
     assert cfg.reports.kind == "bearing_sighting.v1"
 
 
+def _uncomment(text: str, name: str) -> str:
+    """The example with the commented block `name:` switched on (its own lines only, comments inside stay)."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if re.fullmatch(rf"\s*# {name}:\s*", line))
+    indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
+    lines[start] = lines[start].replace("# ", "", 1)
+    for i in range(start + 1, len(lines)):
+        if not lines[i].startswith(f"{indent}#   "):
+            break
+        lines[i] = lines[i].replace("# ", "", 1)
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("block", ["blind", "confirm", "airframe_mask", "gimbal"])
+def test_the_example_loads_with_each_commented_block_switched_on(block: str, tmp_path: Path) -> None:
+    """Regression (review 2): the example's blind keys were ones the code rejects, so a documented setting failed
+    the service's start."""
+    path = tmp_path / "config.yaml"
+    path.write_text(_uncomment(EXAMPLE.read_text(), block))
+    cfg = load(path)
+    if block == "blind":
+        assert cfg.camera.blind.enabled and cfg.camera.blind.mid_value == 130 and cfg.camera.blind.gap_ms == 250.0
+
+
 def test_defaults_are_local_and_front_camera() -> None:
     cfg = make_config()
     assert cfg.node.url.startswith("http://127.0.0.1")
@@ -208,3 +232,27 @@ def test_the_report_interval_may_be_as_low_as_half_a_second_and_no_lower() -> No
     assert make_config(reports={"min_interval_s": 0.5}).reports.min_interval_s == 0.5
     with pytest.raises(ConfigError, match="min_interval_s"):
         make_config(reports={"min_interval_s": 0.4})
+
+
+def test_the_old_integer_seen_chroma_is_refused_naming_the_key_and_the_new_one_is_read() -> None:
+    """Round 5 migration: `seen_chroma` 50 (a channel difference) became a saturation fraction (0.35)."""
+    with pytest.raises(ConfigError, match="seen_chroma"):
+        make_config(camera={"blind": {"seen_chroma": 50}})
+    cfg = make_config(camera={"blind": {"seen_chroma": 0.4, "seen_chroma_share": 0.5}})
+    assert (cfg.camera.blind.seen_chroma, cfg.camera.blind.seen_chroma_share) == (0.4, 0.5)
+
+
+def test_camera_identity_is_validated_and_the_a8_numbers_are_shipped() -> None:
+    from swarm_payload.config import IdentityConfig  # noqa: PLC0415
+
+    a8 = load(EXAMPLE.parent / "config.siyi_a8.yaml").camera.identity
+    assert a8.size_boundary_px == 1e7 and a8.veto == 0.15 and "tools/identity_calibrate.py" in a8.source
+    assert a8.try_penalties == ((1200.0, 0.45), (2500.0, 0.41), (None, 0.31))
+    assert IdentityConfig().size_boundary_px == 5000.0  # the code's default is not the A8's: it is conservative
+    good = {"size_boundary_px": 3000, "veto": 0.1, "try_penalties": [[100, 0.2], [None, 0.1]]}
+    assert make_config(camera={"identity": good}).camera.identity.try_penalties == ((100.0, 0.2), (None, 0.1))
+    for bad in ({"try_penalties": [[100, 0.2]]}, {"try_penalties": [[None, 0.2], [None, 0.1]]},
+                {"try_penalties": [[200, 0.2], [100, 0.1], [None, 0.1]]}, {"try_penalties": [[100, 1.5], [None, 0.1]]},
+                {"hue_tolerance": 99}, {"size_boundary_px": -1}, {"unknown": 1}):
+        with pytest.raises(ConfigError, match=r"camera\.identity"):
+            make_config(camera={"identity": bad})

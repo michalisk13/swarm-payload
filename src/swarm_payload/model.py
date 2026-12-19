@@ -34,6 +34,9 @@ class Frame:
     # The capture time's own 1-sigma, sent in place of the API's default for the basis: a mid-exposure
     # stamp whose row is unknown, or an RTSP frame's declared latency sigma.
     sigma_us: int | None = None
+    # Set by the camera stage (streamhealth.py) when the picture is not one the target could be seen in:
+    # "grey" (the decoder's concealment of a corrupt stream) or "flat" (a blank frame). None: a picture.
+    blind: str | None = None
 
     def capture_at_row(self, y: float) -> int:
         """The capture time of the pixels at row `y` (clamped to the frame): the sighting's own instant."""

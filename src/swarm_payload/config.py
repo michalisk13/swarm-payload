@@ -7,6 +7,7 @@ There are no environment-variable overrides; the file is the configuration.
 from __future__ import annotations
 
 import ipaddress
+import itertools
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -104,6 +105,59 @@ class RtspConfig:
 
 
 @dataclass(frozen=True)
+class IdentityConfig:
+    """How a template is told from a stranger, by the size of the box: numbers of THE CAMERA (its resolution, optics,
+    compression), so they live in `camera.identity` and not in the code. The defaults were measured on the SIYI A8 mini
+    at 1280 x 720 (drone 1, 2026-12-18, four recordings, round 6; deploy/config.siyi_a8.yaml says how); recalibrate for
+    another camera with tools/identity_calibrate.py (README "A new camera"). Sizes are the box's NATIVE PIXELS (width
+    times
+    height in the camera's own picture): a measure of how much information the box holds, whatever the lens.
+
+    - `size_boundary_px`: from this size up, grey structure is informative and identity is structure times colour;
+      below it identity is colour (against the lock) and the position gate, and structure may only veto.
+    - `try_penalties`: (box pixels below, penalty) pairs, ascending, the last limit None (no limit): what a turned or
+      resized try pays (the measured median gain of the best of the tries over the direct one on ground strangers).
+    - `veto`: below the boundary a box whose best grey correlation (before penalties) is under this is refused.
+    - `hue_tolerance`: units (OpenCV hue, 2 degrees each) the box's hue may differ from the LOCK's: colour is always
+      relative to the target pad at lock time, never an absolute hue, so white balance and camera do not matter.
+    - `source`: where the numbers come from (free text, logged)."""
+
+    size_boundary_px: float = 5000.0
+    try_penalties: tuple[tuple[float | None, float], ...] = ((1200.0, 0.47), (2500.0, 0.39), (None, 0.29))
+    veto: float = 0.15
+    hue_tolerance: float = 15.0
+    source: str = "SIYI A8 mini 1280x720, drone 1 recordings of 2026-12-18; recalibrate for another camera"
+
+
+@dataclass(frozen=True)
+class BlindConfig:
+    """Corrupt and blank frames and stream gaps: streamhealth.py has the thresholds' evidence."""
+
+    enabled: bool = True
+    mid_value: int = 130  # the decoder's concealment fill in BGR (Y = U = V = 128 after the colour conversion)
+    mid_tolerance: int = 3
+    mid_fraction: float = 0.06  # grey, once in a spell: this share of the examined blocks flat at one exact mid value
+    mid_enter_fraction: float = 0.5  # grey, to begin a spell (real: 0.72; smooth grey: 0.33 at most)
+    solid_fraction: float = 0.90  # flat: this share flat at one exact value of any colour (a blank frame)
+    block: int = 8  # the codec's block, pixels
+    block_stride: int = 3  # every n-th block row and column is examined
+    gap_ms: float = 250.0
+    # A detection whose box holds less than this share of the concealment's blocks is proof the camera sees there
+    # (streamhealth.blind_unless_seen): ground of exactly the decoder's grey flags the picture, a target on it is seen.
+    seen_max_mid: float = 0.5
+    # ... and holds real colour: this share (seen_chroma_share) of its pixels have a saturation, (max - min) / max of
+    # their channels, of seen_chroma or more (pixels under value 30 never count as coloured and stay in the share's
+    # denominator). The concealment is colourless, and
+    # saturation does not fall with the light as a plain channel difference does (a shadow x0.35 took the real target
+    # pad from 0.56 to 0.38 by difference, 0.59 to 0.52 by saturation). Measured on drone 1 (2026-12-18): the real
+    # spell's boxes with under 0.5 concealment, 779,947 of them (32 to 96 px, frames 624..674): 0.35 at most (the
+    # airframe's leg); the real target pad's box 0.59 (14 more found by colour in the flight recordings: 0.59 to 0.65),
+    # 0.42 at 1.2 times the box, 0.28 at 1.5 times.
+    seen_chroma: float = 0.35
+    seen_chroma_share: float = 0.45
+
+
+@dataclass(frozen=True)
 class CameraConfig:
     backend: Literal["picamera2", "video", "rtsp", "synthetic"] = "synthetic"
     camera_id: str = "front"  # the API v2 camera (GET /api/v2/self/cameras) these frames come from
@@ -128,6 +182,10 @@ class CameraConfig:
     # because the row term is then unknown (docs/design: "Capture time").
     readout_us: int | None = None
     rtsp: RtspConfig | None = None  # required for the rtsp backend; checked, then unused, by the others
+    # Corrupt and blank frames, and stream gaps (streamhealth.py: the thresholds and their evidence).
+    blind: BlindConfig = field(default_factory=BlindConfig)
+    # Template identity by box size (appearance.py): measured for the A8, to be recalibrated per camera.
+    identity: IdentityConfig = field(default_factory=IdentityConfig)
 
 
 @dataclass(frozen=True)
@@ -330,11 +388,54 @@ class GuidanceConfig:
     default. The address and the token are `node.url` and `node.token_file`; every limit is the node's."""
 
     enabled: bool = False
-    # How far, in frame widths, the locked target may be from where it was last seen to be the same one.
+    # The association (track.py, README "Lock continuity"): a constant-velocity Kalman filter in the image plane,
+    # gated nearest neighbour in the Mahalanobis distance at `gate_probability` (chi-square, 2 dof), never
+    # further than `association_gate` frame widths from the predicted or last measured position. The noise
+    # model was measured on drone 1's flights of 2026-12-18.
     association_gate: float = 0.15
-    # Frames in a row without it after which the track is over (25: one second at 25 fps). It is then reported
-    # not visible until the node ends the lock (3 s without a usable measurement), and proposed under a new id.
+    gate_probability: float = 0.999
+    accel_sigma: float = 1.0  # frame widths/s^2
+    measurement_sigma: float = 0.003  # frame widths
+    velocity_sigma: float = 0.2  # frame widths/s, a new track's
+    # Looked-at frames in a row without it after which an UNLOCKED track is over (25: one second at 25 fps).
+    # A locked track coasts until the node's lost-after (welcome limits.lost_after_ms, else lost_after_s).
     max_missed_frames: int = 25
+    lost_after_s: float = 3.0
+    # After a lock was LOST (the node's lost / stale-stream), the next acquire's track of its subject is the detection
+    # nearest the old track's prediction, within relock_gate frame widths, for relock_window_s; one outside the gate
+    # is refused. Any other end leaves nothing to follow. The velocity is believed for velocity_horizon_s only;
+    # past it the position is held and the gate grows by drift_sigma frame widths per second.
+    relock_gate: float = 0.15
+    relock_window_s: float = 15.0
+    velocity_horizon_s: float = 0.3
+    drift_sigma: float = 0.05
+    # A new track is proposed (and a relock taken) once seen in confirm_hits of the last confirm_window frames.
+    confirm_hits: int = 3
+    confirm_window: int = 5
+    # The camera's own motion measured from the picture (egomotion.py) carries every track through a turn. On when
+    # OpenCV is there; frames without pixels (the synthetic source) have none.
+    ego_motion: bool = True
+    # The picture is reduced to this before its motion is measured (cost ~ scale^2): 0.25 with 100 features measured
+    # 4.3 to 5.3 ms median on a laptop core, 6.25 ms on the Pi 5 (measured on drone 1's bench, 4 threads; 8.2 ms with
+    # one), p95 error 2.0 px against 1.7 at 0.4 / 200 (8 to 11 ms laptop, 9.8 Pi 5 with 4 threads, 16.0 with one).
+    ego_scale: float = 0.25
+    ego_max_features: int = 100
+    # Regions (fractions x0, y0, x1, y1) kept out of the motion measure's features: the airframe, which does not move
+    # with the background. None: the regions of `reports.airframe_mask`. Drone 1's zone is not agreed yet.
+    ego_mask: tuple[tuple[float, float, float, float], ...] | None = None
+    # A measure that has used this much between two of its stages gives no result for the frame (counted): a call
+    # cannot be cut short, so one slow stage costs its own time and the rest is not spent. Pi 5: p99 8 ms, max 41.
+    ego_budget_ms: float = 25.0
+    # OpenCV's thread count for the whole process (cv2.setNumThreads): the app shares the Pi with the VIO and the node.
+    opencv_threads: int = 1
+    # Identity by appearance (appearance.py): a grey template of the followed target, compared with candidates;
+    # a re-acquisition needs `reacquire_min_similarity`; and where the detector gave nothing, the template is
+    # looked for near the expected place for at most `bridge_s` seconds (0: never).
+    appearance: bool = True
+    reacquire_min_similarity: float = 0.45
+    template_alpha: float = 0.3
+    bridge_s: float = 1.0
+    bridge_min_similarity: float = 0.6
 
 
 @dataclass(frozen=True)
@@ -431,6 +532,58 @@ def _node(s: _Section) -> NodeConfig:
     return out
 
 
+def _blind(s: _Section) -> BlindConfig:
+    out = BlindConfig(
+        enabled=s.flag("enabled", BlindConfig.enabled),
+        mid_value=s.num("mid_value", BlindConfig.mid_value, 0, 255, integer=True),
+        mid_tolerance=s.num("mid_tolerance", BlindConfig.mid_tolerance, 0, 32, integer=True),
+        mid_fraction=float(s.num("mid_fraction", BlindConfig.mid_fraction, 0.005, 1.0)),
+        mid_enter_fraction=float(s.num("mid_enter_fraction", BlindConfig.mid_enter_fraction, 0.005, 1.0)),
+        solid_fraction=float(s.num("solid_fraction", BlindConfig.solid_fraction, 0.1, 1.0)),
+        block=s.num("block", BlindConfig.block, 4, 32, integer=True),
+        block_stride=s.num("block_stride", BlindConfig.block_stride, 1, 16, integer=True),
+        gap_ms=float(s.num("gap_ms", BlindConfig.gap_ms, 20.0, 10_000.0)),
+        seen_max_mid=float(s.num("seen_max_mid", BlindConfig.seen_max_mid, 0.0, 1.0)),
+        seen_chroma=float(s.num("seen_chroma", BlindConfig.seen_chroma, 0.05, 1.0)),
+        seen_chroma_share=float(s.num("seen_chroma_share", BlindConfig.seen_chroma_share, 0.01, 1.0)),
+    )
+    s.done()
+    return out
+
+
+def _identity(s: _Section) -> IdentityConfig:
+    raw = s._get("try_penalties")
+    where = f"{s.where}.try_penalties"
+    penalties = IdentityConfig.try_penalties
+    if raw is not None:
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 8:
+            raise ConfigError(f"{where}: a list of 1 to 8 [box pixels below, penalty] pairs")
+        pairs: list[tuple[float | None, float]] = []
+        for n, item in enumerate(raw):
+            if (not isinstance(item, list) or len(item) != 2 or isinstance(item[1], bool)
+                    or not isinstance(item[1], int | float) or not 0.0 <= item[1] <= 1.0
+                    or not (item[0] is None or (isinstance(item[0], int | float) and not isinstance(item[0], bool)
+                                                and item[0] > 0))):
+                raise ConfigError(f"{where}[{n}]: [pixels below (a number, or null for no limit), penalty 0..1]")
+            pairs.append((None if item[0] is None else float(item[0]), float(item[1])))
+        finite = [p[0] for p in pairs[:-1]]
+        if pairs[-1][0] is not None or any(x is None for x in finite):
+            raise ConfigError(f"{where}: only the last limit may (and must) be null, meaning no limit")
+        bounds = [x for x in finite if x is not None]
+        if any(a >= b for a, b in itertools.pairwise(bounds)):
+            raise ConfigError(f"{where}: limits must ascend")
+        penalties = tuple(pairs)
+    out = IdentityConfig(
+        size_boundary_px=float(s.num("size_boundary_px", IdentityConfig.size_boundary_px, 0.0, 1e7)),
+        try_penalties=penalties,
+        veto=float(s.num("veto", IdentityConfig.veto, -1.0, 1.0)),
+        hue_tolerance=float(s.num("hue_tolerance", IdentityConfig.hue_tolerance, 1.0, 45.0)),
+        source=s.text("source", IdentityConfig.source)[:300],
+    )
+    s.done()
+    return out
+
+
 def _camera(s: _Section) -> CameraConfig:
     backend = s.text("backend", "synthetic", ("picamera2", "video", "rtsp", "synthetic"))
     out = CameraConfig(
@@ -451,6 +604,8 @@ def _camera(s: _Section) -> CameraConfig:
         readout_us=s.opt_int("readout_us", 1, 200_000),
         # Like the detector's blocks, checked whenever it is written, whichever backend is selected.
         rtsp=_rtsp(s.section("rtsp")) if s.data.get("rtsp") is not None else None,
+        blind=_blind(s.section("blind")),
+        identity=_identity(s.section("identity")),
     )
     s.used.add("rtsp")
     if out.sensor_id is None and out.sensor_model is None:
@@ -618,6 +773,23 @@ def _reports(s: _Section) -> ReportsConfig:
     s.used.add("min_height_m")
     s.done()
     return out
+
+
+def _rects(raw: object, where: str) -> tuple[tuple[float, float, float, float], ...] | None:
+    """A list of [x0, y0, x1, y1] fractions of the picture, or None when not given."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(raw) > MAX_MASK_REGIONS:
+        raise ConfigError(f"{where}: must be a list of at most {MAX_MASK_REGIONS} rectangles")
+    out = []
+    for n, rect in enumerate(raw):
+        if (not isinstance(rect, list) or len(rect) != 4
+                or not all(isinstance(v, int | float) and not isinstance(v, bool) for v in rect)
+                or not (0.0 <= rect[0] < rect[2] <= 1.0 and 0.0 <= rect[1] < rect[3] <= 1.0)):
+            raise ConfigError(f"{where}[{n}]: [x0, y0, x1, y1] as fractions of the picture, "
+                              "0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+        out.append((float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])))
+    return tuple(out)
 
 
 def _airframe_mask(s: _Section) -> tuple[MaskRegion, ...]:
@@ -820,8 +992,34 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         enabled=s.flag("enabled", False),
         association_gate=float(s.num("association_gate", GuidanceConfig.association_gate, 0.01, 1.0)),
         max_missed_frames=s.num("max_missed_frames", GuidanceConfig.max_missed_frames, 0, 300, integer=True),
+        gate_probability=float(s.num("gate_probability", GuidanceConfig.gate_probability, 0.5, 0.999999)),
+        accel_sigma=float(s.num("accel_sigma", GuidanceConfig.accel_sigma, 0.001, 100.0)),
+        measurement_sigma=float(s.num("measurement_sigma", GuidanceConfig.measurement_sigma, 0.0001, 0.1)),
+        velocity_sigma=float(s.num("velocity_sigma", GuidanceConfig.velocity_sigma, 0.001, 10.0)),
+        lost_after_s=float(s.num("lost_after_s", GuidanceConfig.lost_after_s, 0.1, 30.0)),
+        relock_gate=float(s.num("relock_gate", GuidanceConfig.relock_gate, 0.01, 1.0)),
+        relock_window_s=float(s.num("relock_window_s", GuidanceConfig.relock_window_s, 0.0, 120.0)),
+        velocity_horizon_s=float(s.num("velocity_horizon_s", GuidanceConfig.velocity_horizon_s, 0.0, 2.0)),
+        drift_sigma=float(s.num("drift_sigma", GuidanceConfig.drift_sigma, 0.0, 1.0)),
+        ego_motion=s.flag("ego_motion", GuidanceConfig.ego_motion),
+        ego_scale=float(s.num("ego_scale", GuidanceConfig.ego_scale, 0.1, 1.0)),
+        ego_max_features=s.num("ego_max_features", GuidanceConfig.ego_max_features, 30, 1000, integer=True),
+        ego_mask=_rects(s._get("ego_mask"), f"{s.where}.ego_mask"),
+        ego_budget_ms=float(s.num("ego_budget_ms", GuidanceConfig.ego_budget_ms, 0.0, 200.0)),
+        opencv_threads=s.num("opencv_threads", GuidanceConfig.opencv_threads, 1, 16, integer=True),
+        appearance=s.flag("appearance", GuidanceConfig.appearance),
+        reacquire_min_similarity=float(s.num("reacquire_min_similarity", GuidanceConfig.reacquire_min_similarity,
+                                             -1.0, 1.0)),
+        template_alpha=float(s.num("template_alpha", GuidanceConfig.template_alpha, 0.01, 1.0)),
+        bridge_s=float(s.num("bridge_s", GuidanceConfig.bridge_s, 0.0, 5.0)),
+        bridge_min_similarity=float(s.num("bridge_min_similarity", GuidanceConfig.bridge_min_similarity, 0.0, 1.0)),
+        confirm_hits=s.num("confirm_hits", GuidanceConfig.confirm_hits, 1, 10, integer=True),
+        confirm_window=s.num("confirm_window", GuidanceConfig.confirm_window, 1, 20, integer=True),
     )
     s.done()
+    if out.confirm_hits > out.confirm_window:
+        raise ConfigError(f"{s.where}.confirm_hits: {out.confirm_hits} cannot be more than confirm_window "
+                          f"({out.confirm_window})")
     if out.enabled and len(set(reports.subjects.values())) > MAX_GUIDANCE_LABELS:
         raise ConfigError(f"{s.where}.enabled: the stream takes at most {MAX_GUIDANCE_LABELS} different subjects "
                           "(reports.subjects)")

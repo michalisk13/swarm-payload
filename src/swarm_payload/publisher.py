@@ -106,6 +106,10 @@ class Publisher:
         self.paused_until_ns = 0
         self._keys = itertools.count(1)
         self._blocking: set[str] = set()  # readiness reasons a successful publish clears
+        # Set by the app: where each report's audit line goes (detectionlog.DetectionLog.record), and the
+        # gimbal's last read-back attitude to put in it. Called on this thread; neither may block.
+        self.audit: Callable[[dict[str, Any]], None] | None = None
+        self.gimbal_attitude: Callable[[], dict[str, Any] | None] | None = None
 
     # --- from the detector thread ------------------------------------------------------------------
 
@@ -167,6 +171,9 @@ class Publisher:
         deadline = min(sighting.capture_mono_ns + self.cfg.ttl_s * NS, now + int(self.cfg.max_retry_s * NS))
         self.inflight = InFlight(report, f"{self.run_id}.{next(self._keys)}", deadline,
                                  received_ns=sighting.received_mono_ns)
+        if self.audit is not None:
+            self.audit(audit_line(self.inflight.key, sighting, report,
+                                  self.gimbal_attitude() if self.gimbal_attitude is not None else None))
         self.last_sent_ns[sighting.subject] = now
         if self.api.bucket.take():
             self._send(self.inflight)
@@ -319,3 +326,15 @@ class Publisher:
 
     def _pause(self, now: int, seconds: float) -> None:
         self.paused_until_ns = max(self.paused_until_ns, now + int(seconds * NS))
+
+
+def audit_line(key: str, s: Sighting, report: dict[str, Any], gimbal: dict[str, Any] | None) -> dict[str, Any]:
+    """One report's ray as the node was given it, with what it was made from: enough to redraw it after a flight."""
+    d, body = s.detection, report["body"]
+    return {"key": key, "subject": s.subject, "label": d.label, "confidence": round(float(d.confidence), 3),
+            "capture_mono_ns": s.capture_mono_ns,
+            "box_px": [round(float(v), 1) for v in (d.x_min, d.y_min, d.x_max, d.y_max)],
+            "centre_px": [round((d.x_min + d.x_max) / 2, 1), round((d.y_min + d.y_max) / 2, 1)],
+            "size": [s.frame_width, s.frame_height],
+            "angle_x_rad": body["angle_x_rad"], "angle_y_rad": body["angle_y_rad"],
+            "camera_pitch_deg": body.get("camera_pitch_deg"), "gimbal": gimbal}

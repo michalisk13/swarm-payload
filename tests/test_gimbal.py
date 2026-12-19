@@ -69,6 +69,22 @@ def test_start_up_sets_the_mode_confirms_it_and_points_the_gimbal(
     assert rig.keeper.confirmed_at(rig.clock())
 
 
+def test_the_read_back_carries_the_time_it_was_read_and_the_audit_its_age(
+        camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
+    from swarm_payload.app import gimbal_audit  # noqa: PLC0415
+
+    camera = camera_factory(Gimbal())
+    rig = Rig(camera)
+    assert gimbal_audit(rig.keeper.status(), -40.0, rig.clock())["read_age_ms"] is None  # nothing read yet
+    rig.keeper.step()
+    read_ns = rig.keeper.status()["read_mono_ns"]
+    assert read_ns <= rig.clock() and rig.clock() - read_ns < 5 * 10**9
+    rig.clock.advance(2.5)
+    audit = gimbal_audit(rig.keeper.status(), -40.0, rig.clock())
+    assert audit["read_mono_ns"] == read_ns and audit["configured_pitch_deg"] == -40.0
+    assert audit["read_age_ms"] == round((rig.clock() - read_ns) / 1e6, 1) and audit["read_age_ms"] >= 2500.0
+
+
 def test_the_angle_is_sent_only_after_the_gimbal_has_stopped_recentring(
         camera_factory: Callable[[Handler], FakeCamera]) -> None:  # noqa: F811
     """Measured on the A8 mini: a mode change recentres the gimbal, and an angle sent meanwhile is overridden

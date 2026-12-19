@@ -228,6 +228,7 @@ class GimbalKeeper:
                      clock=self._clock, sleep=self._sleep)
         if not done.settled:
             raise GimbalNotConfirmed(f"the gimbal was still moving {cfg.settle_s:g} s after the command")
+        read_ns = self.now_ns()  # when the read-back that the status keeps was in hand (just after it was taken)
         off = self._angle_off()
         if off is not None and cfg.angle_check == "enforce":
             raise GimbalNotConfirmed(off)
@@ -244,7 +245,7 @@ class GimbalKeeper:
                 pitch_measured_deg=self._measured_deg,
                 state="confirmed", mode=done.mode, mode_changed=done.mode_changed, pitch_judged=done.pitch_judged,
                 pitch_read_deg=done.attitude.pitch_deg, yaw_read_deg=done.attitude.yaw_deg,
-                roll_read_deg=done.attitude.roll_deg, error=None)
+                roll_read_deg=done.attitude.roll_deg, read_mono_ns=read_ns, error=None)
         self.health.count("gimbal-pointed")
         self.health.recover("starting:gimbal")
         self.health.recover("gimbal")
@@ -298,9 +299,10 @@ class GimbalKeeper:
                             "pointing the gimbal again")
             self._due_ns = self.now_ns()
             return False
+        read_ns = self.now_ns()
         with self._lock:
             self._measured_deg = att.pitch_deg
-            self._status.update(pitch_measured_deg=att.pitch_deg, pitch_read_deg=att.pitch_deg)
+            self._status.update(pitch_measured_deg=att.pitch_deg, pitch_read_deg=att.pitch_deg, read_mono_ns=read_ns)
         return True
 
     def _angle_off(self) -> str | None:

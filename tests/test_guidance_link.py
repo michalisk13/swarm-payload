@@ -6,11 +6,14 @@ checked against the contract's schema. The node's own session code is exercised 
 from __future__ import annotations
 
 import itertools
+import math
 import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -57,7 +60,8 @@ class Guard:
 class Rig:
     def __init__(self, server: FakeWsServer, now_ns: Callable[[], int] = time.monotonic_ns,
                  token_file: Path | None = None, camera: bool = True) -> None:
-        self.cfg = make_config(node={"url": server.url}, guidance={"enabled": True, "max_missed_frames": 3},
+        guidance = {"enabled": True, "max_missed_frames": 3, "confirm_hits": 1, "confirm_window": 1}
+        self.cfg = make_config(node={"url": server.url}, guidance=guidance,
                                camera={"width": 1280, "height": 720, "fps": 25},
                                reports={"subjects": {"red": "red", "blue": "blue"}})
         self.health = Health(lambda: now_ns() / 1e9)
@@ -88,10 +92,10 @@ class Rig:
             self.thread.join(5)
             assert not self.thread.is_alive()
 
-    def show(self, *detections: Any, age_ms: float = 20.0) -> None:
+    def show(self, *detections: Any, age_ms: float = 20.0, image: Any = None) -> None:
         self.seq += 1
         now = time.monotonic_ns()
-        self.link.show(frame(self.seq, age_ms), list(detections), True, now, now)
+        self.link.show(replace(frame(self.seq, age_ms), image=image), list(detections), True, now, now)
 
     def counter(self, name: str) -> int:
         return self.health.counters[f"guidance:{name}"]
@@ -159,14 +163,50 @@ def test_unconfirmed_gimbal_and_failed_detection_send_nothing(server: FakeWsServ
     assert rig.counter("dropped:gimbal-unconfirmed") == 1 and conn.messages("measurement")[1:] == []
 
 
+def test_a_blind_camera_sends_silence_not_visible_false(server: FakeWsServer, rig: Rig) -> None:
+    # 2026-12-18, flight 3: 2 s of decoder-concealed grey frames were reported as "looked and saw nothing".
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    for _ in range(3):
+        rig.link.show(replace(frame(), blind="grey"), [], True, 0, 0)
+    rig.show(pad())
+    assert conn.next(kind="measurement")["visible"] is True
+    assert conn.messages("measurement")[1:] == [] and rig.counter("dropped:camera-blind:grey") == 3
+
+
+def test_a_target_pad_on_the_decoders_own_mid_grey_is_measured_though_the_picture_is_flagged(
+        server: FakeWsServer, rig: Rig) -> None:
+    """Regression (review 2): ground of exactly the concealment's grey flags every frame; a detection on real content
+    (the target pad, red) proves the camera sees and the measurement goes out, while one on grey stays silent."""
+    np = pytest.importorskip("numpy")
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    image = np.full((720, 1280, 3), 130, np.uint8)
+    image[300:460, 560:720] = (0, 0, 255)
+    box = pad(x=641, y=360)
+    rig.link.show(replace(frame(100, 20.0), image=image, blind="grey"), [pad(x=100, y=100)], True, 0, 0)  # on grey
+    wait_for(lambda: rig.counter("dropped:camera-blind:grey") == 1)
+    rig.link.show(replace(frame(101, 20.0), image=image, blind="grey"), [box], True, 0, 0)
+    m = conn.next(kind="measurement")
+    assert m["visible"] is True
+    assert conn.messages("measurement")[1:] == [] and rig.counter("dropped:camera-blind:grey") == 1
+
+
 def test_stale_frames_never_reach_the_wire_and_readiness_says_why(server: FakeWsServer, rig: Rig) -> None:
     conn = open_stream(server, rig)
     lock(conn, rig)
+    # A frame captured before the last one taken is refused as out of order (round 4), so the first stale frame must
+    # be captured after the lock's (shown at an age of 20 ms): 128 ms old, it is later once 110 ms have passed. A load
+    # only makes this longer.
+    time.sleep(0.11)
     for _ in range(10):
         rig.show(pad(), age_ms=128)
-        time.sleep(0.02)
+        # The worker takes only the newest frame, so a fixed sleep let a loaded machine supersede frames (it failed
+        # once with fewer than 5 judged): show the next one when the worker has taken this one, whatever the load.
+        wait_for(lambda: rig.link._slot is None)
     wait_for(lambda: rig.health.has("guidance:frame-age"))
-    assert conn.messages("measurement") == [] and rig.counter("dropped:stale") >= 5
+    assert conn.messages("measurement") == [] and rig.counter("dropped:superseded") == 0
+    wait_for(lambda: rig.counter("dropped:stale") >= 5)
     assert rig.counter("camera-unfit:frame-age") == 1
     conn.close(1012, "node-restart")
     wait_for(lambda: not rig.health.has("guidance:frame-age"))  # those limits were that session's
@@ -342,3 +382,316 @@ def test_the_service_feeds_it_from_the_detector() -> None:
         app.shutdown()
         server.close()
     assert conn.messages()[-1]["type"] == "release"
+
+
+def _picture(pad_at: tuple[int, int] | None) -> Any:
+    """A textured 1280 x 720 picture with a patterned red target pad at `pad_at` (or without it)."""
+    np = pytest.importorskip("numpy")
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(11)
+    img = cv2.resize(rng.integers(60, 190, (72, 128, 3), dtype=np.uint8), (1280, 720), interpolation=cv2.INTER_CUBIC)
+    if pad_at is not None:
+        x, y = pad_at
+        img[y - 40:y + 40, x - 40:x + 40] = (30, 30, 220)
+        img[y - 6:y + 6, x - 40:x + 40] = (20, 20, 90)
+        img[y - 40:y + 40, x - 6:x + 6] = (20, 20, 90)
+    return img
+
+
+def test_the_template_carries_the_lock_over_a_frame_the_detector_missed_and_only_while_it_is_there(
+        server: FakeWsServer, rig: Rig) -> None:
+    conn = open_stream(server, rig)
+    play(conn, acquire())
+    wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
+    for _ in range(3):  # confirmed after 3 frames (config of this rig: 1), the template is taken from the box
+        rig.show(pad(), image=_picture((640, 360)))
+    track = str(conn.next(kind="candidate")["track_id"])
+    play(conn, granted(track, "L1"))
+    wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+    rig.show(pad(), image=_picture((640, 360)))
+    wait_for(lambda: any(m["visible"] for m in conn.messages("measurement")))
+    time.sleep(0.2)  # let the worker finish what it was given (it takes only the newest frame)
+    before = len(conn.messages("measurement"))
+    # The detector gives nothing, the target pad is where it was: the template finds it, a measurement is visible.
+    rig.show(image=_picture((640, 360)))
+    wait_for(lambda: len(conn.messages("measurement")) == before + 1)
+    assert conn.messages("measurement")[-1]["visible"] is True and rig.counter("bridge-found") == 1
+    assert conn.messages("measurement")[-2]["confidence_pct"] == 90  # the detector's
+    assert conn.messages("measurement")[-1]["confidence_pct"] <= 30  # a template find: below any detection
+    time.sleep(0.2)
+    # The detector gives nothing and the target pad is gone from the picture: nothing is invented.
+    rig.show(image=_picture(None))
+    wait_for(lambda: len(conn.messages("measurement")) == before + 2)
+    assert conn.messages("measurement")[-1]["visible"] is False and rig.counter("bridge-found") == 1
+
+
+class _Ref:
+    """The session as the appearance code sees it: which tracks are compared with, and what was just taken."""
+
+    def __init__(self, ids: list[str], track_id: str, box: tuple[float, float, float, float],
+                 expected: tuple[str, float, float, float, float] | None = None) -> None:
+        self.ids, self.track = ids, SimpleNamespace(id=track_id, parent=None)
+        self.taken = SimpleNamespace(visual=False, box_px=box)
+        self.expected = expected
+        self.holds = True
+
+    def tracking(self) -> bool:
+        return self.holds
+
+    def reference_ids(self) -> list[str]:
+        return self.ids
+
+    def expected_px(self, *_: Any) -> tuple[str, float, float, float, float] | None:
+        return self.expected
+
+
+def test_the_lost_locks_template_outlives_the_newer_ones_while_its_prior_is_alive(server: FakeWsServer,
+                                                                               rig: Rig) -> None:
+    """Review 2: the bank dropped the oldest template, which was the lost lock's, after six newer tracks."""
+    pytest.importorskip("cv2")
+    grey = _picture((640, 360))[:, :, 0]
+    box = (600.0, 320.0, 680.0, 400.0)
+    rig.link._learn(_Ref(["lost-lock"], "lost-lock", box), grey)  # type: ignore[arg-type]
+    for i in range(8):
+        rig.link._learn(_Ref(["lost-lock"], f"false-{i}", box), grey)  # type: ignore[arg-type]
+    assert "lost-lock" in rig.link._bank and len(rig.link._bank) == 6
+
+
+def test_the_template_is_looked_for_where_the_picture_moved_the_target_not_where_it_was(server: FakeWsServer,
+                                                                                    rig: Rig) -> None:
+    """Review 2: the bridge searched at the track's place of the last frame; a turn of 100 px put the target outside
+    its 0.75 box radius."""
+    pytest.importorskip("cv2")
+    from swarm_payload.egomotion import EgoResult  # noqa: PLC0415
+
+    rig.link._learn(_Ref(["t"], "t", (600.0, 320.0, 680.0, 400.0)), _picture((640, 360))[:, :, 0])  # type: ignore[arg-type]
+    moved = _picture((740, 360))  # the camera turned: the target pad is 100 px to the right
+    grey = moved[:, :, 0]
+    session = _Ref(["t"], "t", (0, 0, 1, 1), ("red", 640.0, 360.0, 80.0, 80.0))
+    frame_now = replace(frame(1), width=1280, height=720)
+    shift = EgoResult((1.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), 50, 40)
+    _, without = rig.link._bridge(session, frame_now, grey, [])  # type: ignore[arg-type]
+    _, with_ego = rig.link._bridge(session, frame_now, grey, [], shift)  # type: ignore[arg-type]
+    assert without is None and with_ego is not None
+    assert abs((with_ego.x_min + with_ego.x_max) / 2 - 740) < 3
+
+
+def test_the_first_frame_and_a_failed_measure_give_a_result_without_a_matrix_so_tracks_widen(
+        server: FakeWsServer, rig: Rig) -> None:
+    pytest.importorskip("cv2")
+
+    class NoResult:
+        def __call__(self, image: Any, exclude: Any) -> None:
+            return None
+
+        def reset(self) -> None:
+            pass
+
+    class Raises(NoResult):
+        def __call__(self, image: Any, exclude: Any) -> None:
+            raise RuntimeError("cv2.error")
+
+    session = Session_stub = _Ref([], "t", (0, 0, 1, 1))
+    session.exclude_box = lambda w: None  # type: ignore[attr-defined]
+    image = _picture(None)
+    for ego in (NoResult(), Raises()):
+        rig.link._ego = ego  # type: ignore[assignment]
+        result = rig.link._measure_ego(replace(frame(1), image=image), Session_stub)  # type: ignore[arg-type]
+        assert result is not None and result.h is None
+
+
+def test_a_run_of_template_finds_is_logged_at_both_ends(server: FakeWsServer, rig: Rig,
+                                                         caplog: pytest.LogCaptureFixture) -> None:
+    """Review 2 (e): the measurement carries no mark for a find (backlog C9), so the run is on record."""
+    session = _Ref([], "t", (0, 0, 1, 1))
+    session.lock = None  # type: ignore[attr-defined]
+    with caplog.at_level("INFO"):
+        for i, found in enumerate([False, True, True, True, False, False]):
+            rig.link._bridge_run_note(session, found, i * 40_000_000)  # type: ignore[arg-type]
+    text = " ".join(r.getMessage() + str(getattr(r, "fields", "")) + str(r.__dict__) for r in caplog.records)
+    assert text.count("guidance-bridge-start") >= 1 and text.count("guidance-bridge-end") >= 1
+    assert "'frames': 3" in text or "frames=3" in text or '"frames": 3' in text
+
+
+def test_no_track_no_picture_motion_is_measured(server: FakeWsServer, rig: Rig) -> None:
+    """Review 2 (c): the 11 to 15 ms of picture motion were spent on every frame, with no track to carry."""
+    pytest.importorskip("cv2")
+    calls: list[int] = []
+
+    class Counting:
+        def __call__(self, image: Any, exclude: Any) -> None:
+            calls.append(1)
+
+        def reset(self) -> None:
+            calls.append(0)
+
+    rig.link._ego = Counting()  # type: ignore[assignment]
+    session = _Ref([], "t", (0, 0, 1, 1))
+    session.exclude_box = lambda w: None  # type: ignore[attr-defined]
+    session.holds = False
+    assert rig.link._measure_ego(replace(frame(1), image=_picture(None)), session) is None  # type: ignore[arg-type]
+    assert calls == [0]  # only the chain was dropped
+    session.holds = True
+    rig.link._measure_ego(replace(frame(2), image=_picture(None)), session)  # type: ignore[arg-type]
+    assert calls == [0, 1]
+
+
+def _world() -> Any:
+    """A 2200 x 720 textured ground with two red target pads of different patterns: A (the one locked) at x 900 and a
+    second red object B 120 px to its right (inside the association gate)."""
+    np = pytest.importorskip("numpy")
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(21)
+    world = cv2.resize(rng.integers(60, 190, (72, 220, 3), dtype=np.uint8), (2200, 720), interpolation=cv2.INTER_CUBIC)
+    for cx, seed in ((900, 1), (1020, 2)):
+        pat = np.random.default_rng(seed).integers(0, 90, (8, 8, 1), dtype=np.uint8)
+        pad_img = np.repeat(cv2.resize(pat, (80, 80), interpolation=cv2.INTER_NEAREST)[:, :, None], 3, axis=2)
+        pad_img[:, :, 2] = 190 + pad_img[:, :, 2] // 3  # red
+        world[320:400, cx - 40:cx + 40] = pad_img
+    return world
+
+
+def test_pixels_through_a_turn_a_missed_stretch_and_a_blind_spell_keep_the_lock_on_its_own_target_pad(
+        server: FakeWsServer) -> None:
+    """The replay gate with real pixels (review 2): the link's A1 (picture motion) and A2 (appearance) run on a
+    synthetic flight: a lock on target pad A with a second red object B 120 px away, a turn of 10 px a frame, 0.8 s
+    in which the detector sees only B, and a 1 s blind spell. Every visible measurement is A's, to 0.03 rad;
+    the check is able to fail: B is 0.15 rad from A, five times the tolerance."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from swarm_payload.model import Frame  # noqa: PLC0415
+
+    clock = FakeClock()
+    rig = Rig(server, clock).run()
+    try:
+        conn = open_stream(server, rig)
+        world = _world()
+        seq = [0]
+        results: list[tuple[int, dict[str, Any]]] = []
+
+        def step(cam: int, boxes: list[Any], blind: str | None = None, concealed: bool = False) -> None:
+            clock.advance(0.04)
+            seq[0] += 1
+            image = np.full((720, 1280, 3), 130, np.uint8) if concealed else world[:, cam:cam + 1280].copy()
+            f = Frame(seq[0], clock() - 20_000_000, clock(), "arrival", 1280, 720, image, 0, 500, blind)
+            before = len(conn.messages("measurement"))
+            rig.link.show(f, boxes, True, clock(), clock())
+            if blind is not None:
+                wait_for(lambda: rig.counter(f"dropped:camera-blind:{blind}") >= 1)
+                return
+            if rig.link.session is not None and rig.link.session.lock is None:
+                time.sleep(0.15)  # the candidate is being answered
+                return
+            wait_for(lambda: len(conn.messages("measurement")) == before + 1)
+            m = conn.messages("measurement")[-1]
+            results.append((cam, m))
+
+        def pads(cam: int, a: bool = True) -> list[Any]:
+            return ([pad(x=900 - cam, y=360)] if a else []) + [pad(x=1020 - cam, y=360)]
+
+        play(conn, acquire())
+        wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
+        for _ in range(3):
+            step(0, [pad(x=900, y=360)])  # only A in view at first: it is the one proposed
+        track = str(conn.next(kind="candidate")["track_id"])
+        play(conn, granted(track, "L1"))
+        wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+        cam = 0
+        for _ in range(20):
+            step(cam, pads(cam))
+        for _ in range(30):  # the turn
+            cam += 10
+            step(cam, pads(cam))
+        for _ in range(20):  # 0.8 s with the detector seeing only B
+            cam += 10
+            step(cam, pads(cam, a=False))
+        for _ in range(25):  # blind: the stream's own concealed frames, nothing is sent
+            step(cam, [], blind="grey", concealed=True)
+        for _ in range(20):
+            cam += 10
+            step(cam, pads(cam))
+        visible = [(c, m) for c, m in results if m["visible"]]
+        assert len(visible) > 60 and {m["track_id"] for _, m in visible} == {track}
+        for c, m in visible:
+            truth_a = math.atan((900 - c - 640) / 640)
+            assert abs(m["angle_x_rad"] - truth_a) < 0.03, (c, m["angle_x_rad"], truth_a)
+        assert abs(math.atan((1020 - 640) / 640) - math.atan((900 - 640) / 640)) > 0.14  # B: five times the tolerance
+        assert rig.counter("track-lost") == 0
+    finally:
+        rig.end()
+
+
+def test_an_overrunning_motion_measure_is_counted_and_gives_a_result_without_a_matrix(server: FakeWsServer,
+                                                                                  rig: Rig) -> None:
+    pytest.importorskip("cv2")
+    from swarm_payload.egomotion import EgoResult  # noqa: PLC0415
+
+    class Slow:
+        def __call__(self, image: Any, exclude: Any) -> EgoResult:
+            return EgoResult(None, overrun=True)
+
+        def reset(self) -> None:
+            pass
+
+    rig.link._ego = Slow()  # type: ignore[assignment]
+    session = _Ref([], "t", (0, 0, 1, 1))
+    session.exclude_box = lambda w: None  # type: ignore[attr-defined]
+    result = rig.link._measure_ego(replace(frame(1), image=_picture(None)), session)  # type: ignore[arg-type]
+    assert result is not None and result.h is None and rig.counter("ego-motion-overrun") == 1
+    assert rig.cfg.guidance.opencv_threads == 1
+
+
+def test_the_link_sets_opencv_to_the_configured_thread_count(server: FakeWsServer) -> None:
+    cv2 = pytest.importorskip("cv2")
+    cv2.setNumThreads(4)
+    Rig(server)  # builds the link: default opencv_threads is 1
+    assert cv2.getNumThreads() == 1
+
+
+def _compare_rig(subjects: list[str], sleep_s: float = 0.0) -> tuple[Any, Any, Any, list[str], list[Any]]:
+    """A link's `_compare` over boxes of the given subjects (detector order), the followed one at x 1000."""
+    import swarm_payload.guidance_link as gl  # noqa: PLC0415
+
+    seen: list[Any] = []
+    counts: list[str] = []
+
+    class Ref:
+        def similarity(self, grey: Any, box: Any, expected: Any, **_: Any) -> float:
+            seen.append(box)
+            time.sleep(sleep_s)  # a stranger: 3 to 6 ms median on the laptop (README), more on a Pi
+            return 0.2
+
+    boxes = [(100.0 * i, 10.0, 100.0 * i + 50, 60.0) for i in range(len(subjects) - 1)] + [(1000.0, 10.0, 1050.0, 60.0)]
+    targets = tuple(SimpleNamespace(box_px=b, subject=sub, similarity=None, visual=False, uncompared=False)
+                    for b, sub in zip(boxes, subjects, strict=True))
+    obs = SimpleNamespace(targets=targets, frame_width=1280)
+    session = SimpleNamespace(reference_size_px=lambda w: (50.0, 50.0), reference_subject=lambda: "red",
+                              exclude_box=lambda w: (1000.0, 10.0, 1050.0, 60.0))
+    me = SimpleNamespace(_reference=lambda s: Ref(), _count=counts.append, _order=gl.GuidanceLink._order,
+                         cfg=SimpleNamespace(camera=SimpleNamespace(width=1280, fps=25.0)))
+    return gl, me, (obs, session), counts, seen
+
+
+def test_the_followed_colour_is_compared_nearest_first_and_a_box_left_over_is_marked_not_proven(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 5: the budget ran in detector order and boxes of other colours spent it, so the box nearest the target
+    went uncompared (and was then taken, as 'no similarity' passed the appearance check)."""
+    gl, me, (obs, session), counts, seen = _compare_rig(["blue", "blue", "red", "red", "red", "red"], sleep_s=0.004)
+    monkeypatch.setattr(gl, "replace", lambda o, **kw: SimpleNamespace(**{**o.__dict__, **kw}))
+    monkeypatch.setattr(gl, "COMPARE_BUDGET_FRAC", 0.0)  # spent as soon as one box has been compared (>= 0)
+    monkeypatch.setattr(gl, "COMPARE_CAP", 6)
+    out = gl.GuidanceLink._compare(me, obs, session, None, None)
+    nearest = out.targets[-1]
+    assert nearest.similarity == 0.2 and not nearest.uncompared  # the nearest red box was compared first
+    assert [t.uncompared for t in out.targets] == [False, False, True, True, True, False]  # the other reds: not proven
+    assert out.targets[0].similarity is None and not out.targets[0].uncompared  # blue: never compared, nothing owed
+    assert counts == ["appearance-skipped"] * 3 and len(seen) == 1
+
+
+def test_a_cap_marks_the_boxes_beyond_it_not_proven(monkeypatch: pytest.MonkeyPatch) -> None:
+    gl, me, (obs, session), _, seen = _compare_rig(["red"] * 12)
+    monkeypatch.setattr(gl, "replace", lambda o, **kw: SimpleNamespace(**{**o.__dict__, **kw}))
+    monkeypatch.setattr(gl, "COMPARE_BUDGET_FRAC", 10.0)
+    out = gl.GuidanceLink._compare(me, obs, session, None, None)
+    assert len(seen) == gl.COMPARE_CAP and sum(t.uncompared for t in out.targets) == 12 - gl.COMPARE_CAP
+    assert out.targets[-1].similarity == 0.2  # the nearest one is among those compared

@@ -15,12 +15,13 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from .config import CameraConfig, RtspConfig
 from .logs import log
 from .model import CaptureBasis, Frame, FrameSource
-from .streamclock import StreamClock
+from .streamclock import LATE_MS, MIN_S, StreamClock
 
 LOG = logging.getLogger("swarm_payload.camera")
 # A sensor stamp further than this from the arrival time is not trusted as CLOCK_MONOTONIC.
@@ -437,7 +438,23 @@ READ_RETRY_S = 0.02  # the pause after a failed read, so a dead capture is never
 # in about a quarter of a core, so nothing is lost. Only an open parameter sets it: a `threads` entry in
 # OPENCV_FFMPEG_CAPTURE_OPTIONS goes to the demuxer and is ignored.
 DECODER_THREADS = 1
+# While the stream clock is not known (not enough frames since the open, or since the timestamps stepped, wrapped or
+# were re-set), a frame is DROPPED rather than timed from its arrival: a frame that came seconds late would be taken for
+# one captured 132 ms ago, and in a turn that puts its ray tens of degrees off (a defensive guard: none seen in the
+# payload's own arrivals). Past this long without a clock the
+# stream's timestamps are taken as unusable (a camera that does not tick evenly) and frames keep their arrival times
+# and the wider sigma, counted, as before the clock existed.
+UNSURE_DROP_S = 1.8  # at least: below the camera stage's 2 s stall, and more than the clock's 25 frames at 25 fps
 CAP_PROP_POS_MSEC = 0  # cv2's number: the stream timestamp of the frame last read, on both backends
+
+
+@dataclass
+class _ClockState:
+    """What the reader remembers between frames about how long the stream clock has been unknown."""
+
+    unsure_ns: int
+    unsure_since: int | None = None
+    unusable: bool = False
 
 
 class RtspStalled(TimeoutError):
@@ -562,6 +579,9 @@ class RtspSource:
         self.readers_abandoned = 0  # reader threads close() could not wait for
         self.stream_clock_fallbacks = 0  # frames stamped from their arrival although the stream clock is on
         self.stream_clock_steps = 0  # times the stream's timestamps stepped and the offset was started again
+        self.stream_clock_dropped = 0  # frames dropped while the stream clock was not known (UNSURE_DROP_S)
+        self.stream_clock_late = 0  # frames that arrived 100 ms or more behind their typical arrival, timed true
+        self.stream_clock_unusable = False  # the clock stayed unknown past UNSURE_DROP_S: arrival times are in use
 
     @property
     def stats(self) -> dict[str, int]:
@@ -571,7 +591,10 @@ class RtspSource:
                      "read_failures": self.read_failures, "readers_abandoned": self.readers_abandoned}
             if self.rtsp.stream_clock_sigma_ms is not None:
                 stats |= {"stream_clock_fallbacks": self.stream_clock_fallbacks,
-                          "stream_clock_steps": self.stream_clock_steps}
+                          "stream_clock_steps": self.stream_clock_steps,
+                          "stream_clock_dropped": self.stream_clock_dropped,
+                          "stream_clock_late": self.stream_clock_late,
+                          "stream_clock_unusable": int(self.stream_clock_unusable)}
             return stats
 
     def _scrub(self, error: BaseException) -> str:
@@ -634,10 +657,51 @@ class RtspSource:
                 except Exception as error:
                     log(LOG, logging.WARNING, "camera-close-error", step="release", error=self._scrub(error))
 
+    def _stamp(self, clock: StreamClock, pts_ms: float, arrival: int,
+               state: _ClockState) -> tuple[int | None, int, bool] | None:
+        """(capture time, steps of the clock, late) of a frame by the stream clock, or None to drop it: while the clock
+        is not known (UNSURE_DROP_S) a frame is not timed from its arrival."""
+        before = clock.steps
+        typical = clock.typical_arrival(pts_ms, arrival)
+        steps = clock.steps - before
+        if typical is not None:
+            state.unsure_since, state.unusable = None, False
+            late = clock.late_ms >= LATE_MS
+            if late:
+                self._note_late(clock.late_ms)
+            return typical - self._latency_ns, steps, late
+        state.unsure_since = arrival if state.unsure_since is None else state.unsure_since
+        # Past UNSURE_DROP_S the arrival is used only when the TIMESTAMPS are in doubt (they do not tick evenly): a
+        # clock that is merely not sure yet (a lag in the first seconds keeps the on-time frames too few) goes on
+        # dropping, as a camera with no on-time frames is a camera the stage should reopen.
+        if arrival - state.unsure_since <= state.unsure_ns or clock.grid_run >= clock.min_frames:
+            self._drop_unsure(arrival, steps)
+            return None
+        if not state.unusable:
+            state.unusable = True
+            log(LOG, logging.WARNING, "stream-clock-unusable", url=self.rtsp.safe_url,
+                unsure_s=round(state.unsure_ns / 1e9, 2), action="frames keep their arrival times and the wider sigma")
+        return None, steps, False
+
+    def _note_late(self, late_ms: float) -> None:
+        """A frame that arrived `late_ms` behind its typical arrival, timed by its stream timestamp: logged the first
+        time and every hundredth."""
+        if self.stream_clock_late % 100 == 0:
+            log(LOG, logging.WARNING, "stream-late-frame", late_ms=round(late_ms),
+                counted=self.stream_clock_late + 1)
+
+    def _drop_unsure(self, arrival: int, steps: int) -> None:
+        with self._cond:
+            self.stream_clock_dropped += 1
+            self.decoded += 1
+            self.stream_clock_steps += steps
+            self._last_arrival_ns = arrival  # alive: dropped on purpose, not a stall
+
     def _read_loop(self, cap: Any, session: _RtspSession) -> None:
         expected = (self.cfg.height, self.cfg.width, 3)
         failures = 0
         clock = StreamClock(self.cfg.fps) if self.rtsp.stream_clock_sigma_ms is not None else None  # new for each open
+        state = _ClockState(round(max(UNSURE_DROP_S, MIN_S + 0.4) * 1e9))
         while not session.stop.is_set():
             ok, image = cap.read()
             arrival = self.now_ns()
@@ -656,17 +720,17 @@ class RtspSource:
             if shape != expected or dtype != "uint8":
                 raise ValueError(f"the stream decodes to {shape} {dtype or 'unknown type'}, the configuration says "
                                  f"{expected} uint8 (camera.width, camera.height): refused, not resized")
-            capture: int | None = None
-            steps = 0
+            stamped: tuple[int | None, int, bool] | None = (None, 0, False)
             if clock is not None:
-                before = clock.steps
-                typical = clock.typical_arrival(float(cap.get(CAP_PROP_POS_MSEC)), arrival)
-                steps = clock.steps - before
-                if typical is not None:
-                    capture = typical - self._latency_ns
+                stamped = self._stamp(clock, float(cap.get(CAP_PROP_POS_MSEC)), arrival, state)
+            if stamped is None:
+                continue  # dropped: not timed from the arrival, it may have come seconds after its capture
+            capture, steps, late = stamped
             with self._cond:
                 if self._session is not session:
                     return
+                self.stream_clock_late += late
+                self.stream_clock_unusable = state.unusable
                 if self._slot is not None:
                     self.overwritten += 1
                 self._slot = (image, arrival, capture)
