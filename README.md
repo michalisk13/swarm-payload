@@ -1114,7 +1114,14 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   x 26 px lock), against 0/724, 0/725, 1/741 with structure from 5,000. So **colour only never refuses its own pad and
   admits a few ground boxes and many red pads; structure times colour refuses some real frames and admits fewer.** Which
   to ship is the owner's: set `size_boundary_px: 5000` in the camera file for the second. Telling red pads of one colour
-  apart needs the ground position (backlog C10). Round 5 measured against round 6 on the far lock (2b97c81 against
+  apart needs the ground position (backlog C10). **The measured limit of the pixel gate (2026-12-18
+  flights, flight height from the flight controller's relative altitude, gimbal pitch per session, fx 712.55, flat
+  ground assumed; scratch script `rng.py`, not in the repository):** every red detection was 18 to 68 m away. A red
+  object about 25 m BEHIND the target pad (along the line of sight) appears 87 to 234 px from it (median 234), inside the
+  relock gate of about 190 px in 37 % of detections; beside it the object is at least 262 px away and never inside; in
+  front of it 10 of 2,035 were inside. So today such an object is separated only by that pixel gate, and colour does
+  not stop red. Only one red pad was out per flight, so a second red target pad was never present in the data: its
+  behaviour is not measured. A ground-distance gate is planned (backlog C10), not built. Round 5 measured against round 6 on the far lock (2b97c81 against
   this): the real pad's later frames refused 12/15 against 0/30; turned pad min 0.19, 44/162 refused against 0.81,
   0/162. **Not modelled:** a target pad of another colour (green, blue: untested), a second camera, the Pi's cost (the
   colour path adds no tries). **Bad end** (assumed values, information, not a verdict; scored with the A8 block):
