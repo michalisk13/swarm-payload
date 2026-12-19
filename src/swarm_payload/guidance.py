@@ -34,7 +34,9 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .config import GroundGateConfig
 from .egomotion import EgoResult
+from .groundgate import GroundView, evaluate
 from .model import CaptureBasis, Detection, Frame
 from .reports import CameraModel
 from .track import Attitude, Motion, Track, rotation_shift
@@ -165,6 +167,9 @@ class Observation:
     # when nobody measures it, `h` None when it could not be), and the frame's width in pixels.
     ego: EgoResult | None = None
     frame_width: int = 0
+    # What the ground-distance check needs for this frame (groundgate.py), or why there is none (`ground_why`).
+    ground: GroundView | None = None
+    ground_why: str = ""
 
     @property
     def effective_sigma_us(self) -> int:
@@ -412,6 +417,13 @@ class Session:
         # displacement the camera's own turn caused, so a track is predicted through a turn instead of guessing a
         # speed (track.rotation_shift). Without it the gate only grows with the time unseen.
         self.attitude_at = attitude_at
+        # guidance.ground_gate (groundgate.py): None is OFF, exactly the pixel gate. The view is the frame's, set by
+        # on_frame; `ground_counts` are the totals the status shows.
+        self.ground_cfg: GroundGateConfig | None = None
+        self._ground: GroundView | None = None
+        self._ground_why = ""
+        self.ground_counts: dict[str, int] = {}
+        self._ground_last_fallback = ""
         self._ego_frame = False  # this frame carries a camera-motion measurement (egomotion.py)
         # Identity (appearance.py): a target found again after a silence, or a relock, must look like the one lost
         # (similarity at least this when it was compared) and be of a consistent size (within this ratio).
@@ -633,6 +645,7 @@ class Session:
             self.count("dropped:out-of-order-frame")
             return []
         self._last_frame_ns = obs.capture_mono_ns
+        self._ground, self._ground_why = obs.ground, obs.ground_why
         self.fit.frame(obs, now_ns)
         self._coast(obs)
         self.taken = None
@@ -725,6 +738,8 @@ class Session:
                 continue
             if reacquire and not self._same_object(track, t):
                 continue
+            if reacquire and not self._on_the_ground(track, t, shift):
+                continue
             inside.append((i, d2, t))
         if not inside:
             return None
@@ -739,6 +754,52 @@ class Session:
             return max(inside, key=lambda c: (-2.0 if c[2].similarity is None else c[2].similarity)
                        - DISTANCE_WEIGHT * min(1.0, c[1] / gate2))[0]
         return min(inside, key=lambda c: c[1])[0]
+
+    def _on_the_ground(self, track: Track, t: Target,
+                       shift: Callable[[int], tuple[float, float] | None] | None) -> bool:
+        """The ground-distance evidence (groundgate.py), one more term beside the pixel gate and the appearance: the box
+        is where the target pad should be in metres. Asked of a re-acquisition and a relock only: a track held frame to
+        frame has a tight pixel gate and its own target pad in view, the lookalike 25 m behind is a problem of a lock
+        that was lost. Off (`ground_cfg` None) it is always True. Without what it needs
+        (a fresh height, a depression, a ray below the horizon, the camera's local scale) the pixel gate alone decides
+        and the reason is counted: the check never accepts or refuses on missing data."""
+        cfg = self.ground_cfg
+        if cfg is None:
+            return True
+        view = self._ground
+        why = self._ground_why or "no-view"
+        if view is not None and (t.kx == 0.0 or t.ky == 0.0):
+            view, why = None, "no-scale"
+        if view is None:
+            self._ground_fallback(why)
+            return True
+        verdict = evaluate(track, t, None if shift is None else shift(t.capture_mono_ns), view, cfg)
+        if verdict.why.startswith("unavailable"):
+            self._ground_fallback(verdict.why.split(":", 1)[1])
+            return True
+        if not verdict.ok:
+            self._ground_count(f"ground-refused:{verdict.why}")
+            # One log line per refusal (the link rate-limits notes): what the owner reads from a flight's log.
+            self.note("guidance-ground-refused", {
+                "track": track.id, "why": verdict.why,
+                "metres": None if verdict.metres is None else round(verdict.metres, 1),
+                "chi2": None if verdict.chi2 is None else round(verdict.chi2, 1),
+                "height_m": round(view.height_m, 1), "depression_deg": round(view.depression_deg, 1)})
+            return False
+        self._ground_count("ground-accepted")
+        return True
+
+    def _ground_fallback(self, why: str) -> None:
+        """The check had nothing to go on: the pixel gate alone decided. Counted every time; logged when the reason
+        changes, so a flight's log says why and since when."""
+        self._ground_count(f"ground-gate-unavailable:{why}")
+        if why != self._ground_last_fallback:
+            self._ground_last_fallback = why
+            self.note("guidance-ground-fallback", {"why": why})
+
+    def _ground_count(self, key: str) -> None:
+        self.ground_counts[key] = self.ground_counts.get(key, 0) + 1
+        self.count(key)
 
     def _same_object(self, track: Track, t: Target) -> bool:
         old = track.size[0]
@@ -967,4 +1028,5 @@ class Session:
             "node": {"state": n.state, "gate": n.gate, "reason": n.reason, "rate_hz": n.rate_hz,
                      "accepted": n.accepted, "dropped": dict(n.dropped)},
             "camera_fit": None if self.fit is None else self.fit.as_dict(),
+            "ground_gate": None if self.ground_cfg is None else dict(self.ground_counts),
         }

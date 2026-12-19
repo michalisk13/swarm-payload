@@ -1139,6 +1139,48 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   printed `camera.identity` block under `camera:` in the camera's config and read the table under it (false acceptance
   and recall per lock, the same table as above); 4. `python -m pytest` again. The block's `source` records where it came
   from.
+  **Ground-distance gate (round 7, `guidance.ground_gate`, OFF by default; branch `fix/track-ground-gate`).** Colour and the
+  pixel gate cannot tell a red object 25 m behind the target pad along the line of sight from the target pad (above:
+  inside the relock gate in 37 % of detections). With `ground_gate.enabled: true` a **re-acquisition or relock** (a
+  track unseen for more than the velocity horizon, never the frame-to-frame association of a held track) also asks
+  where the box is on the ground relative to where the carried track says the target pad is: both pixels of the SAME
+  frame are placed on flat ground from the height and the camera's depression (forward = along the line of sight,
+  sideways from the pixel offset times range over f), the difference in metres is tested with a chi-square gate (13.8,
+  2 dof) on a covariance of the pixel noise, the camera-motion measure's carried error (`Track.carry_var`: the filter's
+  velocity and drift terms are NOT used, a target pad does not move on the ground) and the common bias (height, pitch,
+  roll through a numerical Jacobian of the difference), plus a hard ceiling `ceiling_frac` times `spacing_m` (12.5 m of
+  the 25 m site design: it only sizes a ceiling, correctness does not depend on the spacing). Heading is not needed.
+  **Fail closed in the only sense that is safe:** without a fresh height (`height_max_age_s`), a pitch, a ray at least
+  `min_depression_deg` below the horizon, or the local scale, the check says so (`ground-gate-unavailable:<why>`, in
+  the counters and `status().guidance.ground_gate`) and the pixel gate alone decides; it never accepts or refuses on
+  missing data. **Sources** (what the app has): the height is the node's `alt_rel_home_m`, i.e. **height above home,
+  not above ground**, polled by `groundgate.HeightSource` (one pose lookup every `height_poll_s`, at an instant the node
+  can bracket; its own supervised worker "height", own request budget); on sloping ground it is wrong by the slope times
+  the distance from home, and `sigma_height_m` (3, assumed) plus `climb_mps` times the reading's age cover it. The
+  pitch is the gimbal's: in follow mode earth-frame (the read-back when the tilt states one, else the kept pitch);
+  in fpv the camera is fixed to the airframe, the drone's own pitch is unknown and `sigma_pitch_body_deg` (8, assumed)
+  is used. Roll 0 with `sigma_roll_deg` (assumed; the roll's sign convention was not verified). **Switching:** edit
+  `guidance.ground_gate.enabled` and restart the service; off is exactly the pixel gate (`test_off_is_the_pixel_gate_exactly`).
+  **Measured on the real 2026-12-18 flights (drone 1, red detections of the payload logs, FC relative altitude, gimbal
+  follow, fx 712.55, flat ground; replay `rng.py`-style, two of the three flights had usable red detections and height,
+  172 frames sampled, every 10th pad frame, edge boxes included, the gimbal pitch from the status records every 2 s):** the real target pad, carried through a measured camera motion and re-acquired after 1, 3, 8
+  and 15 s: **0 of 172 refused at every gap**, also with the height 3 m wrong either way, the pitch 3 degrees wrong
+  either way, and the carried place 10 or 20 px wrong; a 40 px carried error is refused at 1 s (172 of 172) and
+  accepted from 3 s on (the carried error has grown to the tolerance). A red object injected 25 m BEHIND it: **42 of 172
+  lie inside the 192 px relock ceiling (24 %; the 37 % above counts every detection), all 42 refused at every gap**;
+  10 m behind: 132 of 172 inside the ceiling, refused 132, 119, 78 and 25 of 132 at 1, 3, 8 and 15 s (the gate opens as
+  the carried error grows: `h_sigma_px` 1.5 px per frame is the track's own, conservative assumption); the same counts
+  within 3 objects under the height and pitch errors above (25 m: all refused; 10 m at 8 s: 52 to 55 of 68 and 23 to 26 of
+  64 in the two flights). **Cost:** 0.055 ms median, 0.11 ms p99 per candidate on the laptop (2 cpus); the Pi was not
+  measured; one node pose lookup a second. **What it cannot catch without the heading:** the ground place of an object
+  within the gate's metres of the target pad (about 3 to 5 m at 1 s, 10 m and more after 8 s), a same-colour pad that
+  is nearer than that, a moved target pad (sheet) versus a stranger, and any object whose bearing and range happen to
+  equal the target pad's; and it does not separate several target pads of one colour (that needs their ground
+  positions, north/east, with the heading: backlog C10). **Not measured / assumed:** every sigma (README table of the
+  config), the pitch read-back accuracy, the ground flatness (the sites are not flat), the ego error in flight (the
+  replay carries the track with a perfect camera motion plus the stated errors, not the app's own `EgoMotion` on the
+  flights' pictures: the logs hold boxes, not frames), no second red target pad was ever present in the data, and the
+  pose lag of the height. The calibration tool does not learn the sigmas: there is no ground truth in the recordings.
   `Appearance.similarity(rotation_deg=...)` takes a known rotation (the pose stream, later) and then tries only that and 8
   degrees either side. A template **update** is gated and aligned by the template at the lock (`anchor`), by the best match
   within 15 % of the box (a detector's few pixels of jitter no longer refuse it), so a box that slides off the target pad

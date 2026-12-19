@@ -383,6 +383,35 @@ class GimbalConfig:
 
 
 @dataclass(frozen=True)
+class GroundGateConfig:
+    """`guidance.ground_gate` (groundgate.py): a ground-distance check on top of the pixel gate, for a re-acquisition
+    and an association. OFF by default: off is exactly the pixel gate of before. On, a box is also compared with the
+    followed target pad's predicted place in metres on the ground (along the line of sight from the height and the
+    camera's depression, sideways from the pixel offset), and refused when it is further than the chi-square gate
+    or `ceiling_m`. Without a fresh height, a depression, or a ray that meets the ground the pixel gate alone decides,
+    counted `ground-gate-unavailable:<why>`: it never accepts blindly and never refuses blindly.
+
+    Every sigma is an ASSUMED value (README "Ground-distance gate" says which were measured): the height is the
+    node's height above HOME, not above ground, so on sloping ground it is wrong by the slope times the distance
+    from home. `spacing_m` is the site design's distance between target pads (25 m); it only sizes the ceiling
+    (`ceiling_m` = `ceiling_frac` of it) and correctness does not depend on it."""
+
+    enabled: bool = False
+    chi2: float = 13.8  # two degrees of freedom, 99.9 %
+    spacing_m: float = 25.0
+    ceiling_frac: float = 0.5
+    sigma_height_m: float = 3.0  # assumed: height above home on sloping ground
+    climb_mps: float = 2.0  # assumed: how fast the height may change while the reading ages
+    sigma_pitch_deg: float = 2.0  # assumed: the gimbal's earth-frame pitch (follow), read back or kept
+    sigma_pitch_body_deg: float = 8.0  # assumed: the camera fixed to the airframe (fpv): the drone's own pitch unknown
+    sigma_roll_deg: float = 2.0  # assumed
+    min_depression_deg: float = 8.0  # a ray this near the horizon (or above it) is not placed on the ground
+    height_poll_s: float = 1.0  # one node pose lookup this often (height_source in app.py)
+    height_max_age_s: float = 3.0
+    source: str = "assumed sigmas; replay of drone 1's flights of 2026-12-18 (README Ground-distance gate)"
+
+
+@dataclass(frozen=True)
 class GuidanceConfig:
     """The node's local target stream (guidance.py, guidance_link.py), which a standoff is steered on. Off by
     default. The address and the token are `node.url` and `node.token_file`; every limit is the node's."""
@@ -436,6 +465,7 @@ class GuidanceConfig:
     template_alpha: float = 0.3
     bridge_s: float = 1.0
     bridge_min_similarity: float = 0.6
+    ground_gate: GroundGateConfig = field(default_factory=GroundGateConfig)
 
 
 @dataclass(frozen=True)
@@ -987,6 +1017,27 @@ def gimbal_stabilisation(gimbal: GimbalConfig | None) -> str:
 MAX_GUIDANCE_LABELS = 32  # the stream's bound on hello.labels
 
 
+def _ground_gate(s: _Section) -> GroundGateConfig:
+    d = GroundGateConfig
+    out = GroundGateConfig(
+        enabled=s.flag("enabled", d.enabled),
+        chi2=float(s.num("chi2", d.chi2, 1.0, 100.0)),
+        spacing_m=float(s.num("spacing_m", d.spacing_m, 1.0, 1000.0)),
+        ceiling_frac=float(s.num("ceiling_frac", d.ceiling_frac, 0.05, 2.0)),
+        sigma_height_m=float(s.num("sigma_height_m", d.sigma_height_m, 0.0, 50.0)),
+        climb_mps=float(s.num("climb_mps", d.climb_mps, 0.0, 20.0)),
+        sigma_pitch_deg=float(s.num("sigma_pitch_deg", d.sigma_pitch_deg, 0.0, 30.0)),
+        sigma_pitch_body_deg=float(s.num("sigma_pitch_body_deg", d.sigma_pitch_body_deg, 0.0, 45.0)),
+        sigma_roll_deg=float(s.num("sigma_roll_deg", d.sigma_roll_deg, 0.0, 30.0)),
+        min_depression_deg=float(s.num("min_depression_deg", d.min_depression_deg, 1.0, 60.0)),
+        height_poll_s=float(s.num("height_poll_s", d.height_poll_s, 0.2, 60.0)),
+        height_max_age_s=float(s.num("height_max_age_s", d.height_max_age_s, 0.5, 60.0)),
+        source=s.text("source", d.source)[:300],
+    )
+    s.done()
+    return out
+
+
 def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
     out = GuidanceConfig(
         enabled=s.flag("enabled", False),
@@ -1015,6 +1066,7 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         bridge_min_similarity=float(s.num("bridge_min_similarity", GuidanceConfig.bridge_min_similarity, 0.0, 1.0)),
         confirm_hits=s.num("confirm_hits", GuidanceConfig.confirm_hits, 1, 10, integer=True),
         confirm_window=s.num("confirm_window", GuidanceConfig.confirm_window, 1, 20, integer=True),
+        ground_gate=_ground_gate(s.section("ground_gate")),
     )
     s.done()
     if out.confirm_hits > out.confirm_window:

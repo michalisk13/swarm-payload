@@ -44,6 +44,7 @@ from .detectors import make_detector
 from .filters import Confirmation
 from .framequeue import FrameQueue
 from .gimbal import Airframe, GimbalKeeper, SightingGate
+from .groundgate import HeightSource
 from .guidance_link import GuidanceLink
 from .health import Health, sd_notify, write_status
 from .logs import log
@@ -69,7 +70,7 @@ FPS_WINDOW = 26  # pictures the header's frame rate is averaged over: one second
 # The gimbal's status fields an audit line carries (gimbal.GimbalKeeper.status): its last read-back.
 GIMBAL_AUDIT_KEYS = frozenset({"state", "mode", "pitch_read_deg", "roll_read_deg", "yaw_read_deg", "pitch_measured_deg",
                                "pitch_wanted_deg", "pitch_stated", "read_mono_ns"})
-DAEMON_WORKERS = ("watcher", "gimbal", "guidance", "tilt")
+DAEMON_WORKERS = ("watcher", "gimbal", "guidance", "tilt", "height")
 # The camera stage's counters that tick whenever the stream had to be opened again.
 CAMERA_REOPEN_COUNTERS = ("camera-open-failed", "camera-read-failed", "camera-stall-reopen")
 
@@ -141,6 +142,7 @@ class App:
         sink: SightingSink = self.publisher
         self.gimbal: GimbalKeeper | None = None
         self.tilt: TiltFollower | None = None
+        self.height: HeightSource | None = None  # guidance.ground_gate.enabled
         if cfg.gimbal is not None:
             self.gimbal = GimbalKeeper(cfg.gimbal, self.health, self.stop, now_ns, connect=gimbal_connect,
                                        disturbed=self._camera_reopens,
@@ -165,8 +167,7 @@ class App:
         self.guidance: GuidanceLink | None = None
         if cfg.guidance.enabled:
             self.guidance = GuidanceLink(cfg, self.tokens, self.context, self.health, self.metrics, now_ns, self.gimbal)
-            if self.tilt is not None and self.gimbal is not None:
-                self.guidance.stamp = self.gimbal.stamp
+            self._wire_guidance(self.guidance, now_ns)
             backend = DetectorTap(backend, self.guidance.show, now_ns)  # inside the video's tap: it goes first
         if self.feed is not None:
             backend = DetectorTap(backend, self._show, now_ns)
@@ -238,6 +239,21 @@ class App:
             if close is not None:
                 close()  # on this thread: the device was opened here
 
+    def _wire_guidance(self, guidance: GuidanceLink, now_ns: Callable[[], int]) -> None:
+        """What the guidance link takes from the other parts: the gimbal's stated pitch when its tilt follows, and, with
+        guidance.ground_gate on, the height above home for the ground-distance check (one pose lookup every
+        height_poll_s, at an instant the node can bracket: it answers only for the past, API v2 4.3)."""
+        cfg = self.cfg
+        if self.tilt is not None and self.gimbal is not None:
+            guidance.stamp = self.gimbal.stamp
+        if cfg.guidance.ground_gate.enabled:
+            node = cfg.node
+            api = NodeApi.connect(node.url, self.tokens, node.timeout_s, node.requests_per_s)
+            self.height = HeightSource(cfg.guidance.ground_gate, api.pose_at, now_ns,
+                                       max(0.5, cfg.reports.pose_wait_ms / 1000 + 0.2),
+                                       lambda why: self.health.count(f"ground-gate:height-error:{why}"))
+            guidance.height_at = self.height.height_at
+
     def start(self) -> None:
         workers: dict[str, tuple[Callable[[], Any], Callable[[], None] | None]] = {
             "camera": (self.camera.step, self.camera.close),
@@ -251,6 +267,8 @@ class App:
             workers["guidance"] = (self.guidance.step, self.guidance.close)
         if self.tilt is not None:
             workers["tilt"] = (self.tilt.step, None)
+        if self.height is not None:
+            workers["height"] = (self.height.step, None)
         if self.video is not None:
             self.video.start()
         if self.detection_log is not None:
