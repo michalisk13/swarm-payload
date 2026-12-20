@@ -833,7 +833,8 @@ def test_only_the_gimbal_keeper_and_the_doctor_reach_the_camera_sdk_from_the_ser
     """The service publishes only to the node's loopback API v2 (AGENTS.md). The camera's SDK is reached from
     three places and no other: gimbal.py (the keeper, only with a `gimbal:` section), gimbal_stream.py (the
     attitude stream, only with gimbal.attitude_stream.enabled) and doctor.py (read-only checks), all through
-    siyi.py. The operator tool stays a separate entry that nothing imports."""
+    siyi.py. The operator tools (siyi_cli.py, and gimbal_bench.py, the stream's bench test) stay separate entries
+    that nothing imports."""
     package = Path(siyi.__file__).parent
     importers: dict[str, set[str]] = {}
     for path in sorted(package.glob("*.py")):
@@ -850,5 +851,8 @@ def test_only_the_gimbal_keeper_and_the_doctor_reach_the_camera_sdk_from_the_ser
     assert importers["siyi_pointing"] == {"siyi_cli.py", "gimbal.py"}
     # app.py names SiyiClient only as the type of the keeper's injected connection.
     # gimbal_stream.py: the attitude stream's worker (only with gimbal.attitude_stream.enabled), its own socket.
-    assert importers["siyi"] == {"siyi_cli.py", "siyi_pointing.py", "gimbal.py", "gimbal_stream.py", "doctor.py",
-                                 "app.py"}
+    # gimbal_bench.py: the stream's bench test, an operator tool the service never imports (asserted below).
+    assert importers["siyi"] == {"siyi_cli.py", "siyi_pointing.py", "gimbal.py", "gimbal_stream.py", "gimbal_bench.py",
+                                 "doctor.py", "app.py"}
+    assert not any("gimbal_bench" in path.read_text(encoding="utf-8") for path in package.glob("*.py")
+                   if path.name != "gimbal_bench.py")
