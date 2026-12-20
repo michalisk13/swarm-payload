@@ -711,6 +711,140 @@ def test_the_followed_colour_is_compared_nearest_first_and_a_box_left_over_is_ma
     assert counts == ["appearance-skipped"] * 3 and len(seen) == 1
 
 
+def _raise_once(target: Any, name: str, error: Exception) -> None:
+    """The next call of `target.name` raises `error`; the calls after it are the real ones again."""
+    real = getattr(target, name)
+
+    def once(*args: Any, **kwargs: Any) -> Any:
+        setattr(target, name, real)
+        raise error
+
+    setattr(target, name, once)
+
+
+def _taken_frames(rig: Rig) -> list[int]:
+    """Wraps the worker's `_take`: the returned one-item list counts the frames it has finished, sent or not."""
+    taken, real_take = [0], rig.link._take
+
+    def counted_take(*args: Any) -> None:
+        try:
+            real_take(*args)
+        finally:
+            taken[0] += 1
+
+    rig.link._take = counted_take  # type: ignore[method-assign]
+    return taken
+
+
+def _inject(rig: Rig, session: Any, stage: str, boom: Exception) -> None:
+    """The next frame fails in `stage`, once."""
+    if stage == "stamp":
+        rig.link.stamp = lambda capture_ns: (True, None)
+        _raise_once(rig.link, "stamp", boom)
+    elif stage == "ground":
+        rig.link.cfg = replace(rig.cfg, guidance=replace(rig.cfg.guidance, ground_gate=replace(
+            rig.cfg.guidance.ground_gate, enabled=True)))
+        _raise_once(rig.link, "_ground", boom)
+    elif stage == "session":
+        _raise_once(session, "on_frame", boom)
+    elif stage == "send":
+        real = session.on_frame
+
+        def unencodable(obs: Any, now_ns: int) -> list[dict[str, Any]]:
+            session.on_frame = real
+            return [{**m, "angle_x_rad": float("nan")} for m in real(obs, now_ns)]  # json refuses NaN
+
+        session.on_frame = unencodable
+    else:
+        _raise_once(rig.link, f"_{stage}", boom)
+
+
+@pytest.mark.parametrize("stage", ["bridge", "compare", "stamp", "ground", "session", "send", "learn"])
+def test_a_stage_that_raises_costs_that_one_frame_and_the_lock_goes_on(
+        server: FakeWsServer, rig: Rig, stage: str, caplog: pytest.LogCaptureFixture) -> None:
+    """Review of 2026-12-20: an exception in a frame's work left the link's `step` and reached the app's worker loop,
+    which waits 1 s (doubling to 30 s) before stepping again: seconds of silence under a lock for one bad frame.
+    (This rig's loop has no such handler: before the fix its thread died here.) Now the frame is dropped at the link,
+    nothing of it is sent, the next frame is measured at once under the same lock and track, the connection is the
+    same one, and the fault is counted, logged once with its context, in the status and in readiness."""
+    pytest.importorskip("cv2")
+    conn = open_stream(server, rig)
+    picture = _picture((640, 360))
+    play(conn, acquire())
+    wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
+    rig.show(pad(), image=picture)
+    track = str(conn.next(kind="candidate")["track_id"])
+    play(conn, granted(track, "L1"))
+    wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+    session = rig.link.session
+    assert session is not None
+    taken = _taken_frames(rig)
+
+    def measured() -> dict[str, Any] | None:
+        """One frame through the worker: the measurement it sent, or None when it sent none."""
+        before, sent, done = len(conn.messages("measurement")), rig.counter("sent:measurement"), taken[0]
+        rig.show(pad(), image=picture)
+        wait_for(lambda: taken[0] == done + 1)
+        if rig.counter("sent:measurement") == sent:  # counted by the worker before `_take` returns
+            return None
+        wait_for(lambda: len(conn.messages("measurement")) == before + 1)  # ... and it reaches the node
+        return conn.messages("measurement")[-1]
+
+    first = measured()
+    assert first is not None and first["visible"] and first["seq"] == 1
+    _inject(rig, session, stage, RuntimeError("injected"))
+    with caplog.at_level("ERROR", logger="swarm_payload.guidance"):
+        bad = measured()
+        after = measured()
+    assert rig.thread is not None and rig.thread.is_alive()
+    assert rig.counter(f"frame-error:{stage}") == 1
+    if stage == "learn":
+        assert bad is not None and bad["visible"]  # the frame was through and sent: only the template missed it
+        assert rig.counter("dropped:frame-error") == 0
+    else:
+        assert bad is None and rig.counter("dropped:frame-error") == 1  # silence for the frame, never a wrong word
+    assert after is not None and after["visible"] and after["track_id"] == track and after["lock_id"] == "L1"
+    assert rig.link.session is session and session.lock is not None and rig.counter("connect-attempts") == 1
+    assert not rig.health.has("worker:guidance")
+    assert rig.health.has("guidance:frame-error") and not rig.health.snapshot()["ready"]
+    kind = "ValueError" if stage == "send" else "RuntimeError"
+    assert rig.link.status()["frame_errors"] == {f"{stage}:{kind}": 1}
+    logged = [r for r in caplog.records if r.getMessage() == "guidance-frame-error"]
+    assert len(logged) == 1 and logged[0].exc_info is not None
+    fields = logged[0].fields  # type: ignore[attr-defined]
+    assert fields["stage"] == stage and fields["error"] == kind and fields["lock"] == "L1" and fields["track"] == track
+
+
+def test_a_repeated_frame_error_is_logged_once_counted_each_time_and_readiness_recovers_after_a_clean_window(
+        server: FakeWsServer, rig: Rig, caplog: pytest.LogCaptureFixture) -> None:
+    import swarm_payload.guidance_link as gl  # noqa: PLC0415
+
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    session = rig.link.session
+    assert session is not None
+    taken = _taken_frames(rig)
+
+    def one() -> None:
+        done = taken[0]
+        rig.show(pad())
+        wait_for(lambda: taken[0] == done + 1)
+
+    with caplog.at_level("ERROR", logger="swarm_payload.guidance"):
+        for _ in range(3):
+            _raise_once(session, "on_frame", KeyError("injected"))
+            one()
+    assert rig.counter("frame-error:session") == 3 and rig.link.status()["frame_errors"] == {"session:KeyError": 3}
+    assert sum(1 for r in caplog.records if r.getMessage() == "guidance-frame-error") == 1  # once per kind
+    assert rig.health.has("guidance:frame-error")
+    for _ in range(gl.FIT_WINDOW - 1):
+        one()
+    assert rig.health.has("guidance:frame-error")  # not yet: a whole window of frames must go through
+    one()
+    assert not rig.health.has("guidance:frame-error") and rig.health.snapshot()["ready"]
+    assert rig.link.status()["frame_errors"] == {"session:KeyError": 3}  # the record stays
+
+
 CONFIG_FILE = """
 node: {{url: "{url}", token_file: /nonexistent/token}}
 camera: {{backend: synthetic, camera_id: front, width: 1280, height: 720, fps: 25}}

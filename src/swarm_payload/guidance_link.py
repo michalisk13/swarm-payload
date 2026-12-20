@@ -17,8 +17,15 @@ the connection, the clock, the reconnects and what the service reports about all
   token belongs to as the app, and refuses any client without the `app` scope (403).
 - **Readiness** says why the stream cannot serve: `guidance:<code>` while there is no welcomed session, and
   `guidance:frame-age`, `guidance:capture-sigma`, `guidance:low-rate` when this camera does not meet the
-  limits the node sent; `guidance:ground-gate-no-motion-measure` when `guidance.ground_gate` is on and the
+  limits the node sent; `guidance:frame-error` after a frame whose work raised (below), until FIT_WINDOW frames in
+  a row went through; `guidance:ground-gate-no-motion-measure` when `guidance.ground_gate` is on and the
   camera-motion measure it needs cannot run.
+- **One bad frame costs one frame.** An unexpected exception anywhere in a frame's work (the template, the
+  comparison, the ground view, the session, the encoding) is caught here, where the frame is owned: the frame is
+  dropped, nothing of it is sent, the held tracks are marked un-carried, and the next frame is served as usual. It
+  is counted `frame-error:<stage>`, logged with its traceback once per stage and error type, and shown in the
+  status (`frame_errors`). Before 2026-12-20 it reached the app's worker loop, which waits 1 s (doubling to 30 s)
+  before the next step: seconds of silence under a lock for one bad picture.
 """
 
 from __future__ import annotations
@@ -44,6 +51,7 @@ from .guidance import (
     BACKOFF_FACTOR,
     BACKOFF_INITIAL_S,
     BACKOFF_MAX_S,
+    FIT_WINDOW,
     MAX_MESSAGE_BYTES,
     MS,
     NS,
@@ -83,6 +91,8 @@ MAX_TEMPLATES = 6  # appearance templates kept (the followed track, the lost loc
 FIT_REASONS = ("frame-age", "capture-sigma", "low-rate")
 STARTING = "starting:guidance"
 NO_MOTION_MEASURE = "guidance:ground-gate-no-motion-measure"
+FRAME_ERROR = "guidance:frame-error"
+MAX_FRAME_ERROR_KINDS = 32  # (stage, error type) pairs kept in the status and logged once each; the rest as "other"
 
 Connect = Callable[..., WsConnection]
 
@@ -134,6 +144,11 @@ class GuidanceLink:
         # to say a find is not a detection (backlog C9), so the run is logged here, start and end, and counted.
         self._bridge_run: tuple[int, int] | None = None
         self._bank: dict[str, Any] = {}  # appearance.Appearance by track id, newest last, a few only
+        # A frame's work that raised (`_take`): where the frame was (`_stage`), how many of each kind (replaced whole,
+        # the status reads it from another thread), and the frames in a row served since the last one.
+        self._stage = ""
+        self._frame_errors: dict[str, int] = {}
+        self._clean_frames = 0
         self._appearance_ok = cfg.guidance.appearance
         self._ego: Any = None  # egomotion.EgoMotion, on the worker's thread; None: off or OpenCV missing
         if cfg.guidance.ego_motion or cfg.guidance.appearance:
@@ -277,7 +292,7 @@ class GuidanceLink:
         with self._lock:
             taken, self._slot = self._slot, None
         if taken is not None:
-            self._frame(conn, session, *taken)
+            self._take(conn, session, *taken)
         now = self.now_ns()
         self._send(conn, session.tick(now))
         if now - self._fit_at_ns >= STATUS_EVERY_NS:
@@ -305,19 +320,63 @@ class GuidanceLink:
             log(LOG, logging.INFO, "guidance-welcomed", session=session.session_id, client=session.client_id,
                 node_version=session.node_version, limits=session.fit.limits.as_dict())
 
+    def _take(self, conn: WsConnection, session: Session, frame: Frame, kept: list[Detection], done_ns: int) -> None:
+        """One frame's work, owned here: whatever it raises costs this frame and no more. The connection's own ends
+        (SessionEnd, WsClosed, WsError) are not a frame's fault and go on to `step`."""
+        self._stage = "start"
+        try:
+            self._frame(conn, session, frame, kept, done_ns)
+        except (SessionEnd, WsClosed, WsError):
+            raise
+        except Exception as error:  # the per-frame code is OpenCV, numpy and arithmetic on what a camera sent
+            self._frame_failed(session, frame, error)
+            return
+        if self._frame_errors and self.health.has(FRAME_ERROR):
+            self._clean_frames += 1
+            if self._clean_frames >= FIT_WINDOW:  # the window the camera's fit is judged over (guidance.py)
+                self.health.recover(FRAME_ERROR)
+
+    def _frame_failed(self, session: Session, frame: Frame, error: Exception) -> None:
+        stage, kind = self._stage, type(error).__name__
+        key = f"{stage}:{kind}" if (f"{stage}:{kind}" in self._frame_errors
+                                    or len(self._frame_errors) < MAX_FRAME_ERROR_KINDS) else "other"
+        first = key not in self._frame_errors
+        self._frame_errors = {**self._frame_errors, key: self._frame_errors.get(key, 0) + 1}
+        self._clean_frames = 0
+        self._count(f"frame-error:{stage}")
+        if stage != "learn":
+            # The frame did not get through: nothing of it was sent (silence for one frame, never a wrong word). The
+            # motion measure's chain restarts at the next frame, and the tracks the session holds were not, or not
+            # all, carried through this one: their places are held, not carried (the ground gate has no prior).
+            self._count("dropped:frame-error")
+            self._forget_ego()
+            session.unmeasured_frame()
+        if first:
+            lock = session.lock
+            LOG.error("guidance-frame-error", exc_info=error, extra={"fields": {
+                "stage": stage, "error": kind, "detail": str(error)[:200], "frame": frame.seq,
+                "capture_mono_ns": frame.capture_mono_ns, "lock": None if lock is None else lock.lock_id,
+                "track": None if lock is None else lock.track_id}})
+        self.health.degrade(FRAME_ERROR, f"a frame's {stage} raised {kind} ({sum(self._frame_errors.values())} frames "
+                            f"so far, see the log): each was dropped, not sent")
+
     def _frame(self, conn: WsConnection, session: Session, frame: Frame, kept: list[Detection], done_ns: int) -> None:
         camera = self.context.get()[0]
         if camera is None:  # the declaration went away or no longer agrees with the mount that is fitted
             self._count("dropped:no-camera-model")
             return
+        self._stage = "grey"
         grey, bridged = self._grey(frame), None
         # The camera's motion since the previous frame the session took is measured first, because the template is
         # looked for where the target is *now* (the track's place moved through it), not where it was. A frame
         # dropped below was nevertheless the one it was measured from, so the chain restarts there.
+        self._stage = "motion"
         ego = self._measure_ego(frame, session)
+        self._stage = "bridge"
         if grey is not None:
             kept, bridged = self._bridge(session, frame, grey, kept, ego)
         self._bridge_run_note(session, bridged is not None, frame.capture_mono_ns)
+        self._stage = "observe"
         try:
             obs = observe(frame, kept, camera, self.cfg.reports.subjects, self.cfg.camera.capture_sigma_us)
         except ValueError:
@@ -326,8 +385,10 @@ class GuidanceLink:
             return
         # `obs.frame_width_px` is the frame's own width from here on (`observe` sets it, motion measure or not): every
         # pixel quantity below is in this frame's pixels.
+        self._stage = "compare"
         if grey is not None:
             obs = self._compare(obs, session, grey, bridged, self._bgr(frame))
+        self._stage = "stamp"
         pitch: float | None = None
         if self.stamp is not None:
             publish, pitch = self.stamp(frame.capture_mono_ns)
@@ -339,10 +400,15 @@ class GuidanceLink:
                 obs = replace(obs, camera_pitch_deg=pitch)
         if ego is not None:
             obs = replace(obs, ego=ego)
+        self._stage = "ground"
         if self.cfg.guidance.ground_gate.enabled:
             obs = self._ground(obs, pitch)
         now = self.now_ns()
-        sent = self._send(conn, session.on_frame(obs, now))
+        self._stage = "session"
+        messages = session.on_frame(obs, now)
+        self._stage = "send"
+        sent = self._send(conn, messages)
+        self._stage = "learn"  # from here the frame is through: what it had to say was sent
         if grey is not None:
             self._learn(session, grey, self._bgr(frame))
         if sent:
@@ -632,4 +698,4 @@ class GuidanceLink:
     def status(self) -> dict[str, Any]:
         """From any thread: the worker replaces its snapshot whole, about four times a second."""
         return {"connected": self._open, "attempts": self._attempts, "last_failure": self._last_end,
-                **(self._snapshot or {"state": "disconnected"})}
+                "frame_errors": self._frame_errors, **(self._snapshot or {"state": "disconnected"})}

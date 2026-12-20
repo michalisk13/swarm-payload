@@ -1335,6 +1335,18 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   measurement, counted `dropped:camera-blind:<reason>`. The node then sees silence, which the contract reads as
   "the stream died" (holding `stale` after 500 ms, released `stale-stream` after 3 s), not `visible: false`
   ("looked and saw nothing"). The track coasts meanwhile. `camera_fit.rate_hz` counts usable frames only.
+- **One bad frame costs one frame (fix of 2026-12-20).** An unexpected exception in a frame's work (the template
+  search and comparison, the gimbal's stamp, the ground view, the session, the JSON encoding) is caught at the link,
+  where the frame is owned: the frame is dropped and nothing of it is sent (the node sees one frame of silence, never
+  a wrong measurement), the motion measure's chain restarts, the held tracks are marked un-carried (so the ground
+  gate does not trust a place that frame did not carry), and the next frame is served as usual under the same lock
+  and connection. Counted `guidance:frame-error:<stage>` and `guidance:dropped:frame-error`, logged
+  `guidance-frame-error` with its traceback, stage, frame, lock and track once per stage and error type, kept in the
+  status (`guidance.frame_errors`), and readiness carries `guidance:frame-error` until 50 frames in a row went
+  through (`FIT_WINDOW`, the window the camera's fit is judged over). A failure after the frame was sent (the
+  template's update) drops nothing. Before, such an exception reached the app's worker loop, which waits 1 s,
+  doubling to 30 s, before the next step (`worker:guidance`): seconds of silence under a lock for one bad picture.
+  A fault that repeats on every frame is still a silent stream; readiness and the log say which stage.
 - **Never late.** One slot holds the newest frame; a frame too old at send time, or one the socket does not take
   at once, is dropped and counted, not queued. Detection never waits for the stream.
 - **Limits** (frame age, capture sigma, rates) are taken from the node's `welcome`, with `task_limits.target_servo`
@@ -1343,6 +1355,8 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   numbers, from the first second and without a lock; the log says `guidance-camera-unfit` and the status has
   `guidance.camera_fit`. A frame over the age limit is not sent. One over the sigma limit is sent with its true
   sigma, and the node holds (`capture-uncertain`).
+- **The ground gate without its motion measure** (`guidance.ground_gate` on, OpenCV missing) is readiness
+  `guidance:ground-gate-no-motion-measure` for the whole run.
 - **No stream** is readiness `guidance:<code>` (`unreachable`, `forbidden`, `unknown-camera`, `too-many-streams`,
   `unsupported-version`, `node-restarting`, ...). Reconnect: 0.5 s doubling to 5 s, never sooner than the node's
   `Retry-After`. Nothing survives a reconnect. Counters are `guidance:*`.
