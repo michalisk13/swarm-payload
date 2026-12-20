@@ -22,8 +22,9 @@ While the node declares no dynamic tilt (an older node, or one configured for a 
 for `gimbal.pitch_deg` and to state nothing: the service then behaves as with the switch off. Going from one
 to the other is a move like any other: nothing captured before it is published after it.
 
-This is the only module of the service that talks to the camera's SDK port. It sends gimbal commands to
-the camera and nothing to the flight controller or the node.
+This is the only module of the service that commands the gimbal. One other reaches the camera's SDK port, on a
+socket of its own and only with `gimbal.attitude_stream.enabled`: gimbal_stream.py, which asks for the attitude
+stream and reads it (it sets nothing). Neither sends anything to the flight controller or the node.
 """
 
 from __future__ import annotations

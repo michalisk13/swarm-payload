@@ -155,6 +155,16 @@ gimbal:
   retries: 2
   settle_s: 5                          # the bound on each wait (mode read-back, gimbal still)
   recheck_s: 30                        # 0: only at start and after a stream reopen
+  # The gimbal's own yaw, pitch and roll at each picture's capture time, from its attitude stream (SDK 0x25; README
+  # "Gimbal attitude stream"). OFF by default; SIMULATED ONLY: it has never run on the A8. First the bench test
+  # (python -m swarm_payload.gimbal_bench), then record_only: true for a flight or two, then the bench's settings.
+  # attitude_stream:
+  #   enabled: true
+  #   record_only: true                # true: recorded in the detection log, used by nothing, nothing sent to the node
+  #   rate_hz: 50                      # 2 | 4 | 5 | 10 | 20 | 50 | 100
+  #   latency_ms: 0                    # NOT MEASURED
+  #   yaw_frame: base                  # base | earth: required with record_only: false, from the bench, never guessed
+  #   yaw_positive: right              # right | left: the same
   # The angle against the drone's own tilt (the node's attitude), which catches another controller moving the
   # camera. warn: log, and point it again (3 times at most). enforce: no sightings until it is right.
   # Stays warn until the comparison has been seen right on the drone (README, "Not verified").

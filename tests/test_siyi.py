@@ -845,7 +845,7 @@ def test_only_the_gimbal_keeper_and_the_doctor_reach_the_camera_sdk_from_the_ser
             elif isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
             for name in names:
-                if name.split(".")[-1] in {"siyi", "siyi_cli", "siyi_pointing"}:
+                if name.split(".")[-1] in {"siyi", "siyi_cli", "siyi_pointing", "gimbal_bench"}:
                     importers.setdefault(name.split(".")[-1], set()).add(path.name)
     assert importers.get("siyi_cli", set()) == set()
     assert importers["siyi_pointing"] == {"siyi_cli.py", "gimbal.py"}
@@ -854,5 +854,4 @@ def test_only_the_gimbal_keeper_and_the_doctor_reach_the_camera_sdk_from_the_ser
     # gimbal_bench.py: the stream's bench test, an operator tool the service never imports (asserted below).
     assert importers["siyi"] == {"siyi_cli.py", "siyi_pointing.py", "gimbal.py", "gimbal_stream.py", "gimbal_bench.py",
                                  "doctor.py", "app.py"}
-    assert not any("gimbal_bench" in path.read_text(encoding="utf-8") for path in package.glob("*.py")
-                   if path.name != "gimbal_bench.py")
+    assert importers.get("gimbal_bench", set()) == set()

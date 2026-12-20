@@ -363,8 +363,8 @@ class GimbalAttitudeStreamConfig:
     looked up at each picture's capture time. OFF by default: off, the service never sends 0x25 and behaves as before.
 
     Everything about the real A8 here is from SIYI's SDK document or assumed, NOT measured (the 0x25 stream had never
-    run on the real unit when this was written): the bench test (tools/gimbal_stream_bench.py) decides `yaw_frame`
-    and `yaw_positive`, which is why neither has a default and both are required as soon as the angles are used
+    run on the real unit when this was written): the bench test (`python -m swarm_payload.gimbal_bench`) decides
+    `yaw_frame` and `yaw_positive`, which is why neither has a default and both are required as soon as the angles are used
     (`record_only: false`).
 
     - `record_only` (default true): the stream is recorded (detection log) and shown in the status, and nothing uses

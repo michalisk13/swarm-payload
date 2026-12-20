@@ -70,6 +70,7 @@ flowchart LR
 | `provision.py`, `doctor.py` | for the installer: the addresses the unit must allow, read from the configuration, and the `--video` edit; the read-only checks behind `install.sh status` |
 | `guidance.py`, `guidance_link.py`, `wsclient.py` | the node's local target stream, off by default: the mapping, the one-target association and the protocol (no I/O); the worker with its one slot and reconnects; a minimal WebSocket client on the standard library |
 | `track.py` | one target across frames: a constant-velocity Kalman filter in the image plane, gated nearest neighbour in the Mahalanobis distance ("Guidance stream") |
+| `gimbal_stream.py`, `gimbal_bench.py` | off by default: the gimbal's attitude stream (SDK 0x25) on its own socket, a bounded history and the gimbal's yaw, pitch and roll at each picture's capture time; its bench test (rate, gaps, the yaw's frame and sign, the reporting delay). Simulated only |
 | `siyi.py`, `siyi_cli.py` | the SIYI SDK client (UDP) and the operator tool |
 | `_vendor/swarm_apps_v2.py` | the generated API v2 client, byte for byte from the swarm repo (`VENDORED.md`) |
 
@@ -740,7 +741,9 @@ sudo cat /run/swarm-payload/status.json
 ### Gimbal ownership
 
 With a `gimbal:` section the service owns the gimbal's mode and pitch (`gimbal.py`); without one it never
-talks to the gimbal.
+talks to the gimbal. (With `gimbal.attitude_stream.enabled`, off by default, a second module reads the gimbal's
+attitude stream on a socket of its own and commands nothing:
+[Gimbal attitude stream](#gimbal-attitude-stream-gimbalattitude_stream-off-by-default).)
 
 - **At start** it selects the mode (the camera gives no reply to that command), reads the mode back, waits
   until the gimbal has stopped moving (a mode change recentres it, and an angle sent meanwhile is
@@ -839,6 +842,134 @@ pitch:
 
 Not verified on a gimbal: everything above ran against the tests' scripted camera only. Before a flight: the bench
 list in the node's design note, section 9.
+
+### Gimbal attitude stream (`gimbal.attitude_stream`, off by default)
+
+**Simulated only.** Built 2026-12-20 against the tests' scripted camera; the A8 mini's attitude stream (SDK 0x25)
+had never run on the real unit. Off (the default) the service never sends 0x25 and behaves as before.
+
+What it is for: the gimbal's own yaw, pitch and roll **at each picture's capture time**. Without it the service
+knows the gimbal's attitude only from the keeper's read-backs (at each pointing, then every 5 s at first and every
+`recheck_s`), and in a turn the camera in follow mode trails the nose by several degrees that nobody measures: the
+node models it for sightings (`mount.follow_yaw`) and ignores it for a lock.
+
+```yaml
+gimbal:
+  attitude_stream:
+    enabled: true          # default false: 0x25 is never sent
+    record_only: true      # default true: recorded and shown, used by nothing, nothing sent to the node
+    rate_hz: 50            # 2, 4, 5, 10, 20, 50 or 100 (the SDK document's set; not verified on the unit)
+    latency_ms: 0          # NOT MEASURED. How long after the instant it describes a sample arrives here
+    # yaw_frame: base      # base (against the nose) | earth (the gimbal's own inertial zero).  No default:
+    # yaw_positive: right  # right (clockwise from above) | left.  both REQUIRED with record_only: false,
+    #                        and decided by the bench test below, never by guess
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | the stream's worker (`gimbal_stream.py`): its own thread and UDP socket |
+| `record_only` | `true` | `true`: every picture's angles go to the detection log and the status, nothing else changes. `false`: they are also stated to the node (below); needs `mode: follow`, `yaw_frame` and `yaw_positive` |
+| `rate_hz` | 50 | asked of the camera; what it sends is in the status (`rate_hz`) |
+| `latency_ms` | 0, **not measured** | subtracted from each sample's receipt time. 0 takes a sample to describe the instant it arrived |
+| `yaw_frame`, `yaw_positive` | none | what the SDK's yaw is measured against and which way it grows. Unknown for this unit until the bench test |
+| `stale_after_s` | 1.0 | no sample for this long: stale, asked again |
+| `history_s` | 4.0 | how much is kept (a picture is looked up 0.15-0.4 s after its capture) |
+| `max_gap_ms` | 250 | samples further apart are not interpolated between |
+| `max_extrapolation_ms` | 60 | a capture later than the newest sample by at most this is extrapolated; further, no value |
+| `record_raw` | `true` | every sample also goes to the detection log, one line a second |
+
+**How a picture gets its angles.** Each pushed sample is stamped when its datagram is read (the Pi's monotonic
+clock) less `latency_ms`, and kept in a bounded history. A picture's capture time is the service's usual one (the
+video stream's clock; when that falls back, receipt less the 132 ms, sigma 25 ms, measured with the white flashing
+screen test). The lookup interpolates yaw, pitch and roll between the two samples around the capture time, the
+shorter way round across ±180°; just past the newest sample it extrapolates along the last two (at most
+`max_extrapolation_ms`); across a gap, or further out, it gives nothing. It states `age_ms` (the distance to the
+nearest sample used) and `interpolated` or `extrapolated`. A lookup is a lock and a bisection: it never waits on
+the camera, and the socket is touched only by the stream's own thread.
+
+**Units and signs.** The SDK's int16 tenths of a degree. Pitch is negative down (measured on drone 1, 2026-12-15).
+The recorded values are always the SDK's own. Only what is sent to the node is converted, by `yaw_frame` and
+`yaw_positive`: to the node yaw is always positive to the right (clockwise from above), -180 to 180.
+
+**Supervised.** No sample for `stale_after_s`: the stream is `stale`, lookups find nothing, and everything falls
+back to what it did before the stream existed (the keeper's read-backs are untouched; the node gets no heading and
+uses its model or gate). The request is sent again after 1, 2, 4 ... 30 s for as long as the service runs, and at
+once when the camera's video stream had to be reopened (a power-cycled camera forgets the request). With
+`record_only: false` a stream that has not started or has gone stale is a readiness reason
+(`starting:gimbal-stream`, `gimbal-stream`): the service says it is degraded, and keeps publishing without the
+heading. With `record_only: true` readiness is left alone (nothing depends on a recording); the status and the
+counters say it. At shutdown the camera is asked to stop the stream. Status: `gimbal_stream` (`state`
+starting | streaming | stale, `rate_hz`, `samples`, `gaps`, `requests`, `acks`, `lookups`, `error`).
+
+**What is recorded** (the detection log, whether or not the angles are used): each picture's line (`t: f`) and
+each report's audit line (`t: r`) gain `g`: `[yaw, pitch, roll, age_ms, "i"|"e"]` at that capture time (absent
+when the stream had none); and with `record_raw` one line a second (`t: gs`) with every sample as the camera sent
+it: `mono_ns` of the first, then per sample `[0.1 ms since it, yaw, pitch, roll, yaw rate]` in the SDK's integer
+tenths. Volume, measured in the tests at 50 Hz and 25 pictures a second: 1.1 kB/s of raw samples and 0.75 kB/s of
+per-picture fields, **1.85 kB/s, 6.6 MB an hour**, inside the log's 20 MB files and 1 GB total. The log's own thread
+and bounded queue: a full queue drops lines and counts them, and never holds the stream or the detector.
+
+**What the node gets** (`record_only: false`, and only while the node declares the camera's
+`mount.yaw_source: measured` in `GET /api/v2/self/cameras`): `camera_attitude` in each guidance `measurement` and
+each `bearing_sighting.v1` body: `{yaw_deg, yaw_frame: airframe|earth, pitch_deg, age_ms, quality}`
+(swarm-orchestrator `docs/api/guidance-stream.md` §4.3). A node that does not declare it is sent nothing new, so
+an older node is never given a field it would refuse. The stream's version is unchanged (the owner decides it).
+The same bytes are checked in both repositories (`tests/data/camera_attitude_contract.json`).
+
+**The bench test** (`python -m swarm_payload.gimbal_bench`, on the Pi, the service stopped, the node running,
+the gimbal in follow, the drone level where it can be turned by hand):
+
+```
+/opt/swarm-payload/venv/bin/python -m swarm_payload.gimbal_bench --config /etc/swarm-payload/config.yaml \
+    --out ~/gimbal-bench.json --keep-samples
+```
+
+It asks for the stream on its own socket, reads the flight controller's attitude from the node's pose stream,
+tells you when to keep still and when to turn (15 s still, then right about 90° in 5 s, 6 s still, left, 6 s
+still, for two minutes), asks the camera to stop, and prints one JSON result. It sets no mode and no angle.
+
+| It reports | How | PASS needs (each a named criterion, `--criteria KEY=VALUE`) |
+|---|---|---|
+| `stream`: rate, intervals, gaps | the samples' receipt times | at least 0.8 of the rate asked (`min_rate_fraction`: at 40 Hz samples are 25 ms apart, a quarter of the 100 ms the node believes a heading for); the 99th percentile interval at most 60 ms (`max_p99_interval_ms`: three periods at 50 Hz); at most 2 gaps over 250 ms (`max_long_gaps`, `long_gap_ms`: the service's own `max_gap_ms`) |
+| `still_sigma_deg` | the reported yaw before the first turn | at most 0.3° (`max_still_sigma_deg`; the SDK's step is 0.1°) |
+| `frame.yaw_frame` | the slope of the reported yaw against the FC's heading over the whole run: near 0 = `base` (the yaw comes back to about 0 after each turn), near ±1 = `earth` | under 0.3 or over 0.7 in size (`base_max_slope`, `earth_min_slope`); at least 2 turns each way over 10°/s (`min_turns`, `min_turn_dps`) |
+| `sign.yaw_positive` | `base`: at the start of a turn the camera stays put, so the reported angle changes by minus the airframe's rotation (right) or plus it (left); `earth`: the slope's sign | every start of a turn agreeing, the reported change 0.6-1.3 of the heading's (`min_onset_ratio`, `max_onset_ratio`) |
+| `follow`: largest offset, offset per yaw rate, where it settles | the camera's offset from the nose through the run | settled within 3° of the nose 4 s after a turn (`max_settled_offset_deg`) |
+| `latency.estimated_ms` (`base` only) | the time shift that best lays the reported angle on minus the heading change over the first 5° of each turn (`onset_deg`: under the follow mode's dead zone, about 8°, where the camera has not started to follow) | fit within 0.5° (`max_onset_residual_deg`), the reported change at least 0.9 of the heading's (`min_latency_share`), between -20 and 150 ms, and within 20 ms of the configured `latency_ms` (`max_unset_latency_ms`: 20 ms at 60°/s is 1.2°, twice the 0.6° the node takes for a ray's own error) |
+
+`verdict`: `PASS` (exit 0; `settings` has `yaw_frame`, `yaw_positive`, `latency_ms` to write), `FAIL` (1; `failed`
+names the checks), `INCOMPLETE` (2: no flight-controller attitude, only the stream was judged), exit 3 when the
+camera sent nothing. A `FAIL` on `latency_usable` alone still gives the settings: write the delay and run it again.
+
+*The delay estimate is coarse.* Against simulated gimbals it read -3 to +5 ms off with the follow model fitted on
+drone 1, +20 ms with a re-centring twice as fast, and refused to name one for a gimbal without a dead zone. It
+tells whether `latency_ms: 0` is tenable for a first flight, no more. **To measure `latency_ms` properly later:**
+the same run with the gimbal in **lock** mode (`siyi_cli set-mode lock --pitch -35`, then
+`gimbal_bench --frame base`, the frame known from the follow run): the camera then never follows, every start of a
+turn is clean, and the shift is the delay alone (in simulation within 6 ms; the verdict of that run is not
+meaningful, only `latency`). Only possible when the frame is `base`: an earth-frame yaw does not move when the
+camera holds still. In that case, and as the independent check in either, compare the recorded yaw with the
+camera's heading measured from the picture in a turn (the node's fit of 2026-12-18 did that), which carries the
+video's own 25 ms sigma.
+
+**What is assumed about the real A8 mini until the bench shows it:**
+
+1. The firmware (camera 0.3.7, gimbal 0.4.10 on drone 1) honours 0x25 at all, with the payload `(data type 1,
+   frequency code)` and the codes of the SDK document.
+2. It pushes 0x0D frames at about the rate asked, to the address the request came from, and the keeper's own
+   requests on its own socket still work beside it (a frame pushed to the keeper's socket is passed over there).
+3. Whether the stream survives a video-stream reopen or a camera restart is not known: the service asks again in
+   both cases.
+4. What the yaw is measured against, and which way it grows.
+5. The reporting delay, and the jitter of a receipt stamp taken by a Python thread (a few ms assumed).
+6. That code 0 stops the stream.
+
+**Tested** (`tests/test_gimbal_stream.py`, `tests/test_gimbal_bench.py`): the request's and the pushed frame's bytes
+through the real codec; interpolation, the wrap, gaps, extrapolation bounds, latency, the bounded history; the
+contract's vectors (the node's test reads the same file); the worker against a scripted clock (stale, backoff,
+recovery, reopen, socket fault, garbage, shutdown); the whole service against a scripted camera on real UDP; the log's
+volume and a full queue; the bench's judgement against simulated gimbals of both frames and signs. **Not run on
+the A8, the Pi or a drone.**
 
 ### Drone 1 (the demo drone) and the others
 
@@ -955,7 +1086,9 @@ report's moment:** it is the one of the last pointing or re-check (every `rechec
 line carries `read_mono_ns` (when it was read, the Pi's monotonic clock) and `read_age_ms` (how old it is when the
 line is written); a reader judges the angle's age from them. Every ray the node was given can then be drawn
 again and checked after a flight. Every 10 s it adds the service's status with wall and monotonic time
-together. With the raw recording
+together. With the gimbal's attitude stream running (off by default) the picture and report lines also carry the
+gimbal's attitude **at that capture time** (`g`), and the raw samples are logged once a second (`t: gs`):
+[Gimbal attitude stream](#gimbal-attitude-stream-gimbalattitude_stream-off-by-default). With the raw recording
 this is enough to draw the boxes again after a flight; line the two up by time (`pictures-*.txt`), not by picture number.
 
 - On without any setting where systemd gives the service its state directory; the status has `detection_log`
@@ -1393,7 +1526,8 @@ It finds the code beside itself (also through a symlink; `SWARM_PAYLOAD_SRC` ove
 tool's exit status on.
 
 **Not verified on hardware** (encoded from SIYI's SDK document, exercised only against the tests' fake
-camera): 0x08 centre, 0x25 attitude push stream, 0x21 set stream configuration, 0x82 set IP, and the layout
+camera): 0x08 centre, 0x25 attitude push stream (used by the service only with `gimbal.attitude_stream.enabled`:
+[Gimbal attitude stream](#gimbal-attitude-stream-gimbalattitude_stream-off-by-default)), 0x21 set stream configuration, 0x82 set IP, and the layout
 of a 0x81 reply. So `centre`, `set-stream` and `set-ip` have not run against a camera. The service sets the
 mode and the angle at start when its configuration has a `gimbal:` section
 ([Gimbal ownership](#gimbal-ownership)); that has run against the tests' scripted camera only.
