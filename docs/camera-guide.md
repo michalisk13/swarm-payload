@@ -87,7 +87,7 @@ date and your name in the drone's record (swarm-orchestrator `docs/operations/ca
 | ☐ | 5.9 Tilt follows the height | 5 min | status `tilt` not `held`, no `camera-tilt-mismatch` | node `mount.tilt`; `gimbal.tilt` here |
 | ☐ | 5.10 Airframe in view (legs) | 10 min | no box on the drone's own parts | tape on the leg, or `reports.airframe_mask` |
 | ☐ | 5.11 Report settings | 5 min | values as decided for the drone | `reports` |
-| ☐ | 5.12 Guidance stream and ground gate on | 2 min | no `guidance:*` reason | `guidance.enabled`, `guidance.ground_gate.enabled` |
+| ☐ | 5.12 Guidance stream and ground gate on | 2 min | no `guidance:*` reason | `guidance.enabled`, `guidance.ground_gate` |
 | ☐ | 5.13 Recorder | 5 min | `WAITING` on the ground | `swarm-camera-recorder.service` |
 | ☐ | 5.14 Video to the ground (drone 1 only) | 10 min | picture with boxes on the ground laptop | `video_out` |
 | ☐ | 5.15 Final check and start | 5 min | every line `ok`; `ready: true` | status file |
@@ -614,18 +614,24 @@ settings on a recorded flight first: `python -m swarm_payload.replay --config CO
 standoff fails at once. The ground gate stops the app from taking back the wrong object after it lost its target
 pad.
 
-**Do.** `grep -n -A4 '^guidance:' /etc/swarm-payload/config.yaml`, then read `reasons` in the status file.
+**Do.** `grep -n -A14 '^guidance:' /etc/swarm-payload/config.yaml`, then read `reasons` in the status file.
 
 **Pass.** `guidance.enabled: true`, `guidance.ground_gate.enabled: true` (the template's values; owner,
-2026-12-19), and no `guidance:*` reason. Origin: the app's checks against the node's limits.
+2026-12-19) with `spacing_m: 25` and `ceiling_frac: 0.5` (owner, 2026-12-20), and no `guidance:*` reason. Origin:
+the app's checks against the node's limits.
 
-**Stored in.** `guidance.enabled`, `guidance.ground_gate.enabled`.
+**Stored in.** `guidance.enabled`, `guidance.ground_gate` (`enabled`, `spacing_m`, `ceiling_frac`).
+
+**What the two numbers mean.** A box found again more than 12.5 m on the ground (0.5 x 25 m) from where the
+followed target pad was is not taken as that target pad. 25 m is the field lay-out's distance between target pads,
+stated for this field: **lay the target pads at least 25 m apart, or change `spacing_m` with the owner's yes.** The
+code has no default for it (without the key there is no ceiling).
 
 **If it fails.** `guidance:unknown-camera`: 5.6. `guidance:frame-age`, `guidance:capture-sigma`, `guidance:low-rate`:
 the camera does not meet the node's limits; check 4.1 and 4.2. `guidance:unreachable`, `guidance:forbidden`: the
 node or the token (5.3).
 
-**Honest notes.** Every sigma of the ground gate is *assumed*. Its check was replayed on drone 1's flights of
+**Honest notes.** The ground gate needs `guidance.ego_motion` (on by default). Every sigma of the ground gate is *assumed*. Its check was replayed on drone 1's flights of
 2026-12-18; a lock on a real target pad with the real node has not been proven in flight with this release.
 
 ### 5.13 Recorder
