@@ -1,5 +1,19 @@
 # Front camera integration on Wednesday 2026-12-16: SIYI A8 mini + swarm-payload
 
+> **This is a dated plan (written 2026-12-14), kept for its reasons. It is not the procedure.** To set up or check a
+> drone's forward camera, use [camera-guide.md](camera-guide.md). Where this plan and the guide differ, the guide
+> and the code are right. What changed since it was written (2026-12-20):
+>
+> - **W2:** the gimbal flies **follow at 35 degrees down** (owner, 2026-12-18), not fpv at 40.
+> - **W4:** the delay was measured with the **white flashing screen test** (a screen in the camera's view), not
+>   with a lamp on a GPIO pin: 132 ms, sigma 25, drone 1, 2026-12-16 (guide section 4.2). The plan's name for this
+>   row is replaced below.
+> - **W5:** drone 1's lens was calibrated on 2026-12-16 with swarm-vio's calibration page and its AprilGrid board
+>   (35 views, rms 0.49 px), not with the checkerboard helper of the node's camera-setup document (guide section 5.5).
+> - **W6:** done on drone 1 on 2026-12-17 as the pitch offset on measured floor marks: about 1 degree
+>   (guide section 5.8). No yaw offset was measured.
+> - **W3, W7 to W11, T1 to T4, T6:** no result is recorded in this repository.
+
 Owner, 2026-12-14: swarm-payload adopts the useful features of Marios's app before Wednesday. On Wednesday,
 when the **SIYI A8 mini** arrives, everything is integrated and measured on the bench. Backlog: [backlog.md](backlog.md) C1-C4 here; in swarm-orchestrator (`docs/backlog.md`): B235 (pointer), B197 (the swarm side), B184 (AI video to the C2).
 
@@ -51,7 +65,7 @@ In this order; every number goes into swarm-orchestrator's `docs/operations/came
 | W1 | **Connect** | Ethernet to the Pi. This takes the Pi's only Ethernet port, so check nothing else needs it on the drone (the bench network moves to Wi-Fi). **On the demo drone with the HM30 (§4), connect through a small Ethernet switch instead** (Pi, A8 mini and HM30 air unit on one 192.168.144.x network). Set a static IP, the RTSP URL and the SDK port in the config | The RTSP stream and the SDK both reachable from the Pi; firmware version recorded |
 | W2 | **Fix the camera's settings** | **Zoom at 1×** (zoom changes the intrinsics); a fixed resolution and frame rate (target 1280×720 at 25-30 fps; at least 20 fps for the servo); **gimbal in follow mode**, constant pitch (about 40-45° down, as B197), not FPV. **Changed by the owner, 2026-12-15: fpv mode, 40° down** (the camera fixed to the airframe, which is what the node's fixed mount describes); the service sets and re-checks it (`gimbal:` in `deploy/config.siyi_a8.yaml`) | Settings saved on the camera and in the config |
 | W3 | **Colour stability (T1)** | Through the SIYI's own white-balance and exposure settings (SDK or its app) | Red, blue and yellow target pads keep their colour in sun and shade |
-| W4 | **Delay and jitter** (B197, the LED test) | An LED switched by the Pi in view; measure from the switch to the frame's arrival, 200+ samples | Mean latency and sigma recorded and declared (T5); expected 150-300 ms. **If above 300 ms, stop and report**: it decides whether the SIYI is usable for the servo |
+| W4 | **Delay and jitter** (B197; done as the white flashing screen test, [camera-guide.md](camera-guide.md) 4.2) | Planned: a lamp switched by the Pi in view. Done: a white window on a screen in view. Measure from the switch to the frame's arrival, 200+ samples | Mean latency and sigma recorded and declared (T5); expected 150-300 ms. **If above 300 ms, stop and report**: it decides whether the SIYI is usable for the servo |
 | W5 | **Lens calibration** | swarm-orchestrator `docs/operations/camera-setup.md` §7: OpenCV checkerboard at the fixed resolution and 1× zoom; RMS ≤ 1 px | Intrinsics in the camera declaration |
 | W6 | **Mount and gimbal calibration** | swarm-orchestrator `docs/operations/camera-setup.md` mount check, with the gimbal angles as the pointing source | Pointing offset recorded; residual within tolerance |
 | W7 | **The model on real target pads** | Marios's red, blue and yellow model ([models/MODELS.md](../models/MODELS.md)): folder `models/yolov11n_bedsheets_hailo/` in his v3 (YOLO11n, 640×640, trained 2026-12-03; sha256 prefix c5e4e926766637fd; installed as `targets_rgb_640`, pinned by `hef_sha256` in `deploy/config.targets_rgb_640.yaml`). Not the folders `yolovn11_640_hailo` (one class, "item") or `yolovn11_720_hailo` ("military_tank") on the SIYI's images: target pads at 5, 10, 20 and 40 m, at 0°, 30° and 60° off-axis, in sun and shade | Detection rate and confidence per case. **If confidence drops clearly against Marios's camera, capture data (T6) for a fine-tune** by whoever trained it (Marios); do not fine-tune on the bench |
@@ -109,7 +123,7 @@ host route is the intended answer and is **not verified**.
 | H3 | **Serve** | An RTSP server on the Pi (`mediamtx`, publish from GStreamer or FFmpeg), e.g. `rtsp://192.168.144.50:8554/ai`. Bounded: one frame queue, drop when behind, never block detection | VLC on the laptop plays it; killing the encoder never affects detection |
 | H4 | **Config and off switch** | `video_out: {enabled, url, fps, bitrate_kbps, width}` validated with the rest; **off by default**, on only on the demo drone | Disabled: no process, no CPU cost |
 | H5 | **Ground laptop** | Laptop on the HM30 ground unit's Ethernet with a static `192.168.144.30` (manual §4.2.1); open the RTSP URL in VLC (`--network-caching=100`) or QGroundControl's video settings. Do not run SIYI FPV and QGC at once (manual: shared bandwidth, less range) | Picture on the laptop within about 0.5 s of real time |
-| H6 | **Bench test, Wednesday after W1-W10** | A8 → Pi (Hailo + overlay + encode) → switch → HM30 → laptop; measure the glass-to-glass delay (the LED of W4) and the link's bandwidth with the A8's own stream not opened on the ground (both streams share the link) | Delay and frame rate recorded in `docs/bench-pi.md`; flight config for the demo drone committed |
+| H6 | **Bench test, Wednesday after W1-W10** | A8 → Pi (Hailo + overlay + encode) → switch → HM30 → laptop; measure the glass-to-glass delay (the light of W4) and the link's bandwidth with the A8's own stream not opened on the ground (both streams share the link) | Delay and frame rate recorded in `docs/bench-pi.md`; flight config for the demo drone committed |
 
 **Buy before Wednesday:** the HM30 Fly More combo; a small Ethernet switch with short GH1.25-to-RJ45 or
 plain RJ45 leads to suit the A8 and HM30 cables; the HM30 air unit's power lead from the battery.
