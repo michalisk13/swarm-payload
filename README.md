@@ -650,7 +650,7 @@ sudo deploy/install.sh --camera siyi-a8 --model /path/to/targets_rgb_640    # dr
 | `camera.rtsp` | `rtsp://192.168.144.25:8554/main.264`, TCP, H.265 1280x720 at 25 fps, GStreamer, `latency_ms: 132`, `latency_sigma_ms: 25`, `stream_clock_sigma_ms: 15` (157 measured with the light on 2026-12-16, less about 25 for the monitor) | another camera address, or a new delay measurement |
 | `camera.mount` | pitch -35 (negative is down): **nominal, not calibrated** | after the mount calibration (plan W6); within 5 degrees of `gimbal.pitch_deg` |
 | `gimbal` | `mode: follow`, `pitch_deg: -35` (owner, 2026-12-18; fpv at -40 until 2026-12-20), the SDK at `192.168.144.25:37260` |
-| `guidance` | `enabled: true`, `ground_gate.enabled: true` (round 7; owner, 2026-12-19): a standoff needs the stream | never off on a drone that flies visits | another angle: change it here **and** in `camera.mount` **and** in the node's camera declaration |
+| `guidance` | `enabled: true`, `ground_gate.enabled: true` (round 7; owner, 2026-12-19) with `spacing_m: 25`, `ceiling_frac: 0.5` stated (a 12.5 m ceiling; owner, 2026-12-20): a standoff needs the stream | never off on a drone that flies visits | another angle: change it here **and** in `camera.mount` **and** in the node's camera declaration |
 | `detector.hailo` | `targets_rgb_640/best.hef` and its sha256 | another model |
 | `reports.subjects` | `red`, `blue`, `yellow` to the mission's subject ids | the mission names them differently |
 | `video_out` | **off**; `sink: udp`, `udp_target: 192.168.144.30:5600` | never by hand: `install.sh --video` / `--no-video` |
@@ -1215,14 +1215,20 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   `guidance.ground_gate.enabled` and restart the service; off is exactly the pixel gate (`test_off_is_the_pixel_gate_exactly`).
   **No ceiling unless a spacing is stated (owner, 2026-12-20).** Round 7 also refused any box further than 12.5 m
   from the carried place whatever the covariance said: half of an assumed 25 m between target pads, one site's layout
-  (target pads are laid 35 m apart now, and a mission states no such distance). That number is gone from the code,
-  the configuration and the installed template: `guidance.ground_gate.spacing_m` is optional with no default, and
+  (target pads are laid 35 m apart now, and a mission states no such distance). That number is gone from the code:
+  `guidance.ground_gate.spacing_m` is optional with no default, and
   without it the chi-square test alone decides (`ground-refused:far`; the reason `ground-refused:ceiling` cannot
   occur). A file that states `spacing_m` (1 to 1000 m, what the operator knows of the site) gets the ceiling
   `ceiling_frac` (0.5) times it exactly as before; `ceiling_frac` without `spacing_m` is refused.
   `groundgate.check(..., ceiling_m=None)` takes the ceiling as an argument: the seam for its proper source, the
   mission's own value sent by the node with the acquire (proposed optional field `min_same_colour_separation_m`,
-  absent = no ceiling; **not built**, after Monday, backlog C11). **What it costs, said plainly: the gate is weaker
+  absent = no ceiling; **not built**, after Monday, backlog C11). **Monday's install template states the value on
+  purpose** (`deploy/config.siyi_a8.yaml`: `spacing_m: 25`, `ceiling_frac: 0.5`, owner, 2026-12-20), so the drones
+  fly with the 12.5 m ceiling. What that is: a re-found box more than 12.5 m on the ground from where the followed
+  target pad was is not that target pad (a target pad does not move). It only compares boxes of the followed colour,
+  so other colours' target pads do not matter; it tells the target pad from same-colour look-alikes (a roof, the
+  drone's own leg bands). It is stated for the field lay-out, not assumed by the code, and after Monday the value
+  comes from the mission. **What it costs to state none, said plainly: the gate is weaker
   without the ceiling, and it is nearly nothing at a low height; no other bound was put in its place.** The
   chi-square test opens as the carried error grows (1.5 px a frame), so it delays a far object rather than keeping
   it out, and from 10 m the 3 m of assumed height sigma make it refuse nothing inside the picture. Computed

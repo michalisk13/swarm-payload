@@ -176,11 +176,18 @@ guidance:
   # The ground-distance check for a re-acquisition (round 7): on for every drone with a camera (owner, 2026-12-19);
   # the code's default stays off. It needs the camera-motion measure (guidance.ego_motion, on by default): a frame
   # whose motion was not measured leaves the check without a prior (ground-gate-unavailable:camera-motion-unmeasured)
-  # and the pixel gate decides. No spacing_m is stated (owner, 2026-12-20: no assumed distance between target pads),
-  # so there is no ceiling in metres and the chi-square test alone refuses; state spacing_m only for a site whose
-  # nearest other object of a target pad's colour is known (README "No ceiling unless a spacing is stated").
+  # and the pixel gate decides.
   ground_gate:
     enabled: true
+    # Stated here on purpose (owner, 2026-12-20), with ceiling_frac 0.5: a ceiling of 12.5 m. What it really is: a
+    # re-found box more than 12.5 m on the ground from where the followed target pad was is not that target pad (a
+    # target pad does not move). It only compares boxes of the followed colour, so other colours' target pads do not
+    # matter; it tells the target pad from same-colour look-alikes (a roof, the drone's own leg bands). Stated for the
+    # field lay-out, not assumed by the code (the code's default is no value and no ceiling: the chi-square test
+    # alone, which lets far look-alikes through after a few seconds and nearly everything at 10 m; README "No ceiling
+    # unless a spacing is stated"). After Monday the value comes from the mission.
+    spacing_m: 25
+    ceiling_frac: 0.5
 
 # The picture with the detections drawn on it, sent as MPEG-TS over UDP to one ground station (README "Video
 # out"). OFF here: only drone 1 carries the SIYI HM30. `deploy/install.sh --video IP[:PORT]` turns it on and
