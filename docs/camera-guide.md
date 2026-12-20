@@ -585,7 +585,7 @@ Origin of drone 1's rects: measured on its recordings of 2026-12-18 (87 boxes of
 **Honest notes.** A mask is a position; in follow mode the leg moves with the drone's lean, and a real target pad
 at the border sits in the same place. Drone 1's mask costs real sightings (276 boxes of other things in four
 logs). The node has its own, separate zones (`ray_gate.airframe_zones_px`); drone 1's node zone and this mask
-cover different parts of the picture (open question in swarm-orchestrator `docs/operations/camera-checklist.md`).
+are not the same area (they overlap; open question in swarm-orchestrator `docs/operations/camera-checklist.md`).
 
 ### 5.11 Report settings
 
