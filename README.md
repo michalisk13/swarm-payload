@@ -1777,7 +1777,7 @@ for target detections (see the API gaps in the commit history and the hand-off r
 
 ### 2026-12-11: next steps toward the 6-drone pad demo
 
-The demo (about 2026-12-18, not confirmed): 6 drones, coloured landing pads, two drones per pad; find, classify
+The demo (about 2026-12-18, not confirmed): 6 drones, coloured target pads, two drones per target pad; find, classify
 by colour, lock and hover (scenario A), landing on the pads if the owner keeps it in (B); processed video with
 boxes and LOCKED to the C2. Plan and order for all three repositories: swarm-orchestrator
 `docs/roadmap/demo-landing-pads-plan.md` (branch `docs/status-2026-12-11`), items P1-P7. Nothing below has
