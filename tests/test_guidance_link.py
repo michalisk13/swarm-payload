@@ -711,6 +711,49 @@ def test_the_followed_colour_is_compared_nearest_first_and_a_box_left_over_is_ma
     assert counts == ["appearance-skipped"] * 3 and len(seen) == 1
 
 
+CONFIG_FILE = """
+node: {{url: "{url}", token_file: /nonexistent/token}}
+camera: {{backend: synthetic, camera_id: front, width: 1280, height: 720, fps: 25}}
+detector: {{backend: mock, mock: {{label: red}}}}
+reports: {{subjects: {{red: red}}}}
+status: {{path: null}}
+guidance: {{enabled: true, max_missed_frames: 3, confirm_hits: 1, confirm_window: 1{more}}}
+"""
+
+
+@pytest.mark.parametrize(("more", "similarity", "ratio", "taken"), [
+    ("", 0.45, 2.5, False),  # the defaults: a box 2.67 times narrower is not the target found again
+    (", reacquire_min_similarity: 0.7, size_ratio_max: 4.0", 0.7, 4.0, True),
+])
+def test_the_files_identity_settings_reach_the_session_and_decide_a_re_acquisition(
+        server: FakeWsServer, tmp_path: Path, more: str, similarity: float, ratio: float, taken: bool) -> None:
+    """Review of 2026-12-20: `guidance.reacquire_min_similarity` was read from the file and never given to the
+    session (it kept 0.45 whatever the file said), and the size ratio was no setting at all."""
+    from swarm_payload.config import load  # noqa: PLC0415
+
+    path = tmp_path / "config.yaml"
+    path.write_text(CONFIG_FILE.format(url=server.url, more=more), encoding="utf-8")
+    rig = Rig(server)
+    rig.cfg = rig.link.cfg = load(path)
+    rig.run()
+    try:
+        conn = open_stream(server, rig)
+        assert rig.link.session is not None
+        assert rig.link.session.reacquire_min_similarity == similarity and rig.link.session.size_ratio_max == ratio
+        track = lock(conn, rig)  # an 80 px box
+        rig.show(pad())
+        wait_for(lambda: any(m["visible"] for m in conn.messages("measurement")))
+        time.sleep(0.45)  # past the velocity horizon: the next box is a re-acquisition
+        before = len(conn.messages("measurement"))
+        rig.show(pad(size=30))  # the same place, 2.67 times narrower
+        wait_for(lambda: len(conn.messages("measurement")) == before + 1)
+        m = conn.messages("measurement")[-1]
+        assert m["visible"] is taken and rig.counter("identity-refused:size") == (0 if taken else 1)
+        assert not taken or m["track_id"] == track
+    finally:
+        rig.end()
+
+
 def _two_pads(a: tuple[int, int], b: tuple[int, int] | None) -> Any:
     """`_picture` with the target pad at `a` and, when given, a second red one at `b`."""
     img = _picture(a)

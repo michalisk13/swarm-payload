@@ -66,6 +66,8 @@ GRANT_GRACE_S = 1.0  # a grant can cross our local expiry of its acquire
 NODE_SILENT_S = 5.0  # the node sends guidance_state at 2 Hz: this long without a word, it is gone
 SEND_MARGIN_MS = 2.0  # our clock read to the node's receipt, on loopback
 MAX_TARGETS = 64
+# The Session's defaults for a caller that states none; the service states both from its configuration
+# (guidance.reacquire_min_similarity, guidance.size_ratio_max).
 REACQUIRE_MIN_SIMILARITY = 0.45  # normalised correlation of a box with the lost target's template
 SIZE_RATIO_MAX = 2.5  # a re-acquired box is within this ratio of the old track's width
 EDGE_PX = 2.0  # a box within this of the picture's border is cut off by it (reports.EDGE_PX)

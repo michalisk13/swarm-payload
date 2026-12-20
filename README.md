@@ -1293,8 +1293,10 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   candidates inside the gate the one with the best look and place together is taken (`identity-by-appearance`: the similarity less
   half the way to the gate's edge, so a rival that looks 0.15 better does not outrank the expected one, one that looks 0.75 better does); a target found again after
   more than 0.3 s without a detection, and every relock, needs a similarity of at least 0.45 and a width within 2.5 times
-  the old track's (`identity-refused:appearance`, `identity-refused:size`), so another red object inside the gate
-  does not take the lock; a relock inherits the lost track's template. Where the detector gave nothing for the
+  the old track's (`identity-refused:appearance`, `identity-refused:size`; settings `guidance.reacquire_min_similarity`
+  and `guidance.size_ratio_max`, which reach the session since 2026-12-20: before, the first only gated what the
+  template learnt and the session kept its built-in 0.45, and the second was not a setting), so another red object
+  inside the gate does not take the lock; a relock inherits the lost track's template. Where the detector gave nothing for the
   locked target, the template is searched within 0.75 box sizes of the expected place for at most `bridge_s` (1 s), and a
   find of at least 0.6 is a visible measurement with three times the noise that never feeds the template
   (`bridge-found`; each run is logged `guidance-bridge-start` / `guidance-bridge-end`: the measurement has no field to mark it, backlog C9). A find is not a detection: it does not count as a confirmation hit and does not restart the

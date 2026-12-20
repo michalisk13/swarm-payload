@@ -213,7 +213,8 @@ guidance:
   #                                      Drone 1's zone is NOT agreed yet (open on the orchestrator's fix/ray-gate-and-decision): none is set here.
   ego_motion: true                     # the camera's own motion from the picture carries a track through a turn; ground_gate needs it
   appearance: true                     # identity by a grey template: re-acquisition and the bridge below
-  reacquire_min_similarity: 0.45       # normalised correlation a box needs to be the target found again
+  reacquire_min_similarity: 0.45       # -1..1: the similarity a compared box needs to be the target found again (and to be learnt)
+  size_ratio_max: 2.5                  # 1..100: a re-acquired box's width is within this ratio of the old track's, either way
   template_alpha: 0.3                  # weight of each accepted box in the template
   bridge_s: 1.0                        # the template may carry the lock this long over a missed detection (0: off)
   bridge_min_similarity: 0.6

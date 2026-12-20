@@ -464,10 +464,12 @@ class GuidanceConfig:
     # OpenCV's thread count for the whole process (cv2.setNumThreads): the app shares the Pi with the VIO and the node.
     opencv_threads: int = 1
     # Identity by appearance (appearance.py): a grey template of the followed target, compared with candidates;
-    # a re-acquisition needs `reacquire_min_similarity`; and where the detector gave nothing, the template is
+    # a re-acquisition needs `reacquire_min_similarity` (when the box was compared) and a box whose width is within
+    # `size_ratio_max` times the old track's, either way; and where the detector gave nothing, the template is
     # looked for near the expected place for at most `bridge_s` seconds (0: never).
     appearance: bool = True
     reacquire_min_similarity: float = 0.45
+    size_ratio_max: float = 2.5
     template_alpha: float = 0.3
     bridge_s: float = 1.0
     bridge_min_similarity: float = 0.6
@@ -1069,6 +1071,7 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         appearance=s.flag("appearance", GuidanceConfig.appearance),
         reacquire_min_similarity=float(s.num("reacquire_min_similarity", GuidanceConfig.reacquire_min_similarity,
                                              -1.0, 1.0)),
+        size_ratio_max=float(s.num("size_ratio_max", GuidanceConfig.size_ratio_max, 1.0, 100.0)),
         template_alpha=float(s.num("template_alpha", GuidanceConfig.template_alpha, 0.01, 1.0)),
         bridge_s=float(s.num("bridge_s", GuidanceConfig.bridge_s, 0.0, 5.0)),
         bridge_min_similarity=float(s.num("bridge_min_similarity", GuidanceConfig.bridge_min_similarity, 0.0, 1.0)),

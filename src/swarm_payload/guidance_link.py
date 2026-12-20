@@ -253,7 +253,8 @@ class GuidanceLink:
                                                                     drift_sigma=g.drift_sigma),
                                lost_after_s=g.lost_after_s, relock_gate=g.relock_gate,
                                relock_window_s=g.relock_window_s, confirm=(g.confirm_hits, g.confirm_window),
-                               bridge_s=g.bridge_s)
+                               reacquire_min_similarity=g.reacquire_min_similarity,
+                               size_ratio_max=g.size_ratio_max, bridge_s=g.bridge_s)
         if g.ground_gate.enabled:
             self.session.ground_cfg = g.ground_gate
         try:
