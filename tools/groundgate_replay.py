@@ -101,7 +101,7 @@ class Replay:
         obs = replace(observe(picture, detections, self.model, {"red": "red"}), ground=self.view,
                       ground_why=self.view_why)
         if ego is not None:
-            obs = replace(obs, ego=ego, frame_width=WIDTH)
+            obs = replace(obs, ego=ego)
         for m in s.on_frame(obs, self.now):
             self.sent.append((index, m))
             if m["type"] == "candidate" and s.lock is None:

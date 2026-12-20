@@ -687,7 +687,7 @@ def _compare_rig(subjects: list[str], sleep_s: float = 0.0) -> tuple[Any, Any, A
     boxes = [(100.0 * i, 10.0, 100.0 * i + 50, 60.0) for i in range(len(subjects) - 1)] + [(1000.0, 10.0, 1050.0, 60.0)]
     targets = tuple(SimpleNamespace(box_px=b, subject=sub, similarity=None, visual=False, uncompared=False)
                     for b, sub in zip(boxes, subjects, strict=True))
-    obs = SimpleNamespace(targets=targets, frame_width=1280)
+    obs = SimpleNamespace(targets=targets, frame_width_px=1280)
     session = SimpleNamespace(reference_size_px=lambda w: (50.0, 50.0), reference_subject=lambda: "red",
                               exclude_box=lambda w: (1000.0, 10.0, 1050.0, 60.0))
     me = SimpleNamespace(_reference=lambda s: Ref(), _count=counts.append, _order=gl.GuidanceLink._order,
@@ -709,6 +709,74 @@ def test_the_followed_colour_is_compared_nearest_first_and_a_box_left_over_is_ma
     assert [t.uncompared for t in out.targets] == [False, False, True, True, True, False]  # the other reds: not proven
     assert out.targets[0].similarity is None and not out.targets[0].uncompared  # blue: never compared, nothing owed
     assert counts == ["appearance-skipped"] * 3 and len(seen) == 1
+
+
+def _two_pads(a: tuple[int, int], b: tuple[int, int] | None) -> Any:
+    """`_picture` with the target pad at `a` and, when given, a second red one at `b`."""
+    img = _picture(a)
+    if b is not None:
+        x, y = b
+        img[y - 40:y + 40, x - 40:x + 40] = (30, 30, 220)
+        img[y - 6:y + 6, x - 40:x + 40] = (20, 20, 90)
+        img[y - 40:y + 40, x - 6:x + 6] = (20, 20, 90)
+    return img
+
+
+def test_the_observation_carries_the_frames_width_and_the_nearest_box_is_nearest_in_pixels() -> None:
+    """Review of 2026-12-20: `Observation.frame_width` was set only together with a motion measure and only AFTER the
+    comparison, so `_order` asked for the expected place at a width of 1 (frame widths) and measured the boxes'
+    pixels against it: "nearest first" was "nearest the picture's top-left corner"."""
+    import swarm_payload.guidance as g  # noqa: PLC0415
+    from swarm_payload.guidance import Target, observe  # noqa: PLC0415
+    from swarm_payload.track import Motion, Track  # noqa: PLC0415
+
+    model = CameraModel.from_api(CAMERA)
+    obs = observe(frame(1), [pad(x=905, y=503, confidence=0.9), pad(x=300, y=200, confidence=0.6)], model,
+                  {"red": "red"})
+    assert obs.frame_width_px == 1280  # the frame's own, with no motion measure anywhere
+    first = Target("red", 90, 0, 0.0, 0.0, 0.05, 0.05, 900 / 1280, 500 / 1280, width=80 / 1280, height=80 / 1280)
+    session = SimpleNamespace(reference_subject=lambda: "red", track=Track("trk-1", first, Motion()),
+                              _prior=lambda: None)
+    session.exclude_box = lambda width_px: g.Session.exclude_box(session, width_px)  # type: ignore[arg-type]
+    order = GuidanceLink._order(obs, session)  # type: ignore[arg-type]
+    assert [obs.targets[i].box_px for i in order] == [(865.0, 463.0, 945.0, 543.0), (260.0, 160.0, 340.0, 240.0)]
+    with pytest.raises(ValueError, match="width in pixels"):
+        g.Session.exclude_box(session, 0)  # type: ignore[arg-type]  # a missing width is an error, never a default
+
+
+def test_with_a_second_box_of_its_colour_in_the_picture_the_target_pad_is_still_the_one_compared_and_taken(
+        server: FakeWsServer, rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Through the worker's own `_frame`, with real pictures and the real template. The locked target pad is at
+    (900, 500); a second red box (drone 1's leg band, a red roof) is at (300, 200), nearer the top-left corner. The
+    time budget is spent after the first comparison, as on a loaded Pi, so only "the nearest" box is compared. After
+    0.45 s without a frame the target pad's return is a re-acquisition, which needs identity proven.
+
+    Fails before the fix: the far box was compared as "the nearest", the target pad was left `uncompared` and refused
+    (`identity-refused:uncompared`), and the lock got `visible: false` with its own target pad in full view."""
+    pytest.importorskip("cv2")
+    import swarm_payload.guidance_link as gl  # noqa: PLC0415
+
+    monkeypatch.setattr(gl, "COMPARE_BUDGET_FRAC", 0.0)
+    conn = open_stream(server, rig)
+    play(conn, acquire())
+    wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
+    for _ in range(3):
+        rig.show(pad(x=900, y=500), image=_two_pads((900, 500), None))
+    track = str(conn.next(kind="candidate")["track_id"])
+    play(conn, granted(track, "L1"))
+    wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+    rig.show(pad(x=900, y=500), image=_two_pads((900, 500), None))
+    wait_for(lambda: any(m["visible"] for m in conn.messages("measurement")))
+    time.sleep(0.45)  # past the velocity horizon (0.3 s) without a frame
+    before = len(conn.messages("measurement"))
+    rig.show(pad(x=300, y=200, confidence=0.95), pad(x=900, y=500, confidence=0.6),
+             image=_two_pads((900, 500), (300, 200)))
+    wait_for(lambda: len(conn.messages("measurement")) == before + 1)
+    m = conn.messages("measurement")[-1]
+    assert m["visible"] is True and m["track_id"] == track
+    assert abs(m["angle_x_rad"] - math.atan((900 - 640) / 640)) < 0.01  # the target pad, not the other box
+    assert rig.counter("identity-refused:uncompared") == 0
+    assert rig.counter("appearance-skipped") == 1  # the other box: left over, not proven, and not taken
 
 
 def test_a_cap_marks_the_boxes_beyond_it_not_proven(monkeypatch: pytest.MonkeyPatch) -> None:

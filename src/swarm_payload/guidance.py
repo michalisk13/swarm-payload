@@ -107,6 +107,15 @@ def _number(value: object) -> float | None:
     return float(value)
 
 
+def _pixels_per_frame_width(frame_width_px: int) -> float:
+    """The factor from the tracks' unit (frame widths) to a frame's pixels. A width that is not one is refused, not
+    defaulted: with `obs.frame_width or 1` (before 2026-12-20) the expected place came out in frame widths and was
+    compared with boxes in pixels, so "the box nearest the target" was the one nearest the top-left corner."""
+    if isinstance(frame_width_px, bool) or not isinstance(frame_width_px, int) or frame_width_px <= 0:
+        raise ValueError(f"a frame's width in pixels is a positive integer, not {frame_width_px!r}")
+    return float(frame_width_px)
+
+
 class SessionEnd(Exception):
     """The app ends the connection: `reason` is a fixed code, `detail` is for people."""
 
@@ -164,9 +173,12 @@ class Observation:
     # (guidance_link.py): sent with the measurement, which the node then places with it.
     camera_pitch_deg: float | None = None
     # How the camera moved since the previous frame this session saw, from the picture (egomotion.EgoResult; None
-    # when nobody measures it, `h` None when it could not be), and the frame's width in pixels.
+    # when nobody measures it, `h` None when it could not be).
     ego: EgoResult | None = None
-    frame_width: int = 0
+    # The frame's width in PIXELS: what turns a track's place (frame widths) into the frame's pixels, for the motion
+    # matrix and for every pixel box (`Target.box_px`). `observe` always sets it from the frame itself, with or
+    # without a motion measure; 0 only in an observation built by hand without a picture (nothing is carried then).
+    frame_width_px: int = 0
     # What the ground-distance check needs for this frame (groundgate.py), or why there is none (`ground_why`).
     ground: GroundView | None = None
     ground_why: str = ""
@@ -247,7 +259,7 @@ def observe(frame: Frame, detections: Sequence[Detection], camera: CameraModel, 
                               or d.y_max >= frame.height - EDGE_PX,
                               (d.x_min, d.y_min, d.x_max, d.y_max)))
     sigma = capture_sigma_us if capture_sigma_us is not None else frame.sigma_us
-    return Observation(frame.capture_mono_ns, frame.basis, sigma, tuple(targets))
+    return Observation(frame.capture_mono_ns, frame.basis, sigma, tuple(targets), frame_width_px=frame.width)
 
 
 # ---- the node's limits and whether this camera meets them -------------------------------------------
@@ -674,11 +686,11 @@ class Session:
         """Carry every track this session holds (the followed one, a lost lock's prior) through the camera's own
         motion since the last frame, measured from the picture, whether or not it was detected in this one."""
         self._ego_frame = obs.ego is not None
-        if obs.ego is None or obs.frame_width <= 0:
+        if obs.ego is None or obs.frame_width_px <= 0:
             self.unmeasured_frame()
             return
         for track in self._held():
-            track.coast(obs.capture_mono_ns, obs.ego.h, obs.frame_width)
+            track.coast(obs.capture_mono_ns, obs.ego.h, obs.frame_width_px)
         self.count("ego-measured" if obs.ego.h is not None else "ego-failed")
 
     def _held(self) -> list[Track]:
@@ -697,16 +709,16 @@ class Session:
         for track in self._held():
             track.hold()
 
-    def exclude_box(self, frame_width: int) -> tuple[float, float, float, float] | None:
-        """Where the target is expected, in the frame's pixels: its box is kept out of the camera-motion
-        measurement. The followed track, else the lost lock's."""
+    def exclude_box(self, frame_width_px: int) -> tuple[float, float, float, float] | None:
+        """Where the target is expected, as a box in the frame's PIXELS (x0, y0, x1, y1): kept out of the camera-motion
+        measurement, and the place the boxes of a frame are ordered by. The followed track, else the lost lock's."""
         track = self.track or self._prior()
         if track is None or track.size[0] <= 0:
             return None
+        px = _pixels_per_frame_width(frame_width_px)
         u, v = track.position
         w, h = track.size
-        return ((u - w / 2) * frame_width, (v - h / 2) * frame_width, (u + w / 2) * frame_width,
-                (v + h / 2) * frame_width)
+        return (u - w / 2) * px, (v - h / 2) * px, (u + w / 2) * px, (v + h / 2) * px
 
     def _shift(self, track: Track) -> Callable[[int], tuple[float, float] | None] | None:
         """For a capture time: the image displacement the camera's own turn caused since `track`'s last detection,
@@ -839,12 +851,13 @@ class Session:
         track = self.track or self._prior()
         return None if track is None else track.subject
 
-    def reference_size_px(self, frame_width: int) -> tuple[float, float] | None:
+    def reference_size_px(self, frame_width_px: int) -> tuple[float, float] | None:
         """The followed track's (or the lost lock's) box in pixels, the scale a border-cut box is compared at."""
         track = self.track or self._prior()
         if track is None or track.size[0] <= 0 or track.size[1] <= 0:
             return None
-        return track.size[0] * frame_width, track.size[1] * frame_width
+        px = _pixels_per_frame_width(frame_width_px)
+        return track.size[0] * px, track.size[1] * px
 
     def reference_ids(self) -> list[str]:
         """The track ids whose template the next frame's boxes are compared with, best first."""
@@ -854,7 +867,7 @@ class Session:
                 out += [track.id] + ([track.parent] if track.parent else [])
         return out
 
-    def expected_px(self, frame_width: int, bridge_s: float,
+    def expected_px(self, frame_width_px: int, bridge_s: float,
                     capture_ns: int) -> tuple[str, float, float, float, float] | None:
         """For the locked track that has been unseen for no more than `bridge_s`: (subject, centre x, centre y,
         width, height) in the frame's pixels where the target is expected: the place the template is looked for
@@ -863,9 +876,9 @@ class Session:
         if (self.lock is None or track is None or track.id != self.lock.track_id or track.size[0] <= 0
                 or not 0.0 < track.unseen_s(capture_ns) <= bridge_s):
             return None
+        px = _pixels_per_frame_width(frame_width_px)
         u, v = track.position
-        return (track.subject, u * frame_width, v * frame_width, track.size[0] * frame_width,
-                track.size[1] * frame_width)
+        return track.subject, u * px, v * px, track.size[0] * px, track.size[1] * px
 
     def _prior(self) -> Track | None:
         """The track a new one must follow: the lost lock's, for the lock in force or the acquire in progress, and

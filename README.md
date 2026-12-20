@@ -1118,6 +1118,14 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   nearest is always compared). A box left over is **not proven**: it is marked `uncompared`, counted
   `appearance-skipped`, and never taken on a re-acquisition (`identity-refused:uncompared`; it can be on a later frame);
   this is not the same as a box with no template at all (no OpenCV), which the gate alone decides.
+  **"Nearest" is in the frame's pixels (fix of 2026-12-20).** Until then the expected place was asked for at a frame
+  width of 1 (`Observation.frame_width` was set only with a motion measure, and after the comparison), so the boxes'
+  pixels were measured against a point in frame widths: "nearest first" was "nearest the picture's top-left corner".
+  With a second box of the colour in the picture (drone 1's red leg bands, a roof) and the budget spent, the true
+  target pad could be the one left `uncompared` and refused for that frame, with `visible: false` sent under the lock
+  (`tests/test_guidance_link.py`, through the worker with real pictures: fails before). The observation now always
+  carries the frame's width (`Observation.frame_width_px`, set by `observe`), and a width that is not a positive
+  pixel count is an error, not a default.
   **Identity by box size (round 6, `camera.identity`).** Where grey structure is informative is a property of the camera
   (resolution, optics, compression), so it is a setting, in native pixels of the box (the information it holds), not a
   constant in the code: `size_boundary_px`, `try_penalties`, `veto`, `hue_tolerance` (`config.IdentityConfig`, validated;

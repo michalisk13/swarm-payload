@@ -323,6 +323,8 @@ class GuidanceLink:
             self._count("dropped:unmappable")
             self._forget_ego()
             return
+        # `obs.frame_width_px` is the frame's own width from here on (`observe` sets it, motion measure or not): every
+        # pixel quantity below is in this frame's pixels.
         if grey is not None:
             obs = self._compare(obs, session, grey, bridged, self._bgr(frame))
         pitch: float | None = None
@@ -335,7 +337,7 @@ class GuidanceLink:
             if pitch is not None:
                 obs = replace(obs, camera_pitch_deg=pitch)
         if ego is not None:
-            obs = replace(obs, ego=ego, frame_width=frame.width)
+            obs = replace(obs, ego=ego)
         if self.cfg.guidance.ground_gate.enabled:
             obs = self._ground(obs, pitch)
         now = self.now_ns()
@@ -431,19 +433,20 @@ class GuidanceLink:
     @staticmethod
     def _order(obs: Observation, session: Session) -> list[int]:
         """The indices of the boxes that can be the followed target (its own subject: another colour is never taken
-        for it, so it is never compared), the nearest to where it is expected first."""
+        for it, so it is never compared), the nearest to where it is expected first. Both sides of the distance are
+        in the frame's pixels: `Target.box_px`, and the expected box at the frame's own width (`frame_width_px`)."""
         subject = session.reference_subject()
         boxed = [i for i, t in enumerate(obs.targets) if t.box_px is not None and t.subject == subject]
-        where = session.exclude_box(obs.frame_width or 1)
-        if where is None:
+        expected_px = session.exclude_box(obs.frame_width_px)
+        if expected_px is None:
             return boxed
-        cx, cy = (where[0] + where[2]) / 2, (where[1] + where[3]) / 2
+        cx_px, cy_px = (expected_px[0] + expected_px[2]) / 2, (expected_px[1] + expected_px[3]) / 2
 
-        def far(i: int) -> float:
+        def far_px(i: int) -> float:
             b = obs.targets[i].box_px or (0.0, 0.0, 0.0, 0.0)
-            return abs((b[0] + b[2]) / 2 - cx) + abs((b[1] + b[3]) / 2 - cy)
+            return abs((b[0] + b[2]) / 2 - cx_px) + abs((b[1] + b[3]) / 2 - cy_px)
 
-        return sorted(boxed, key=far)
+        return sorted(boxed, key=far_px)
 
     def _compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None,
                  bgr: Any = None) -> Observation:
@@ -455,7 +458,7 @@ class GuidanceLink:
         re-acquisition) it is NOT proven and is never taken (guidance.Session._same_object), it can be on a later
         frame; it is not the same as a box with no template to compare with, which the gate alone decides."""
         ref = self._reference(session)
-        expected = session.reference_size_px(obs.frame_width or int(self.cfg.camera.width))
+        expected = session.reference_size_px(obs.frame_width_px)
         done: dict[int, float | None] = {}
         late: set[int] = set()
         if ref is not None:

@@ -114,7 +114,7 @@ def see(r: Rig, ground: GroundView | None, why: str, *detections: Any) -> list[d
     obs = observe(frame(age_ms=r.age_ms, now_ns=r.clock(), sigma_us=r.sigma_us), detections, MODEL, SUBJECTS)
     # The camera's motion is measured every frame (here: none), as when the picture has features: the track is
     # carried exactly and its carried error is only the measure's own (track.carry_var).
-    obs = replace(obs, ground=ground, ground_why=why, ego=pan(0.0), frame_width=1280)
+    obs = replace(obs, ground=ground, ground_why=why, ego=pan(0.0), frame_width_px=1280)
     return r._keep(r.s.on_frame(obs, r.clock()))
 
 
@@ -326,7 +326,7 @@ def comes_back(on: bool, dx: float, dy: float, hidden: Any, seconds: float = 20.
         obs = observe(frame(age_ms=r.age_ms, now_ns=r.clock(), sigma_us=r.sigma_us), detections, MODEL, SUBJECTS)
         obs = replace(obs, ground=ground, ground_why=why)
         if ego is not None:
-            obs = replace(obs, ego=ego, frame_width=1280)
+            obs = replace(obs, ego=ego, frame_width_px=1280)
         out = r._keep(r.s.on_frame(obs, r.clock()))
         for m in out:
             if m["type"] == "candidate" and r.s.lock is None:
@@ -411,7 +411,7 @@ def test_one_unmeasured_frame_is_enough_and_the_next_real_detection_restores_the
     def step(*detections: Any, ego: Any = STILL) -> None:
         r.clock.advance(PERIOD_S)
         obs = observe(frame(age_ms=r.age_ms, now_ns=r.clock(), sigma_us=r.sigma_us), detections, MODEL, SUBJECTS)
-        r._keep(r.s.on_frame(replace(obs, ground=v, ground_why="", ego=ego, frame_width=1280), r.clock()))
+        r._keep(r.s.on_frame(replace(obs, ground=v, ground_why="", ego=ego, frame_width_px=1280), r.clock()))
 
     r.lock()
     for _ in range(10):
@@ -441,7 +441,7 @@ def test_a_frame_the_session_drops_out_of_order_leaves_the_place_uncarried() -> 
     r.see(ego=pan(0.0))
     assert r.s.track.carry_measured
     stale = observe(frame(age_ms=500.0, now_ns=r.clock(), sigma_us=500), [], MODEL, SUBJECTS)
-    assert r.s.on_frame(replace(stale, ego=pan(30.0), frame_width=1280), r.clock()) == []
+    assert r.s.on_frame(replace(stale, ego=pan(30.0), frame_width_px=1280), r.clock()) == []
     assert r.counts["dropped:out-of-order-frame"] == 1 and not r.s.track.carry_measured
 
 
