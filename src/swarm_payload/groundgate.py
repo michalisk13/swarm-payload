@@ -14,6 +14,10 @@ What it does and does not need:
   depression below the horizon (the gimbal's earth-frame pitch in follow mode, else the mount with a large sigma)
   and the roll. Without a usable one the answer is "unavailable" and the pixel gate alone decides (fail closed in
   the sense that nothing is accepted on the strength of this check, and nothing refused either).
+- Needs a prior it can trust: the place the track was CARRIED to through the camera's measured motion
+  (egomotion.py). When any frame since the last real detection had no measured motion, the place was only held and
+  the answer is "unavailable:camera-motion-unmeasured" (`evaluate`). `guidance.ground_gate.enabled` without
+  `guidance.ego_motion` is therefore refused when the configuration is read.
 - A bias common to both points (a wrong height or pitch scales the whole picture's ground distances alike) mostly
   cancels in the difference; what is left is propagated through a numerical Jacobian of the difference.
 
@@ -139,7 +143,15 @@ def evaluate(track: Any, t: Any, shift: tuple[float, float] | None, view: Ground
     The variance is the detector's noise plus `track.carry_var`, the camera-motion measure's own error since the last
     real detection, and NOT the filter's velocity and drift terms: a target pad does not move on the ground, so how
     far the pixel gate has opened with the time unseen says nothing about where on the ground it can be. (A subject
-    that moves would need those terms; this check is for target pads.)"""
+    that moves would need those terms; this check is for target pads.)
+
+    The carried place is a prior only while the camera's motion was MEASURED on every frame since the last real
+    detection (`track.carry_measured`). After one frame without a measure the place was held, not moved, and nothing
+    states how far the picture went meanwhile: the check is then unavailable and the pixel gate decides. Refusing
+    instead would repeat on every frame (a refused box never corrects the place) for as long as the track lives,
+    which is longer than the node keeps asking: the true target pad would be withheld for the whole visit."""
+    if not track.carry_measured:
+        return Verdict(True, "unavailable:camera-motion-unmeasured")
     pu, pv, _, _ = track.predicted(t.capture_mono_ns, shift)
     predicted = (t.angle_x_rad + (pu - t.u) * t.kx, t.angle_y_rad + (pv - t.v) * t.ky)
     r = track.motion.meas_sigma * (1.6 if t.edge else 1.0)

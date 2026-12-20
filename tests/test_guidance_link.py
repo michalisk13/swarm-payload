@@ -648,6 +648,29 @@ def test_the_link_sets_opencv_to_the_configured_thread_count(server: FakeWsServe
     assert cv2.getNumThreads() == 1
 
 
+def test_the_ground_gate_without_a_motion_measure_that_can_run_is_a_readiness_reason(
+        server: FakeWsServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The configuration refuses the gate with `ego_motion: false`; what it cannot see is a measure that is asked for
+    and cannot be imported (no OpenCV). The gate then answers `unavailable` every time (tests/test_groundgate.py), and
+    readiness says for the whole run that a configured check is not working."""
+    import sys  # noqa: PLC0415
+
+    monkeypatch.setitem(sys.modules, "swarm_payload.egomotion", None)  # `from .egomotion import ...` raises ImportError
+    cfg = make_config(node={"url": server.url}, guidance={"enabled": True, "ground_gate": {"enabled": True}})
+    health = Health(time.monotonic)
+    link = GuidanceLink(cfg, TokenSource("tok-1", None), NodeContext(), health, Metrics(), time.monotonic_ns)
+    try:
+        assert link._ego is None and health.has("guidance:ground-gate-no-motion-measure")
+        assert health.counters["guidance:ego-motion-unavailable"] == 1
+        plain = Health(time.monotonic)
+        off = make_config(node={"url": server.url}, guidance={"enabled": True})
+        other = GuidanceLink(off, TokenSource("tok-1", None), NodeContext(), plain, Metrics(), time.monotonic_ns)
+        other.close()
+        assert not plain.has("guidance:ground-gate-no-motion-measure")  # only with the gate on
+    finally:
+        link.close()
+
+
 def _compare_rig(subjects: list[str], sleep_s: float = 0.0) -> tuple[Any, Any, Any, list[str], list[Any]]:
     """A link's `_compare` over boxes of the given subjects (detector order), the followed one at x 1000."""
     import swarm_payload.guidance_link as gl  # noqa: PLC0415
@@ -664,7 +687,7 @@ def _compare_rig(subjects: list[str], sleep_s: float = 0.0) -> tuple[Any, Any, A
     boxes = [(100.0 * i, 10.0, 100.0 * i + 50, 60.0) for i in range(len(subjects) - 1)] + [(1000.0, 10.0, 1050.0, 60.0)]
     targets = tuple(SimpleNamespace(box_px=b, subject=sub, similarity=None, visual=False, uncompared=False)
                     for b, sub in zip(boxes, subjects, strict=True))
-    obs = SimpleNamespace(targets=targets, frame_width=1280)
+    obs = SimpleNamespace(targets=targets, frame_width_px=1280)
     session = SimpleNamespace(reference_size_px=lambda w: (50.0, 50.0), reference_subject=lambda: "red",
                               exclude_box=lambda w: (1000.0, 10.0, 1050.0, 60.0))
     me = SimpleNamespace(_reference=lambda s: Ref(), _count=counts.append, _order=gl.GuidanceLink._order,
@@ -686,6 +709,251 @@ def test_the_followed_colour_is_compared_nearest_first_and_a_box_left_over_is_ma
     assert [t.uncompared for t in out.targets] == [False, False, True, True, True, False]  # the other reds: not proven
     assert out.targets[0].similarity is None and not out.targets[0].uncompared  # blue: never compared, nothing owed
     assert counts == ["appearance-skipped"] * 3 and len(seen) == 1
+
+
+def _raise_once(target: Any, name: str, error: Exception) -> None:
+    """The next call of `target.name` raises `error`; the calls after it are the real ones again."""
+    real = getattr(target, name)
+
+    def once(*args: Any, **kwargs: Any) -> Any:
+        setattr(target, name, real)
+        raise error
+
+    setattr(target, name, once)
+
+
+def _taken_frames(rig: Rig) -> list[int]:
+    """Wraps the worker's `_take`: the returned one-item list counts the frames it has finished, sent or not."""
+    taken, real_take = [0], rig.link._take
+
+    def counted_take(*args: Any) -> None:
+        try:
+            real_take(*args)
+        finally:
+            taken[0] += 1
+
+    rig.link._take = counted_take  # type: ignore[method-assign]
+    return taken
+
+
+def _inject(rig: Rig, session: Any, stage: str, boom: Exception) -> None:
+    """The next frame fails in `stage`, once."""
+    if stage == "stamp":
+        rig.link.stamp = lambda capture_ns: (True, None)
+        _raise_once(rig.link, "stamp", boom)
+    elif stage == "ground":
+        rig.link.cfg = replace(rig.cfg, guidance=replace(rig.cfg.guidance, ground_gate=replace(
+            rig.cfg.guidance.ground_gate, enabled=True)))
+        _raise_once(rig.link, "_ground", boom)
+    elif stage == "session":
+        _raise_once(session, "on_frame", boom)
+    elif stage == "send":
+        real = session.on_frame
+
+        def unencodable(obs: Any, now_ns: int) -> list[dict[str, Any]]:
+            session.on_frame = real
+            return [{**m, "angle_x_rad": float("nan")} for m in real(obs, now_ns)]  # json refuses NaN
+
+        session.on_frame = unencodable
+    else:
+        _raise_once(rig.link, f"_{stage}", boom)
+
+
+@pytest.mark.parametrize("stage", ["bridge", "compare", "stamp", "ground", "session", "send", "learn"])
+def test_a_stage_that_raises_costs_that_one_frame_and_the_lock_goes_on(
+        server: FakeWsServer, rig: Rig, stage: str, caplog: pytest.LogCaptureFixture) -> None:
+    """Review of 2026-12-20: an exception in a frame's work left the link's `step` and reached the app's worker loop,
+    which waits 1 s (doubling to 30 s) before stepping again: seconds of silence under a lock for one bad frame.
+    (This rig's loop has no such handler: before the fix its thread died here.) Now the frame is dropped at the link,
+    nothing of it is sent, the next frame is measured at once under the same lock and track, the connection is the
+    same one, and the fault is counted, logged once with its context, in the status and in readiness."""
+    pytest.importorskip("cv2")
+    conn = open_stream(server, rig)
+    picture = _picture((640, 360))
+    play(conn, acquire())
+    wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
+    rig.show(pad(), image=picture)
+    track = str(conn.next(kind="candidate")["track_id"])
+    play(conn, granted(track, "L1"))
+    wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+    session = rig.link.session
+    assert session is not None
+    taken = _taken_frames(rig)
+
+    def measured() -> dict[str, Any] | None:
+        """One frame through the worker: the measurement it sent, or None when it sent none."""
+        before, sent, done = len(conn.messages("measurement")), rig.counter("sent:measurement"), taken[0]
+        rig.show(pad(), image=picture)
+        wait_for(lambda: taken[0] == done + 1)
+        if rig.counter("sent:measurement") == sent:  # counted by the worker before `_take` returns
+            return None
+        wait_for(lambda: len(conn.messages("measurement")) == before + 1)  # ... and it reaches the node
+        return conn.messages("measurement")[-1]
+
+    first = measured()
+    assert first is not None and first["visible"] and first["seq"] == 1
+    _inject(rig, session, stage, RuntimeError("injected"))
+    with caplog.at_level("ERROR", logger="swarm_payload.guidance"):
+        bad = measured()
+        after = measured()
+    assert rig.thread is not None and rig.thread.is_alive()
+    assert rig.counter(f"frame-error:{stage}") == 1
+    if stage == "learn":
+        assert bad is not None and bad["visible"]  # the frame was through and sent: only the template missed it
+        assert rig.counter("dropped:frame-error") == 0
+    else:
+        assert bad is None and rig.counter("dropped:frame-error") == 1  # silence for the frame, never a wrong word
+    assert after is not None and after["visible"] and after["track_id"] == track and after["lock_id"] == "L1"
+    assert rig.link.session is session and session.lock is not None and rig.counter("connect-attempts") == 1
+    assert not rig.health.has("worker:guidance")
+    assert rig.health.has("guidance:frame-error") and not rig.health.snapshot()["ready"]
+    kind = "ValueError" if stage == "send" else "RuntimeError"
+    assert rig.link.status()["frame_errors"] == {f"{stage}:{kind}": 1}
+    logged = [r for r in caplog.records if r.getMessage() == "guidance-frame-error"]
+    assert len(logged) == 1 and logged[0].exc_info is not None
+    fields = logged[0].fields  # type: ignore[attr-defined]
+    assert fields["stage"] == stage and fields["error"] == kind and fields["lock"] == "L1" and fields["track"] == track
+
+
+def test_a_repeated_frame_error_is_logged_once_counted_each_time_and_readiness_recovers_after_a_clean_window(
+        server: FakeWsServer, rig: Rig, caplog: pytest.LogCaptureFixture) -> None:
+    import swarm_payload.guidance_link as gl  # noqa: PLC0415
+
+    conn = open_stream(server, rig)
+    lock(conn, rig)
+    session = rig.link.session
+    assert session is not None
+    taken = _taken_frames(rig)
+
+    def one() -> None:
+        done = taken[0]
+        rig.show(pad())
+        wait_for(lambda: taken[0] == done + 1)
+
+    with caplog.at_level("ERROR", logger="swarm_payload.guidance"):
+        for _ in range(3):
+            _raise_once(session, "on_frame", KeyError("injected"))
+            one()
+    assert rig.counter("frame-error:session") == 3 and rig.link.status()["frame_errors"] == {"session:KeyError": 3}
+    assert sum(1 for r in caplog.records if r.getMessage() == "guidance-frame-error") == 1  # once per kind
+    assert rig.health.has("guidance:frame-error")
+    for _ in range(gl.FIT_WINDOW - 1):
+        one()
+    assert rig.health.has("guidance:frame-error")  # not yet: a whole window of frames must go through
+    one()
+    assert not rig.health.has("guidance:frame-error") and rig.health.snapshot()["ready"]
+    assert rig.link.status()["frame_errors"] == {"session:KeyError": 3}  # the record stays
+
+
+CONFIG_FILE = """
+node: {{url: "{url}", token_file: /nonexistent/token}}
+camera: {{backend: synthetic, camera_id: front, width: 1280, height: 720, fps: 25}}
+detector: {{backend: mock, mock: {{label: red}}}}
+reports: {{subjects: {{red: red}}}}
+status: {{path: null}}
+guidance: {{enabled: true, max_missed_frames: 3, confirm_hits: 1, confirm_window: 1{more}}}
+"""
+
+
+@pytest.mark.parametrize(("more", "similarity", "ratio", "taken"), [
+    ("", 0.45, 2.5, False),  # the defaults: a box 2.67 times narrower is not the target found again
+    (", reacquire_min_similarity: 0.7, size_ratio_max: 4.0", 0.7, 4.0, True),
+])
+def test_the_files_identity_settings_reach_the_session_and_decide_a_re_acquisition(
+        server: FakeWsServer, tmp_path: Path, more: str, similarity: float, ratio: float, taken: bool) -> None:
+    """Review of 2026-12-20: `guidance.reacquire_min_similarity` was read from the file and never given to the
+    session (it kept 0.45 whatever the file said), and the size ratio was no setting at all."""
+    from swarm_payload.config import load  # noqa: PLC0415
+
+    path = tmp_path / "config.yaml"
+    path.write_text(CONFIG_FILE.format(url=server.url, more=more), encoding="utf-8")
+    rig = Rig(server)
+    rig.cfg = rig.link.cfg = load(path)
+    rig.run()
+    try:
+        conn = open_stream(server, rig)
+        assert rig.link.session is not None
+        assert rig.link.session.reacquire_min_similarity == similarity and rig.link.session.size_ratio_max == ratio
+        track = lock(conn, rig)  # an 80 px box
+        rig.show(pad())
+        wait_for(lambda: any(m["visible"] for m in conn.messages("measurement")))
+        time.sleep(0.45)  # past the velocity horizon: the next box is a re-acquisition
+        before = len(conn.messages("measurement"))
+        rig.show(pad(size=30))  # the same place, 2.67 times narrower
+        wait_for(lambda: len(conn.messages("measurement")) == before + 1)
+        m = conn.messages("measurement")[-1]
+        assert m["visible"] is taken and rig.counter("identity-refused:size") == (0 if taken else 1)
+        assert not taken or m["track_id"] == track
+    finally:
+        rig.end()
+
+
+def _two_target_pads(a: tuple[int, int], b: tuple[int, int] | None) -> Any:
+    """`_picture` with the target pad at `a` and, when given, a second red one at `b`."""
+    img = _picture(a)
+    if b is not None:
+        x, y = b
+        img[y - 40:y + 40, x - 40:x + 40] = (30, 30, 220)
+        img[y - 6:y + 6, x - 40:x + 40] = (20, 20, 90)
+        img[y - 40:y + 40, x - 6:x + 6] = (20, 20, 90)
+    return img
+
+
+def test_the_observation_carries_the_frames_width_and_the_nearest_box_is_nearest_in_pixels() -> None:
+    """Review of 2026-12-20: `Observation.frame_width` was set only together with a motion measure and only AFTER the
+    comparison, so `_order` asked for the expected place at a width of 1 (frame widths) and measured the boxes'
+    pixels against it: "nearest first" was "nearest the picture's top-left corner"."""
+    import swarm_payload.guidance as g  # noqa: PLC0415
+    from swarm_payload.guidance import Target, observe  # noqa: PLC0415
+    from swarm_payload.track import Motion, Track  # noqa: PLC0415
+
+    model = CameraModel.from_api(CAMERA)
+    obs = observe(frame(1), [pad(x=905, y=503, confidence=0.9), pad(x=300, y=200, confidence=0.6)], model,
+                  {"red": "red"})
+    assert obs.frame_width_px == 1280  # the frame's own, with no motion measure anywhere
+    first = Target("red", 90, 0, 0.0, 0.0, 0.05, 0.05, 900 / 1280, 500 / 1280, width=80 / 1280, height=80 / 1280)
+    session = SimpleNamespace(reference_subject=lambda: "red", track=Track("trk-1", first, Motion()),
+                              _prior=lambda: None)
+    session.exclude_box = lambda width_px: g.Session.exclude_box(session, width_px)  # type: ignore[arg-type]
+    order = GuidanceLink._order(obs, session)  # type: ignore[arg-type]
+    assert [obs.targets[i].box_px for i in order] == [(865.0, 463.0, 945.0, 543.0), (260.0, 160.0, 340.0, 240.0)]
+    with pytest.raises(ValueError, match="width in pixels"):
+        g.Session.exclude_box(session, 0)  # type: ignore[arg-type]  # a missing width is an error, never a default
+
+
+def test_with_a_second_box_of_its_colour_in_the_picture_the_target_pad_is_still_the_one_compared_and_taken(
+        server: FakeWsServer, rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Through the worker's own `_frame`, with real pictures and the real template. The locked target pad is at
+    (900, 500); a second red box (drone 1's leg band, a red roof) is at (300, 200), nearer the top-left corner. The
+    time budget is spent after the first comparison, as on a loaded Pi, so only "the nearest" box is compared. After
+    0.45 s without a frame the target pad's return is a re-acquisition, which needs identity proven.
+
+    Fails before the fix: the far box was compared as "the nearest", the target pad was left `uncompared` and refused
+    (`identity-refused:uncompared`), and the lock got `visible: false` with its own target pad in full view."""
+    pytest.importorskip("cv2")
+    import swarm_payload.guidance_link as gl  # noqa: PLC0415
+
+    monkeypatch.setattr(gl, "COMPARE_BUDGET_FRAC", 0.0)
+    conn = open_stream(server, rig)
+    play(conn, acquire())
+    wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
+    for _ in range(3):
+        rig.show(pad(x=900, y=500), image=_two_target_pads((900, 500), None))
+    track = str(conn.next(kind="candidate")["track_id"])
+    play(conn, granted(track, "L1"))
+    wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+    rig.show(pad(x=900, y=500), image=_two_target_pads((900, 500), None))
+    wait_for(lambda: any(m["visible"] for m in conn.messages("measurement")))
+    time.sleep(0.45)  # past the velocity horizon (0.3 s) without a frame
+    before = len(conn.messages("measurement"))
+    rig.show(pad(x=300, y=200, confidence=0.95), pad(x=900, y=500, confidence=0.6),
+             image=_two_target_pads((900, 500), (300, 200)))
+    wait_for(lambda: len(conn.messages("measurement")) == before + 1)
+    m = conn.messages("measurement")[-1]
+    assert m["visible"] is True and m["track_id"] == track
+    assert abs(m["angle_x_rad"] - math.atan((900 - 640) / 640)) < 0.01  # the target pad, not the other box
+    assert rig.counter("identity-refused:uncompared") == 0
+    assert rig.counter("appearance-skipped") == 1  # the other box: left over, not proven, and not taken
 
 
 def test_a_cap_marks_the_boxes_beyond_it_not_proven(monkeypatch: pytest.MonkeyPatch) -> None:

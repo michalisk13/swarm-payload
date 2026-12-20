@@ -388,13 +388,17 @@ class GroundGateConfig:
     and an association. OFF by default: off is exactly the pixel gate of before. On, a box is also compared with the
     followed target pad's predicted place in metres on the ground (along the line of sight from the height and the
     camera's depression, sideways from the pixel offset), and refused when it is further than the chi-square gate
-    or `ceiling_m`. Without a fresh height, a depression, or a ray that meets the ground the pixel gate alone decides,
-    counted `ground-gate-unavailable:<why>`: it never accepts blindly and never refuses blindly.
+    or the ceiling (`ceiling_frac` times `spacing_m` metres; there is no setting for the product). Without a fresh
+    height, a depression, a ray that meets the ground, or a place carried through a camera motion that was measured
+    on every frame since the last detection (`guidance.ego_motion`, which this option needs: the pair
+    `ground_gate.enabled: true`, `ego_motion: false` is refused) the pixel gate alone decides, counted
+    `ground-gate-unavailable:<why>`: it never accepts blindly and never refuses blindly.
 
     Every sigma is an ASSUMED value (README "Ground-distance gate" says which were measured): the height is the
     node's height above HOME, not above ground, so on sloping ground it is wrong by the slope times the distance
-    from home. `spacing_m` is the site design's distance between target pads (25 m); it only sizes the ceiling
-    (`ceiling_m` = `ceiling_frac` of it) and correctness does not depend on it."""
+    from home. `spacing_m` is an ASSUMED site number (25 m between target pads at the 2026-12-18 site; missions do not
+    state one); it only sizes the ceiling (`ceiling_frac` of it, 12.5 m), which refuses whatever the covariance
+    says."""
 
     enabled: bool = False
     chi2: float = 13.8  # two degrees of freedom, 99.9 %
@@ -460,10 +464,12 @@ class GuidanceConfig:
     # OpenCV's thread count for the whole process (cv2.setNumThreads): the app shares the Pi with the VIO and the node.
     opencv_threads: int = 1
     # Identity by appearance (appearance.py): a grey template of the followed target, compared with candidates;
-    # a re-acquisition needs `reacquire_min_similarity`; and where the detector gave nothing, the template is
+    # a re-acquisition needs `reacquire_min_similarity` (when the box was compared) and a box whose width is within
+    # `size_ratio_max` times the old track's, either way; and where the detector gave nothing, the template is
     # looked for near the expected place for at most `bridge_s` seconds (0: never).
     appearance: bool = True
     reacquire_min_similarity: float = 0.45
+    size_ratio_max: float = 2.5
     template_alpha: float = 0.3
     bridge_s: float = 1.0
     bridge_min_similarity: float = 0.6
@@ -1065,6 +1071,7 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         appearance=s.flag("appearance", GuidanceConfig.appearance),
         reacquire_min_similarity=float(s.num("reacquire_min_similarity", GuidanceConfig.reacquire_min_similarity,
                                              -1.0, 1.0)),
+        size_ratio_max=float(s.num("size_ratio_max", GuidanceConfig.size_ratio_max, 1.0, 100.0)),
         template_alpha=float(s.num("template_alpha", GuidanceConfig.template_alpha, 0.01, 1.0)),
         bridge_s=float(s.num("bridge_s", GuidanceConfig.bridge_s, 0.0, 5.0)),
         bridge_min_similarity=float(s.num("bridge_min_similarity", GuidanceConfig.bridge_min_similarity, 0.0, 1.0)),
@@ -1079,6 +1086,12 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
     if out.enabled and len(set(reports.subjects.values())) > MAX_GUIDANCE_LABELS:
         raise ConfigError(f"{s.where}.enabled: the stream takes at most {MAX_GUIDANCE_LABELS} different subjects "
                           "(reports.subjects)")
+    if out.ground_gate.enabled and not out.ego_motion:
+        # A dependent option, refused like `gimbal.tilt.dynamic` without follow: the ground check judges a box against
+        # the place the measured camera motion carried the track to; with the measure off it has no prior and could
+        # only ever answer "unavailable" (before 2026-12-20 it refused the true target pad instead).
+        raise ConfigError(f"{s.where}.ground_gate.enabled: needs {s.where}.ego_motion (the ground check compares a box "
+                          "with the place the camera's measured motion carried the target pad to)")
     return out
 
 

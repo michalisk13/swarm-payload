@@ -55,7 +55,7 @@ class Rig:
         f = frame(age_ms=self.age_ms, now_ns=self.clock(), sigma_us=self.sigma_us)
         obs = observe(f, detections, MODEL, SUBJECTS)
         if ego is not None:
-            obs = replace(obs, ego=ego, frame_width=1280)
+            obs = replace(obs, ego=ego, frame_width_px=1280)
         return self._keep(self.s.on_frame(obs, self.clock()))
 
     def tick(self) -> list[dict[str, Any]]:

@@ -174,7 +174,9 @@ gimbal:
 guidance:
   enabled: true
   # The ground-distance check for a re-acquisition (round 7): on for every drone with a camera (owner, 2026-12-19);
-  # the code's default stays off.
+  # the code's default stays off. It needs the camera-motion measure (guidance.ego_motion, on by default): a frame
+  # whose motion was not measured leaves the check without a prior (ground-gate-unavailable:camera-motion-unmeasured)
+  # and the pixel gate decides.
   ground_gate:
     enabled: true
 

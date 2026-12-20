@@ -205,6 +205,13 @@ class Track:
         # that could not be measured). The filter's velocity and drift terms are for things that move; the ground
         # check (groundgate.py) judges a target pad that does not, so it uses this alone.
         self.carry_var = 0.0
+        # Whether `carry_var` is the whole story: True while EVERY frame since the last real detection came with a
+        # measured camera motion. One frame without it (no matrix: an overrun, blur, a restarted chain; or no measure at
+        # all: `guidance.ego_motion` off, OpenCV missing, a frame without pixels) and the place is a HELD one, not a
+        # carried one: how far the picture moved meanwhile is unknown and no variance states it. A check that judges a
+        # box against the carried place then has no prior and must say so (groundgate.evaluate: `unavailable`), or it
+        # refuses the true target pad on every frame, because a refused box never corrects the place.
+        self.carry_measured = True
         self.updates = 1
         self.size = (float(getattr(first, "width", 0.0)), float(getattr(first, "height", 0.0)))  # box, frame widths
 
@@ -279,7 +286,7 @@ class Track:
             self.updates += 1
             return
         self.seen_ns, self.coasted_s = max(self.seen_ns, point.capture_mono_ns), 0.0
-        self.carry_var = 0.0
+        self.carry_var, self.carry_measured = 0.0, True  # the place is a measured one again
         self.missed = 0
         self.updates += 1
         self.hits.append(True)
@@ -287,6 +294,11 @@ class Track:
         if width > 0 and height > 0:
             self.size = (0.7 * self.size[0] + 0.3 * width if self.size[0] else width,
                          0.7 * self.size[1] + 0.3 * height if self.size[1] else height)
+
+    def hold(self) -> None:
+        """A frame passed that this track was not carried through (nobody measured the camera's motion, or the frame
+        was dropped after it was measured): the state stays as it is and the carried place is no longer a prior."""
+        self.carry_measured = False
 
     def miss(self) -> None:
         """A frame it was looked for in without it."""
@@ -336,6 +348,7 @@ class Track:
             self.carry_var += (m.h_sigma_px / width_px) ** 2
         else:
             self.unmeasured = True
+            self.carry_measured = False
             for axis in self._axes:
                 axis.p00 += (m.noh_sigma_px / width_px) ** 2
             self.carry_var += (m.noh_sigma_px / width_px) ** 2
