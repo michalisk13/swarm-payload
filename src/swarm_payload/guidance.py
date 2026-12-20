@@ -2,7 +2,8 @@
 the association of one target across frames, and the protocol state of one connection.
 
 Contract: swarm-orchestrator docs/api/guidance-stream.md and guidance-v1.schema.json (stream 1.1, read at
-release/2026-12-14, 83ed5b73). **The app measures; the node decides; the drone's own gateway flies.** The
+release/2026-12-14, 83ed5b73; of later additions the welcome's `task_limits`, `measurement.camera_pitch_deg` and
+`measurement.camera_attitude`). **The app measures; the node decides; the drone's own gateway flies.** The
 worker that owns the connection is guidance_link.py, the WebSocket is wsclient.py.
 
 Rules kept here (each has a test):
@@ -37,7 +38,7 @@ from typing import Any
 from .config import GroundGateConfig
 from .egomotion import EgoResult
 from .groundgate import GroundView, evaluate
-from .model import CaptureBasis, Detection, Frame
+from .model import CameraAttitude, CaptureBasis, Detection, Frame
 from .reports import CameraModel
 from .track import Attitude, Motion, Track, rotation_shift
 
@@ -174,6 +175,9 @@ class Observation:
     # The camera's pitch as the gimbal measured it for this frame, only when its tilt follows the height
     # (guidance_link.py): sent with the measurement, which the node then places with it.
     camera_pitch_deg: float | None = None
+    # The gimbal's attitude at this frame's capture, from its stream (gimbal_stream.py). Set only for a node whose
+    # camera declaration says mount.yaw_source: measured (guidance_link.py): another node refuses an unknown field.
+    camera_attitude: CameraAttitude | None = None
     # How the camera moved since the previous frame this session saw, from the picture (egomotion.EgoResult; None
     # when nobody measures it, `h` None when it could not be).
     ego: EgoResult | None = None
@@ -993,6 +997,8 @@ class Session:
             m.update(track_id=lock.track_id, **target.fields())
         if obs.camera_pitch_deg is not None:
             m["camera_pitch_deg"] = round(obs.camera_pitch_deg, 2)
+        if obs.camera_attitude is not None and capture == obs.capture_mono_ns:
+            m["camera_attitude"] = obs.camera_attitude.as_dict()
         if obs.effective_sigma_us > self.fit.limits.max_capture_sigma_us:
             self.count("sent-over-sigma")
         return self._out(now_ns, m)

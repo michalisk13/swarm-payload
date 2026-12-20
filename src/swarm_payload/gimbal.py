@@ -22,8 +22,9 @@ While the node declares no dynamic tilt (an older node, or one configured for a 
 for `gimbal.pitch_deg` and to state nothing: the service then behaves as with the switch off. Going from one
 to the other is a move like any other: nothing captured before it is published after it.
 
-This is the only module of the service that talks to the camera's SDK port. It sends gimbal commands to
-the camera and nothing to the flight controller or the node.
+This is the only module of the service that commands the gimbal. One other reaches the camera's SDK port, on a
+socket of its own and only with `gimbal.attitude_stream.enabled`: gimbal_stream.py, which asks for the attitude
+stream and reads it (it sets nothing). Neither sends anything to the flight controller or the node.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ from typing import Any, Protocol
 from .config import GimbalConfig
 from .health import Health
 from .logs import log
-from .model import Sighting
+from .model import CameraAttitude, Sighting
 from .pipeline import Retry, SightingSink
 from .siyi import SiyiClient, SiyiError
 from .siyi_pointing import GimbalNotConfirmed, Sleep, expected_pitch_deg, point
@@ -412,8 +413,12 @@ class SightingGate:
     since) is dropped and counted."""
 
     def __init__(self, inner: SightingSink, guard: GimbalGuard, health: Health,
-                 stamp: Callable[[int], tuple[bool, float | None]] | None = None) -> None:
+                 stamp: Callable[[int], tuple[bool, float | None]] | None = None,
+                 attitude: Callable[[int], CameraAttitude | None] | None = None) -> None:
         self.inner, self.guard, self.health, self.stamp = inner, guard, health, stamp
+        # gimbal.attitude_stream in use: the gimbal's attitude at the capture (None: none near it, or the node does
+        # not know the field). A sighting without one is still published: the node falls back by itself.
+        self.attitude = attitude
 
     def offer(self, s: Sighting) -> None:
         if not self.guard.confirmed_at(s.capture_mono_ns):
@@ -426,4 +431,8 @@ class SightingGate:
                 return
             if pitch is not None:
                 s = replace(s, camera_pitch_deg=pitch)
+        if self.attitude is not None:
+            measured = self.attitude(s.capture_mono_ns)
+            if measured is not None:
+                s = replace(s, camera_attitude=measured)
         self.inner.offer(s)

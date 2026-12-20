@@ -727,12 +727,19 @@ release's configuration.
 
 | Item | Where | What it will add to this guide |
 |---|---|---|
-| The gimbal's own angle stream (the A8 pushing its attitude many times a second) | branch `feat/pose-and-gimbal-time` (and work in progress on `feat/gimbal-attitude-stream`) | a bench test that the A8 answers the request, and a turn test that compares the camera's reported heading with the drone's |
+| The gimbal's own angle stream (the A8 pushing its attitude many times a second), an earlier design | branch `feat/pose-and-gimbal-time` (`gimbal.angle_stream`: a store fed from the keeper's own socket, with a stated sigma). **It overlaps the stream below and the two are not reconciled: do not merge both as they are** (two settings and two requesters of one stream) | whichever design is kept |
 | Pose stream from the node | the same branch | per-frame drone attitude for the app |
 
-Until then the camera's heading in a turn is **modelled** by the node from drone 1's flights
-(`cameras[].mount.follow_yaw`), not measured per frame. Whether the A8 honours the angle-push request (SDK command
-0x25) on firmware 0.3.7 has not been tested on hardware.
+**On branch `feat/gimbal-attitude-stream` (2026-12-20; in this release only once that branch is merged): the
+gimbal's angle stream, off by default** (`gimbal.attitude_stream`, README "Gimbal attitude stream"): the gimbal's
+yaw, pitch and roll at each picture's capture time, recorded per picture and, once the bench test has decided the
+yaw's frame and sign, stated to a node set to use it. It comes with the bench test
+(`python -m swarm_payload.gimbal_bench`: does the A8 answer the request, at what rate, which way round is its yaw,
+how late). **Simulated only:** whether the A8 honours the angle-push request (SDK command 0x25) on firmware 0.3.7
+has not been tested on hardware.
+
+With the stream off, or until it is proven, the camera's heading in a turn is **modelled** by the node from drone
+1's flights (`cameras[].mount.follow_yaw`), not measured per frame.
 
 ---
 

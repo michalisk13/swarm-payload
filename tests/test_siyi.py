@@ -831,8 +831,10 @@ def test_cli_reports_a_bind_failure_without_a_traceback(capsys: pytest.CaptureFi
 
 def test_only_the_gimbal_keeper_and_the_doctor_reach_the_camera_sdk_from_the_service() -> None:
     """The service publishes only to the node's loopback API v2 (AGENTS.md). The camera's SDK is reached from
-    two places and no other: gimbal.py (the keeper, only with a `gimbal:` section) and doctor.py (read-only
-    checks), both through siyi.py. The operator tool stays a separate entry that nothing imports."""
+    three places and no other: gimbal.py (the keeper, only with a `gimbal:` section), gimbal_stream.py (the
+    attitude stream, only with gimbal.attitude_stream.enabled) and doctor.py (read-only checks), all through
+    siyi.py. The operator tools (siyi_cli.py, and gimbal_bench.py, the stream's bench test) stay separate entries
+    that nothing imports."""
     package = Path(siyi.__file__).parent
     importers: dict[str, set[str]] = {}
     for path in sorted(package.glob("*.py")):
@@ -843,9 +845,13 @@ def test_only_the_gimbal_keeper_and_the_doctor_reach_the_camera_sdk_from_the_ser
             elif isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
             for name in names:
-                if name.split(".")[-1] in {"siyi", "siyi_cli", "siyi_pointing"}:
+                if name.split(".")[-1] in {"siyi", "siyi_cli", "siyi_pointing", "gimbal_bench"}:
                     importers.setdefault(name.split(".")[-1], set()).add(path.name)
     assert importers.get("siyi_cli", set()) == set()
     assert importers["siyi_pointing"] == {"siyi_cli.py", "gimbal.py"}
     # app.py names SiyiClient only as the type of the keeper's injected connection.
-    assert importers["siyi"] == {"siyi_cli.py", "siyi_pointing.py", "gimbal.py", "doctor.py", "app.py"}
+    # gimbal_stream.py: the attitude stream's worker (only with gimbal.attitude_stream.enabled), its own socket.
+    # gimbal_bench.py: the stream's bench test, an operator tool the service never imports (asserted below).
+    assert importers["siyi"] == {"siyi_cli.py", "siyi_pointing.py", "gimbal.py", "gimbal_stream.py", "gimbal_bench.py",
+                                 "doctor.py", "app.py"}
+    assert importers.get("gimbal_bench", set()) == set()

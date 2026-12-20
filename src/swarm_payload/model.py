@@ -66,6 +66,26 @@ class Detection:
 
 
 @dataclass(frozen=True, slots=True)
+class CameraAttitude:
+    """The camera's attitude as its gimbal measured it for one picture (gimbal_stream.py), in the contract's terms
+    (swarm-orchestrator docs/api/guidance-stream.md, `camera_attitude`): `yaw_deg` grows to the right (clockwise seen
+    from above), -180..180, against `yaw_frame`: `airframe` (0 = along the nose) or `earth` (the gimbal's own inertial
+    zero, arbitrary; the node subtracts its heading). `pitch_deg` against the horizon, negative down. `age_ms`: from
+    the capture instant to the nearest gimbal sample used; `quality`: the capture lay between two samples
+    (`interpolated`) or past the newest (`extrapolated`)."""
+
+    yaw_deg: float
+    yaw_frame: str
+    pitch_deg: float
+    age_ms: float
+    quality: str
+
+    def as_dict(self) -> dict[str, float | str]:
+        return {"yaw_deg": round(self.yaw_deg, 2), "yaw_frame": self.yaw_frame, "pitch_deg": round(self.pitch_deg, 2),
+                "age_ms": round(self.age_ms, 1), "quality": self.quality}
+
+
+@dataclass(frozen=True, slots=True)
 class Sighting:
     """A detection the report mapping accepted, tied to its frame's times and size."""
 
@@ -80,6 +100,9 @@ class Sighting:
     # The camera's pitch as the gimbal measured it for this frame (negative down), stated only when the gimbal's
     # tilt follows the height (gimbal.SightingGate): the node then turns the bearing with it.
     camera_pitch_deg: float | None = None
+    # The gimbal's attitude at the capture, from its stream (gimbal.attitude_stream in use, and the node declares
+    # that it knows the field): the node may turn the bearing with the measured yaw.
+    camera_attitude: CameraAttitude | None = None
 
 
 class FrameSource(Protocol):

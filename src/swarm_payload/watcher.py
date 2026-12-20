@@ -70,6 +70,8 @@ class Watcher:
                 self.health.degrade("camera-declaration-invalid", str(error))
             else:
                 self.health.recover("camera-declaration-invalid")
+        mount = declared.get("mount") if isinstance(declared, dict) else None
+        self.context.camera_attitude_ok = isinstance(mount, dict) and mount.get("yaw_source") == "measured"
         self.context.set(camera, mission_subjects(picture))
         self.context.refresh.clear()
         return True

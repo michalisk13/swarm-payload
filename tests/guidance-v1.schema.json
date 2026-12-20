@@ -97,6 +97,19 @@
       "description": "The camera's pitch against the horizon as its gimbal measured it for this frame, degrees, negative down. Required for a measurement to be used when the node declares the camera's mount.tilt (GET /api/v2/self/cameras: its tilt follows the height); the node turns the line of sight with it. For a camera with a fixed tilt it is optional and only compared with the declared pitch.",
       "type": "number", "minimum": -90, "maximum": 0
     },
+    "camera_attitude": {
+      "description": "Optional (added 2026-12-20 without a version change). The camera's attitude as its gimbal measured it at this frame's capture time (looked up in the gimbal's own attitude stream). yaw_deg: the camera's heading, positive to the right (clockwise seen from above), against yaw_frame: `airframe` = against the gimbal's base, i.e. the nose (0: looking along the nose); `earth` = against the gimbal's own inertial zero, arbitrary and possibly drifting (the node subtracts its own heading at the capture time and the offset it tracks in straight flight). pitch_deg: against the horizon, negative down (recorded by the node; the line of sight's pitch stays camera_pitch_deg's). age_ms: from the capture instant to the nearest gimbal sample the value rests on. quality: `interpolated` (the capture lay between two samples) or `extrapolated` (past the newest). Send it only to a node that declares the camera's mount.yaw_source: measured (GET /api/v2/self/cameras); the node uses it only when fresh (mount.measured_yaw) and otherwise handles the measurement as it would without it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["yaw_deg", "yaw_frame", "pitch_deg", "age_ms", "quality"],
+      "properties": {
+        "yaw_deg": {"type": "number", "minimum": -180, "maximum": 180},
+        "yaw_frame": {"enum": ["airframe", "earth"]},
+        "pitch_deg": {"type": "number", "minimum": -90, "maximum": 90},
+        "age_ms": {"type": "number", "minimum": 0, "maximum": 60000},
+        "quality": {"enum": ["interpolated", "extrapolated"]}
+      }
+    },
     "angle_rad": {
       "description": "Undistorted angle from the optical axis, atan(x/z) or atan(y/z); camera frame x right, y down, z out of the lens (API v2 §4.4, MAVLink LANDING_TARGET). The field-of-view bound is a semantic rule (M3/L1).",
       "type": "number", "minimum": -1.5707963267948966, "maximum": 1.5707963267948966
@@ -188,7 +201,8 @@
         "size_y_rad": {"$ref": "#/$defs/size_rad"},
         "distance_m": {"$ref": "#/$defs/distance_m"},
         "marker": {"$ref": "#/$defs/marker"},
-        "camera_pitch_deg": {"$ref": "#/$defs/camera_pitch_deg"}
+        "camera_pitch_deg": {"$ref": "#/$defs/camera_pitch_deg"},
+        "camera_attitude": {"$ref": "#/$defs/camera_attitude"}
       },
       "if": {"properties": {"visible": {"const": true}}, "required": ["visible"]},
       "then": {"required": ["track_id", "confidence_pct", "angle_x_rad", "angle_y_rad", "size_x_rad", "size_y_rad"]}
