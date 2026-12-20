@@ -59,7 +59,7 @@ from .guidance import (
 from .health import Health
 from .logs import log
 from .metrics import Metrics
-from .model import Detection, Frame
+from .model import CameraAttitude, Detection, Frame
 from .node import TokenBucket, TokenSource
 from .publisher import NodeContext
 from .streamhealth import blind_unless_seen
@@ -159,6 +159,9 @@ class GuidanceLink:
         self.height_at: Callable[[int], tuple[float | None, float]] | None = None
         # Set by the app with the gimbal keeper (GimbalKeeper.attitude_at): (pitch, roll, age) read back for a capture.
         self.attitude_at: Callable[[int], tuple[float, float, float] | None] | None = None
+        # Set by the app with gimbal.attitude_stream in use (gimbal_stream.AttitudeStream.camera_attitude): the
+        # gimbal's attitude at a capture, None when no sample is near it. None here: never stated.
+        self.camera_attitude: Callable[[int], CameraAttitude | None] | None = None
 
     def _count(self, name: str) -> None:
         self.health.count(f"guidance:{name}")
@@ -330,6 +333,8 @@ class GuidanceLink:
             obs = replace(obs, ego=ego, frame_width=frame.width)
         if self.cfg.guidance.ground_gate.enabled:
             obs = self._ground(obs, pitch)
+        if self.camera_attitude is not None and self.context.camera_attitude_ok:
+            obs = replace(obs, camera_attitude=self.camera_attitude(frame.capture_mono_ns))
         now = self.now_ns()
         sent = self._send(conn, session.on_frame(obs, now))
         if grey is not None:

@@ -7,7 +7,14 @@ that variable (tests, benches, the preview) nothing is written. Lines:
 - `f` (one per picture, also when nothing was found): `seq`, capture / receipt / done on the Pi's monotonic clock (ns,
   the same clock as the node's run record), `looked` (false: the detector failed), `blind` when the picture was
   corrupt or blank (streamhealth.py: "grey" or "flat"; absent otherwise) and every box, also the ones below the
-  report floor;
+  report floor; with the gimbal's attitude stream running (gimbal_stream.py) also `g`: the gimbal's [yaw, pitch, roll]
+  at the capture time in degrees as the camera's SDK reports them (no sign or frame applied), the distance in ms to
+  the nearest gimbal sample used, and "i" (the capture lay between two samples) or "e" (past the newest); `g` is
+  absent when no sample was near the capture;
+- `gs` (about once a second with the stream running and `record_raw`): the raw samples, `mono_ns` the receipt of the
+  first, `latency_ms` as configured (not applied here), `s` one [0.1 ms since the first, yaw, pitch, roll, yaw rate]
+  per sample in the SDK's integer tenths. Measured through this writer (tests/test_gimbal_stream.py, 50 Hz and
+  25 pictures a second): 1.1 kB/s for `gs` and 0.75 kB/s for `g`, 1.85 kB/s together (6.6 MB an hour);
 - `r` (one per report sent to the node): the ray's audit trail, what the node was given and from what: the
   subject, the capture time, the box and its centre in pixels, `angle_x_rad`/`angle_y_rad` (right and down from
   the optical axis, undistorted), the camera pitch stated with it (null: the node's declared tilt applies) and
@@ -70,6 +77,9 @@ class DetectionLog:
         self._file: TextIO | None = None
         self._bytes = 0
         self._status_ns: int | None = None
+        # Set by the app with the gimbal's attitude stream (gimbal_stream.AttitudeStream.log_fields): the `g` of a
+        # picture's line. A lock and a bisection on the detector's thread; it never waits for the gimbal.
+        self.gimbal_at: Callable[[int], list[Any] | None] | None = None
 
     def start(self) -> None:
         self._thread.start()
@@ -77,11 +87,16 @@ class DetectionLog:
     def show(self, frame: Frame, detections: list[Detection], looked: bool, start_ns: int, done_ns: int) -> None:
         """On the detector's thread (videofeed.DetectorTap). Keeps no reference to the picture itself."""
         self._put((frame.seq, frame.capture_mono_ns, frame.received_mono_ns, start_ns, done_ns, frame.width,
-                   frame.height, looked, tuple(detections), frame.blind))
+                   frame.height, looked, tuple(detections), frame.blind,
+                   None if self.gimbal_at is None else self.gimbal_at(frame.capture_mono_ns)))
 
     def record(self, fields: dict[str, Any]) -> None:
         """Any thread: one report's audit line (`t: r`). Never blocks; a full queue drops and counts it."""
         self._put({"t": "r", "mono_ns": self.now_ns(), **fields})
+
+    def raw(self, line: dict[str, Any]) -> None:
+        """Any thread: a line as given (it carries its own `t` and `mono_ns`). Never blocks; a full queue drops it."""
+        self._put(line)
 
     def status(self, snapshot: dict[str, Any]) -> None:
         now = self.now_ns()
@@ -135,13 +150,15 @@ class DetectionLog:
     def _line(item: dict[str, Any] | tuple[Any, ...]) -> dict[str, Any]:
         if isinstance(item, dict):
             return item
-        seq, capture, received, start, done, width, height, looked, found, blind = item
+        seq, capture, received, start, done, width, height, looked, found, blind, gimbal = item
         line = {"t": "f", "seq": seq, "capture_mono_ns": capture, "received_mono_ns": received,
                 "start_mono_ns": start, "done_mono_ns": done, "size": [width, height], "looked": looked,
                 "boxes": [[d.label, round(float(d.confidence), 3), *(round(float(v), 1) for v in
                           (d.x_min, d.y_min, d.x_max, d.y_max))] for d in found]}
         if blind is not None:
             line["blind"] = blind
+        if gimbal is not None:
+            line["g"] = gimbal
         return line
 
     def _write(self, line: dict[str, Any]) -> None:

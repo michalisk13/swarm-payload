@@ -44,16 +44,17 @@ from .detectors import make_detector
 from .filters import Confirmation
 from .framequeue import FrameQueue
 from .gimbal import Airframe, GimbalKeeper, SightingGate
+from .gimbal_stream import AttitudeStream
 from .groundgate import HeightSource
 from .guidance_link import GuidanceLink
 from .health import Health, sd_notify, write_status
 from .logs import log
 from .metrics import Metrics
-from .model import Detection, Detector, Frame, FrameSource
+from .model import CameraAttitude, Detection, Detector, Frame, FrameSource
 from .node import NodeApi, NodeError, TokenSource, load_token
 from .pipeline import CameraStage, DetectorStage, SightingSink
 from .publisher import NodeContext, Publisher
-from .siyi import SiyiClient
+from .siyi import SiyiClient, Transport
 from .streamhealth import StreamHealth
 from .tilt import TiltFollower
 from .videofeed import DetectorTap, FrameSink, VideoFeed
@@ -70,7 +71,7 @@ FPS_WINDOW = 26  # pictures the header's frame rate is averaged over: one second
 # The gimbal's status fields an audit line carries (gimbal.GimbalKeeper.status): its last read-back.
 GIMBAL_AUDIT_KEYS = frozenset({"state", "mode", "pitch_read_deg", "roll_read_deg", "yaw_read_deg", "pitch_measured_deg",
                                "pitch_wanted_deg", "pitch_stated", "read_mono_ns"})
-DAEMON_WORKERS = ("watcher", "gimbal", "guidance", "tilt", "height")
+DAEMON_WORKERS = ("watcher", "gimbal", "gimbal-stream", "guidance", "tilt", "height")
 # The camera stage's counters that tick whenever the stream had to be opened again.
 CAMERA_REOPEN_COUNTERS = ("camera-open-failed", "camera-read-failed", "camera-stall-reopen")
 
@@ -112,7 +113,8 @@ class App:
     def __init__(self, cfg: Config, *, token: str | None = None, source: FrameSource | None = None,
                  detector: Detector | None = None, now_ns: Callable[[], int] = time.monotonic_ns,
                  sys_root: Path = thermal.SYS, video: FrameSink | None = None,
-                 gimbal_connect: Callable[[], SiyiClient] | None = None) -> None:
+                 gimbal_connect: Callable[[], SiyiClient] | None = None,
+                 gimbal_stream_connect: Callable[[], Transport] | None = None) -> None:
         self.cfg, self.sys_root, self.now_ns = cfg, sys_root, now_ns
         self.thermal = thermal.Thermal(None, None)
         self.stop = threading.Event()
@@ -143,6 +145,7 @@ class App:
         self.gimbal: GimbalKeeper | None = None
         self.tilt: TiltFollower | None = None
         self.height: HeightSource | None = None  # guidance.ground_gate.enabled
+        self.gimbal_stream = self._make_gimbal_stream(gimbal_stream_connect)  # gimbal.attitude_stream.enabled
         if cfg.gimbal is not None:
             self.gimbal = GimbalKeeper(cfg.gimbal, self.health, self.stop, now_ns, connect=gimbal_connect,
                                        disturbed=self._camera_reopens,
@@ -151,7 +154,8 @@ class App:
             # gimbal.tilt.dynamic: the pitch follows what the node asks for (tilt.py), and every sighting states
             # the pitch the gimbal read back for its frame. Off: one pitch, nothing stated, as before.
             dynamic = cfg.gimbal.tilt.dynamic
-            sink = SightingGate(self.publisher, self.gimbal, self.health, self.gimbal.stamp if dynamic else None)
+            sink = SightingGate(self.publisher, self.gimbal, self.health, self.gimbal.stamp if dynamic else None,
+                                self._report_attitude if self._attitude_in_use() else None)
             if dynamic:
                 self.tilt = TiltFollower(
                     cfg.gimbal.tilt, cfg.camera.camera_id,
@@ -188,9 +192,39 @@ class App:
         self._shown_ns: deque[int] = deque(maxlen=FPS_WINDOW)  # the detector's thread only
         self.threads: dict[str, threading.Thread] = {}
 
+    def _make_gimbal_stream(self, connect: Callable[[], Transport] | None) -> AttitudeStream | None:
+        """The gimbal's attitude pushed by the camera and looked up per picture (gimbal_stream.py): its own socket
+        and thread. `record_only` (the default): recorded and shown, used by nothing. None: off, 0x25 is never sent."""
+        gimbal = self.cfg.gimbal
+        if gimbal is None or not gimbal.attitude_stream.enabled:
+            return None
+        return AttitudeStream(gimbal, self.health, self.now_ns, connect=connect, disturbed=self._camera_reopens,
+                              record=self._record_raw)
+
+    def _attitude_in_use(self) -> bool:
+        return self.gimbal_stream is not None and not self.gimbal_stream.cfg.record_only
+
+    def _report_attitude(self, capture_mono_ns: int) -> CameraAttitude | None:
+        """The gimbal's attitude a report states: only to a node that declares it knows the field."""
+        if self.gimbal_stream is None or not self.context.camera_attitude_ok:
+            return None
+        return self.gimbal_stream.camera_attitude(capture_mono_ns)
+
+    def _record_raw(self, line: dict[str, Any]) -> None:
+        if self.detection_log is not None:
+            self.detection_log.raw(line)
+
     def _audit_reports(self, detection_log: DetectionLog) -> None:
-        """Every report's ray goes to the detection log, with the gimbal's last read-back, for the audit."""
-        self.publisher.audit = detection_log.record
+        """Every report's ray goes to the detection log, with the gimbal's last read-back, for the audit; with the
+        gimbal's attitude stream running also its attitude at the report's capture time (`gimbal_at`, as `g` of a
+        picture's line: the SDK's own values), whether or not anything uses it."""
+        stream = self.gimbal_stream
+        if stream is None:
+            self.publisher.audit = detection_log.record
+        else:
+            detection_log.gimbal_at = stream.log_fields
+            self.publisher.audit = lambda fields: detection_log.record(
+                {**fields, "gimbal_at": stream.log_fields(fields["capture_mono_ns"])})
         gimbal, cfg = self.gimbal, self.cfg.gimbal
         if gimbal is not None and cfg is not None:
             self.publisher.gimbal_attitude = lambda: gimbal_audit(gimbal.status(), cfg.pitch_deg, self.now_ns())
@@ -246,6 +280,8 @@ class App:
         cfg = self.cfg
         if self.tilt is not None and self.gimbal is not None:
             guidance.stamp = self.gimbal.stamp
+        if self.gimbal_stream is not None and self._attitude_in_use():
+            guidance.camera_attitude = self.gimbal_stream.camera_attitude
         if cfg.guidance.ground_gate.enabled:
             if self.gimbal is not None:
                 guidance.attitude_at = self.gimbal.attitude_at
@@ -265,6 +301,8 @@ class App:
         }
         if self.gimbal is not None:
             workers["gimbal"] = (self.gimbal.step, self.gimbal.close)
+        if self.gimbal_stream is not None:
+            workers["gimbal-stream"] = (self.gimbal_stream.step, self.gimbal_stream.close)
         if self.guidance is not None:
             workers["guidance"] = (self.guidance.step, self.guidance.close)
         if self.tilt is not None:
@@ -317,6 +355,8 @@ class App:
             "stream": self.stream.status(),
             # None: not configured (the service never talks to the gimbal) / video out is off.
             "gimbal": self.gimbal.status() if self.gimbal is not None else None,
+            # None: gimbal.attitude_stream is off (0x25 is never sent). Else its state, achieved rate, gaps, lookups.
+            "gimbal_stream": self.gimbal_stream.status() if self.gimbal_stream is not None else None,
             # None: gimbal.tilt.dynamic is off (one fixed pitch). Else what the node asks for, or why it is held.
             "tilt": self.tilt.status() if self.tilt is not None else (
                 {"following": False, "held": "not-dynamic", "why": self.cfg.gimbal.tilt.inactive}

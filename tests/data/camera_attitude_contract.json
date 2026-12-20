@@ -1,0 +1,30 @@
+{
+  "about": "camera_attitude contract vectors, byte-identical in swarm-payload (tests/data) and swarm-orchestrator (tests/data). Each case: the gimbal's 0x0D payloads (hex, as the SIYI SDK frames them: six int16 LE tenths of a degree), their receipt times and the capture time in ms, the app's settings, and `wire`: the exact JSON the app puts in a measurement or a bearing body. The app's test produces `wire` from the bytes; the node's test parses `wire` and checks what it makes of it. Synthetic values: no real gimbal produced them.",
+  "cases": [
+    {"name": "interpolated-against-the-airframe-sdk-yaw-positive-left",
+     "settings": {"yaw_frame": "base", "yaw_positive": "left", "latency_ms": 0},
+     "samples": [{"at_ms": 0, "payload": "7800a2fe0000000000000000"}, {"at_ms": 20, "payload": "8c00a0fe0000000000000000"}],
+     "capture_ms": 10,
+     "wire": "{\"yaw_deg\":-13.0,\"yaw_frame\":\"airframe\",\"pitch_deg\":-35.1,\"age_ms\":10.0,\"quality\":\"interpolated\"}",
+     "node": {"source": "measured", "offset_deg": -13.0}},
+    {"name": "extrapolated-across-the-wrap-in-the-earth-frame",
+     "settings": {"yaw_frame": "earth", "yaw_positive": "right", "latency_ms": 0},
+     "samples": [{"at_ms": 0, "payload": "030770fe0000000000000000"}, {"at_ms": 20, "payload": "fdf870fe0000000000000000"}],
+     "capture_ms": 50,
+     "wire": "{\"yaw_deg\":-178.0,\"yaw_frame\":\"earth\",\"pitch_deg\":-40.0,\"age_ms\":30.0,\"quality\":\"extrapolated\"}",
+     "node": {"source": "fallback", "why": "earth-offset-not-ready"}},
+    {"name": "latency-moves-the-samples-back",
+     "settings": {"yaw_frame": "base", "yaw_positive": "right", "latency_ms": 40},
+     "samples": [{"at_ms": 40, "payload": "0000a2fe0000000000000000"}, {"at_ms": 60, "payload": "6400a2fe0000000000000000"}],
+     "capture_ms": 5,
+     "wire": "{\"yaw_deg\":2.5,\"yaw_frame\":\"airframe\",\"pitch_deg\":-35.0,\"age_ms\":5.0,\"quality\":\"interpolated\"}",
+     "node": {"source": "measured", "offset_deg": 2.5}}
+  ],
+  "refused": [
+    "{\"yaw_deg\":200.0,\"yaw_frame\":\"airframe\",\"pitch_deg\":-35.0,\"age_ms\":5.0,\"quality\":\"interpolated\"}",
+    "{\"yaw_deg\":1.0,\"yaw_frame\":\"north\",\"pitch_deg\":-35.0,\"age_ms\":5.0,\"quality\":\"interpolated\"}",
+    "{\"yaw_deg\":1.0,\"yaw_frame\":\"airframe\",\"pitch_deg\":-35.0,\"age_ms\":5.0,\"quality\":\"guessed\"}",
+    "{\"yaw_deg\":1.0,\"yaw_frame\":\"airframe\",\"pitch_deg\":-35.0,\"age_ms\":5.0}",
+    "{\"yaw_deg\":1.0,\"yaw_frame\":\"airframe\",\"pitch_deg\":-35.0,\"age_ms\":5.0,\"quality\":\"interpolated\",\"roll_deg\":0.0}"
+  ]
+}

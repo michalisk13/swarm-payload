@@ -68,6 +68,10 @@ class NodeContext:
         self._lock = threading.Lock()
         self.camera: CameraModel | None = None
         self.subjects: frozenset[str] | None = None
+        # Whether the node declares this camera `mount.yaw_source: measured`: it then knows `camera_attitude` (in a
+        # report and in a measurement) and wants it. Any other node is sent none: one that does not know the field
+        # refuses it as unknown. Set by the watcher.
+        self.camera_attitude_ok = False
         self.refresh = threading.Event()
         self.refresh.set()
 

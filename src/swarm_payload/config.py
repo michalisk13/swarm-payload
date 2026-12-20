@@ -358,6 +358,39 @@ class GimbalTiltConfig:
 
 
 @dataclass(frozen=True)
+class GimbalAttitudeStreamConfig:
+    """`gimbal.attitude_stream` (gimbal_stream.py): the gimbal's attitude pushed by the camera (SIYI SDK 0x25) and
+    looked up at each picture's capture time. OFF by default: off, the service never sends 0x25 and behaves as before.
+
+    Everything about the real A8 here is from SIYI's SDK document or assumed, NOT measured (the 0x25 stream had never
+    run on the real unit when this was written): the bench test (tools/gimbal_stream_bench.py) decides `yaw_frame`
+    and `yaw_positive`, which is why neither has a default and both are required as soon as the angles are used
+    (`record_only: false`).
+
+    - `record_only` (default true): the stream is recorded (detection log) and shown in the status, and nothing uses
+      it: no measurement and no report carries it.
+    - `rate_hz`: one of siyi.STREAM_FREQUENCY_HZ's rates (the SDK document's set).
+    - `latency_ms`: how long after the instant it describes a sample arrives here (the gimbal's reporting delay plus
+      the link's). NOT MEASURED: 0 by default, i.e. a sample is taken to describe its receipt instant.
+    - `yaw_frame`: what the SDK's yaw is measured against. `base`: the gimbal's base, i.e. the airframe's nose (0 =
+      looking along the nose). `earth`: the gimbal's own inertial frame, an arbitrary and possibly drifting zero (the
+      node then subtracts its own heading at the capture time and a tracked offset).
+    - `yaw_positive`: which way the SDK's yaw grows seen from above: `right` (clockwise) or `left`."""
+
+    enabled: bool = False
+    record_only: bool = True
+    rate_hz: int = 50
+    latency_ms: float = 0.0
+    yaw_frame: Literal["base", "earth"] | None = None
+    yaw_positive: Literal["right", "left"] | None = None
+    stale_after_s: float = 1.0  # no sample for this long: the stream is stale (readiness `gimbal-stream`), re-requested
+    history_s: float = 4.0  # how much is kept: a picture is looked up ~0.15-0.4 s after its capture
+    max_gap_ms: float = 250.0  # two samples further apart than this are not interpolated between (a gap in the stream)
+    max_extrapolation_ms: float = 60.0  # past the newest (or before the oldest) sample by at most this, else no value
+    record_raw: bool = True  # every sample also goes to the detection log, batched once a second (`t: gs`)
+
+
+@dataclass(frozen=True)
 class GimbalConfig:
     """The SIYI gimbal as the service keeps it (gimbal.py): the mode and the pitch it sets at start and
     vouches for afterwards. No `gimbal:` section: the service never talks to the gimbal.
@@ -380,6 +413,7 @@ class GimbalConfig:
     angle_check: Literal["off", "warn", "enforce"] = "warn"
     angle_tolerance_deg: float = 5.0
     tilt: GimbalTiltConfig = field(default_factory=GimbalTiltConfig)
+    attitude_stream: GimbalAttitudeStreamConfig = field(default_factory=GimbalAttitudeStreamConfig)
 
 
 @dataclass(frozen=True)
@@ -952,6 +986,7 @@ def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
         angle_check=cast(Any, s.text("angle_check", GimbalConfig.angle_check, GIMBAL_ANGLE_CHECKS)),
         angle_tolerance_deg=float(s.num("angle_tolerance_deg", GimbalConfig.angle_tolerance_deg, 2.0, 20.0)),
         tilt=_gimbal_tilt(s.section("tilt")),
+        attitude_stream=_gimbal_attitude_stream(s.section("attitude_stream")),
     )
     s.done()
     tilt, stated = out.tilt, (s.data.get("tilt") or {}).get("dynamic")
@@ -971,6 +1006,9 @@ def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
         on = TILT_DYNAMIC_BY_DEFAULT
         out = replace(out, tilt=replace(tilt, dynamic=on and not problem,
                                         inactive=problem if on and out.mode == "follow" else ""))
+    if out.attitude_stream.enabled and not out.attitude_stream.record_only and out.mode != "follow":
+        # The node turns only a camera it declares stabilised (follow) with a measured yaw; fpv is fixed to the nose.
+        raise ConfigError(f"{s.where}.attitude_stream.record_only: false needs mode follow, not {out.mode}")
     mount = camera.mount
     if out.mode in ("fpv", "follow") and abs(mount.pitch_deg - out.pitch_deg) > GIMBAL_MOUNT_MARGIN_DEG:
         # In fpv the camera is fixed to the airframe at the gimbal's pitch; in follow the gimbal holds that pitch
@@ -980,6 +1018,41 @@ def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
         raise ConfigError(f"{s.where}.pitch_deg: {out.pitch_deg:g} but camera.mount.pitch_deg is "
                           f"{mount.pitch_deg:g}: in {out.mode} the gimbal's pitch is the camera's mount pitch (within "
                           f"{GIMBAL_MOUNT_MARGIN_DEG:g} deg)")
+    return out
+
+
+GIMBAL_STREAM_RATES_HZ = (2, 4, 5, 10, 20, 50, 100)  # siyi.STREAM_FREQUENCY_HZ without 0 (tests keep them equal)
+
+
+def _gimbal_attitude_stream(s: _Section) -> GimbalAttitudeStreamConfig:
+    d = GimbalAttitudeStreamConfig
+    rate = s.num("rate_hz", d.rate_hz, 2, 100, integer=True)
+    if rate not in GIMBAL_STREAM_RATES_HZ:
+        raise ConfigError(f"{s.where}.rate_hz: one of {', '.join(str(r) for r in GIMBAL_STREAM_RATES_HZ)} "
+                          "(the SIYI SDK document's 0x25 rates)")
+    out = GimbalAttitudeStreamConfig(
+        enabled=s.flag("enabled", d.enabled),
+        record_only=s.flag("record_only", d.record_only),
+        rate_hz=rate,
+        latency_ms=float(s.num("latency_ms", d.latency_ms, 0.0, 500.0)),
+        yaw_frame=cast(Any, s.text("yaw_frame", "", ("base", "earth")) or None),
+        yaw_positive=cast(Any, s.text("yaw_positive", "", ("right", "left")) or None),
+        stale_after_s=float(s.num("stale_after_s", d.stale_after_s, 0.2, 30.0)),
+        history_s=float(s.num("history_s", d.history_s, 1.0, 30.0)),
+        max_gap_ms=float(s.num("max_gap_ms", d.max_gap_ms, 10.0, 2000.0)),
+        max_extrapolation_ms=float(s.num("max_extrapolation_ms", d.max_extrapolation_ms, 0.0, 500.0)),
+        record_raw=s.flag("record_raw", d.record_raw),
+    )
+    s.done()
+    if out.stale_after_s * out.rate_hz < 3.0:
+        raise ConfigError(f"{s.where}.stale_after_s: at least three sample periods ({3.0 / out.rate_hz:g} s at "
+                          f"{out.rate_hz} Hz)")
+    if out.enabled and not out.record_only:
+        # Neither is guessed: a wrong frame or sign is a wrong bearing without any error.
+        for key in ("yaw_frame", "yaw_positive"):
+            if getattr(out, key) is None:
+                raise ConfigError(f"{s.where}.{key}: required with record_only: false (the bench test decides it: "
+                                  "tools/gimbal_stream_bench.py; nothing is assumed about the real gimbal)")
     return out
 
 
