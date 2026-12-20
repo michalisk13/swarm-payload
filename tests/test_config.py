@@ -140,10 +140,11 @@ def test_without_a_gimbal_section_the_gimbal_is_left_alone() -> None:
     assert load(EXAMPLE).gimbal is None
 
 
-def test_the_a8_configuration_keeps_the_gimbal_in_fpv_40_degrees_down_as_the_mount_says() -> None:
+def test_the_a8_configuration_keeps_the_gimbal_in_follow_35_degrees_down_and_flies_visits() -> None:
     cfg = load(EXAMPLE.parent / "config.siyi_a8.yaml")
     assert cfg.gimbal is not None
-    assert (cfg.gimbal.mode, cfg.gimbal.pitch_deg) == ("fpv", -40)  # owner, 2026-12-15
+    assert (cfg.gimbal.mode, cfg.gimbal.pitch_deg) == ("follow", -35)  # owner, 2026-12-18; as drone 1 flew
+    assert cfg.guidance.enabled and cfg.guidance.ground_gate.enabled  # a standoff needs the stream; round 7 on
     assert (cfg.gimbal.host, cfg.gimbal.port) == ("192.168.144.25", 37260)
     assert cfg.camera.mount.pitch_deg == cfg.gimbal.pitch_deg  # the angle the node must declare too
     assert cfg.gimbal.recheck_s == 30 and cfg.gimbal.settle_s == 5

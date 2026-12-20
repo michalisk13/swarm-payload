@@ -648,8 +648,9 @@ sudo deploy/install.sh --camera siyi-a8 --model /path/to/targets_rgb_640    # dr
 |---|---|---|
 | `node.url` | this Pi's node; set by the installer from the node's own configuration | never by hand, unless the installer says it could not |
 | `camera.rtsp` | `rtsp://192.168.144.25:8554/main.264`, TCP, H.265 1280x720 at 25 fps, GStreamer, `latency_ms: 132`, `latency_sigma_ms: 25`, `stream_clock_sigma_ms: 15` (157 measured with the light on 2026-12-16, less about 25 for the monitor) | another camera address, or a new delay measurement |
-| `camera.mount` | pitch -40 (negative is down): **nominal, not calibrated** | after the mount calibration (plan W6); within 5 degrees of `gimbal.pitch_deg` |
-| `gimbal` | `mode: fpv`, `pitch_deg: -40` (owner, 2026-12-15), the SDK at `192.168.144.25:37260` | another angle: change it here **and** in `camera.mount` **and** in the node's camera declaration |
+| `camera.mount` | pitch -35 (negative is down): **nominal, not calibrated** | after the mount calibration (plan W6); within 5 degrees of `gimbal.pitch_deg` |
+| `gimbal` | `mode: follow`, `pitch_deg: -35` (owner, 2026-12-18; fpv at -40 until 2026-12-20), the SDK at `192.168.144.25:37260` |
+| `guidance` | `enabled: true`, `ground_gate.enabled: true` (round 7; owner, 2026-12-19): a standoff needs the stream | never off on a drone that flies visits | another angle: change it here **and** in `camera.mount` **and** in the node's camera declaration |
 | `detector.hailo` | `targets_rgb_640/best.hef` and its sha256 | another model |
 | `reports.subjects` | `red`, `blue`, `yellow` to the mission's subject ids | the mission names them differently |
 | `video_out` | **off**; `sink: udp`, `udp_target: 192.168.144.30:5600` | never by hand: `install.sh --video` / `--no-video` |

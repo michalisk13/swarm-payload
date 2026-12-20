@@ -6,7 +6,7 @@
 #
 # Options:
 #   --camera siyi-a8        a new configuration is written from deploy/config.siyi_a8.yaml (the SIYI A8
-#                           mini over RTSP, the gimbal kept in fpv at 40 degrees down, video out off).
+#                           mini over RTSP, the gimbal kept in follow at 35 degrees down, guidance on, video out off).
 #                           Without it: from deploy/config.example.yaml.
 #   --replace-config        replace an existing /etc/swarm-payload/config.yaml with the one --camera
 #                           names; the old file is kept beside it as config.yaml.before-<UTC time>.

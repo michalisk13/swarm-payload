@@ -26,8 +26,8 @@ camera:
   backend: rtsp
   camera_id: front                     # the camera's id in the node's drone profile
   mount:                               # NOMINAL, not calibrated (plan W6): the angle the gimbal is set to
-    roll_deg: 0                        # below (fpv: the camera is fixed to the airframe at gimbal.pitch_deg).
-    pitch_deg: -40                     # Negative is down. It must match the node's declaration (within
+    roll_deg: 0                        # below (follow: held against the horizon at gimbal.pitch_deg).
+    pitch_deg: -35                     # Negative is down. It must match the node's declaration (within
     yaw_deg: 0                         # tolerance_deg) before the service publishes a bearing, and
     tolerance_deg: 1.0                 # gimbal.pitch_deg within 5 degrees; the preview does not use it.
   intrinsics:
@@ -67,7 +67,8 @@ camera:
     # Measured again with the light in this configuration on 2026-12-16 (300 of 300 switches seen): 157 ms,
     # 1-sigma 27 ms, over Wi-Fi to an external monitor, whose own delay (typically 10..40 ms) is in it. 132 is
     # the middle of what is left (117..147). The sums above give 91:
-    # the two disagree and the cause is not known, so 132 is an estimate to be settled with an LED (--gpio).
+    # the two disagree and the cause is not known. 132 ms, sigma 25, is the measured value (the white flashing
+    # screen test); a light on a GPIO pin (--gpio) would narrow the sigma.
     latency_ms: 132                    # capture -> decoded frame; capture time = typical arrival - this
     latency_sigma_ms: 25               # its 1-sigma for a frame stamped by its own arrival
     # The capture time comes from the stream's own timestamps, which removes the arrival jitter. What is
@@ -142,10 +143,12 @@ status:
 # waits until the gimbal has stopped moving and sends the pitch; it reads the mode back every recheck_s and
 # points the gimbal again when the camera's stream had to be reopened. Until the gimbal is confirmed the
 # service is not ready and publishes no sighting. Remove this section to leave the gimbal alone.
-# Owner, 2026-12-15: fpv (the camera fixed to the airframe: it looks where the drone looks), 40 degrees down.
+# Owner, 2026-12-18: follow on purpose (steadier, and the pitch that follows the height needs it), as drone 1 flew
+# on 2026-12-18 at 35 degrees down. Until 2026-12-20 this file still said fpv, 40 degrees down (owner, 2026-12-15):
+# a drone installed from it could not fly a standoff.
 gimbal:
-  mode: fpv                            # lock | follow | fpv (follow: the node must declare the camera stabilised: pitch_roll)
-  pitch_deg: -40                       # negative is down; in fpv against the airframe (-90..25)
+  mode: follow                         # lock | follow | fpv (follow: the node must declare the camera stabilised: pitch_roll)
+  pitch_deg: -35                       # negative is down; in follow against the horizon (-90..25)
   host: 192.168.144.25                 # the camera's SDK address (UDP)
   port: 37260
   timeout_s: 1                         # per try of one request
@@ -165,6 +168,15 @@ gimbal:
     min_pitch_deg: -55                 # the steepest ever commanded (drone 1: its landing leg is in view at -60)
     max_pitch_deg: -30                 # the shallowest
     poll_s: 1                          # how often the node is asked what it wants
+
+# The node's local target stream, which the standoff is steered on (README "Guidance stream"). ON: every drone
+# with this camera flies visits. Every other value is the code's default (config.example.yaml lists them).
+guidance:
+  enabled: true
+  # The ground-distance check for a re-acquisition (round 7): on for every drone with a camera (owner, 2026-12-19);
+  # the code's default stays off.
+  ground_gate:
+    enabled: true
 
 # The picture with the detections drawn on it, sent as MPEG-TS over UDP to one ground station (README "Video
 # out"). OFF here: only drone 1 carries the SIYI HM30. `deploy/install.sh --video IP[:PORT]` turns it on and

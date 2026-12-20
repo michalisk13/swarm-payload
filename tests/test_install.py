@@ -60,7 +60,7 @@ def test_a_drone_without_the_video_link_gets_the_camera_and_nothing_else(tmp_pat
     assert pi.config.read_text() == TEMPLATE
     cfg = load(pi.config)
     assert not cfg.video_out.enabled and cfg.gimbal is not None
-    assert (cfg.gimbal.mode, cfg.gimbal.pitch_deg) == ("fpv", -40)
+    assert (cfg.gimbal.mode, cfg.gimbal.pitch_deg) == ("follow", -35) and cfg.guidance.enabled
     assert allowed(pi) == ["192.168.144.25"] and "TasksMax" not in pi.dropin.read_text()
     unit = (pi.systemd / "swarm-payload.service").read_text()
     assert "IPAddressDeny=any" in unit and "IPAddressAllow=localhost" in unit
@@ -139,7 +139,7 @@ def test_a_configuration_that_does_not_load_is_never_enabled_and_the_network_is_
     pi = Pi(tmp_path, token=True)
     assert pi.run("install.sh", "--camera", "siyi-a8").returncode == 0
     before = pi.dropin.read_text()
-    pi.config.write_text(pi.config.read_text().replace("mode: fpv", "mode: spin"))
+    pi.config.write_text(pi.config.read_text().replace("mode: follow", "mode: spin"))
     done = pi.run("install.sh", "--start")
     assert done.returncode == 1 and "the network drop-in is left as it was" in done.stdout
     assert pi.dropin.read_text() == before and "systemctl enable swarm-payload.service" not in pi.calls("systemctl")
