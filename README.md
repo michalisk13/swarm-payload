@@ -1069,7 +1069,8 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   it was detected: position through the matrix, velocity through its Jacobian, variance plus `h_sigma_px` (1.5 px)
   per transition (`ego-measured`). A transition that could not be measured (blind, featureless, a gap) gives no
   matrix and **no guess**: the variance grows by `noh_sigma_px` (25 px) instead and the position stays
-  (`ego-failed`). The velocity moves the position for the first 0.3 s of coasting only. The camera's attitude
+  (`ego-failed`); from that frame until the next real detection the track's place is a held one, not a carried one
+  (`Track.carry_measured` false), and the ground-distance gate below has no prior. The velocity moves the position for the first 0.3 s of coasting only. The camera's attitude
   (`Session attitude_at`, with `track.rotation_shift`) is a backup for a frame without a measurement and is **not
   wired on the drone**: the node answers a pose only for a past instant (about 0.5 s later, API v2 section 4.3), the
   frames are sent within 100 ms, and no capture-time stamp of the gimbal's yaw exists in this app, so none can be
@@ -1179,7 +1180,24 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   **Fail closed in the only sense that is safe:** without a fresh height (`height_max_age_s`), a pitch, a ray at least
   `min_depression_deg` below the horizon, or the local scale, the check says so (`ground-gate-unavailable:<why>`, in
   the counters and `status().guidance.ground_gate`) and the pixel gate alone decides; it never accepts or refuses on
-  missing data. **Sources** (what the app has): the height is the node's `alt_rel_home_m`, i.e. **height above home,
+  missing data. **The prior is data too (fix of 2026-12-20).** The box is compared with the place the track was
+  CARRIED to through the camera's measured motion. When any frame since the last real detection had no measured motion
+  (no matrix: the measure ran over `ego_budget_ms`, blur, too few features, the chain restarted after a dropped frame;
+  or no measure at all: OpenCV missing, a frame without pixels), the place was only held and nothing states how far
+  the picture went meanwhile: the answer is `ground-gate-unavailable:camera-motion-unmeasured` and the pixel gate
+  decides, until the next real detection makes the place a measured one again (`Track.carry_measured`,
+  `groundgate.evaluate`). Before this the gate refused against the held place, and because a refused box never
+  corrects the place it refused the true target pad on every frame for `relock_window_s` (15 s), longer than the
+  node keeps asking (3 target servos, 5 s per acquire, an 8 s freeze): a target pad back 70 or 100 px higher or 150 px
+  to the side after 10 frames without a matrix was never measured again in 20 s and all three servos were spent
+  (`tests/test_groundgate.py`, a real `Session` with the node played; with the fix it is measured on its first frame
+  back, as with the gate off). **The price, said plainly:** on those frames the gate does not protect either: a
+  lookalike inside the pixel gate is taken as it was before round 7. On the 2026-12-18 recordings the service's own
+  measure gave no matrix on 28 of 4,449 frames (0.6 %, three segments of recording 20261208T055553Z-11, laptop, no
+  time budget; **the Pi's rate with the 25 ms budget is not measured**, counters `guidance:ego-failed` and
+  `guidance:ego-motion-overrun`). `guidance.ground_gate.enabled: true` with `guidance.ego_motion: false` is refused
+  when the configuration is read (the gate could never decide), and a measure that is asked for but cannot be
+  imported is the readiness reason `guidance:ground-gate-no-motion-measure`. **Sources** (what the app has): the height is the node's `alt_rel_home_m`, i.e. **height above home,
   not above ground**, polled by `groundgate.HeightSource` (one pose lookup every `height_poll_s`, at an instant the node
   can bracket; its own supervised worker "height", own request budget); on sloping ground it is wrong by the slope times
   the distance from home, and `sigma_height_m` (3, assumed) plus `climb_mps` times the reading's age cover it. The
@@ -1220,6 +1238,20 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   reappears, an oracle): the target pad is taken back at the frame it reappears with the gate off and on (0 extra
   frames, 3 in one loss with a red distractor in view, equal off and on); a distractor 10 m behind never took the lock
   in those replays even with the gate off, so they cannot show the gate's benefit: the 172-frame replay and the tests do.
+  **Replay of real pictures (2026-12-20, `tools/groundgate_replay.py`, laptop; simulated inputs are named, nothing
+  here is a flight).** The recording's pictures go through the default blind check, the service's `EgoMotion` and a
+  real `Session` with the gate on; the detector is a red-blob stand-in (not the Hailo model), the height and
+  depression are ASSUMED (35 m, 35 degrees; the recording does not carry them), the node is played. The real 2.0 s
+  blind spell (segment 00004, frames 622 to 672, 51 concealed frames): the measure spans it (100 features followed, 99
+  agreeing), the target pad is taken back on the first frame after it under the same track id with
+  `ground-accepted` and no refusal, also at 20 m / 47 degrees and 40 m / 30 degrees
+  (`tests/test_groundgate_replay.py` replays the saved inputs, `tests/data/blind_spell_seg4_560_760.json.gz`); with
+  that one measure discarded (the labelled bad end, assumed: a Pi over its budget on that frame) the gate is
+  unavailable and the pixel gate takes it back on the same frame. Frames 0 to 620 of the same segment with the
+  stand-in's box withheld for 10 frames in every 50: 12 re-acquisitions, 12 `ground-accepted`, 0 refused, one track
+  id. Carried over 0.3 to 3 s of really measured motion (the review's scan, three segments, 204 to 291 samples per
+  gap), the red sheet's carried place was wrong by 1.0 to 5.1 px median, 17.6 px at most, and the gate refused none
+  at 30, 35 and 40 m with 35 degrees assumed.
   **Cost** (`python tools/groundgate_bench.py`, laptop, 2 cpus, 5,000 runs): `make_view` 0.0015 ms, `height_at` 0.0004 ms,
   one candidate 0.034 ms median (0.043 p99), six candidates 0.21 ms median (0.24 p99, 0.50 max); the Pi 5 is to be run
   with the same script. **Known limits, accepted for Monday (owner, 2026-12-19):** a red object 10 m behind after a
@@ -1228,7 +1260,15 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   replay's camera motion is the track's own carry model, not the app's `EgoMotion` on the flights' pictures; no
   second red target pad, run-in and dive only partly covered (the replay samples every 10th frame of all red
   detections with a known height, the gimbal pitch from the 2 s status records); a pitch known only from the read-back is as good as
-  the gimbal's 30 s recheck keeps it within `gimbal.tolerance_deg`. **Seams, not built:** the height and the attitude
+  the gimbal's 30 s recheck keeps it within `gimbal.tolerance_deg`. **A refusal is not bounded in time (decided
+  2026-12-20, open for the owner):** where the motion WAS measured on every frame, a box the gate refuses is refused
+  on every frame while it stays where it is and the prior lives (`relock_window_s`), which is right for a lookalike
+  and wrong for the true target pad if the carried place itself is wrong (a measure that followed the airframe or a
+  moving background: drone 1 has no airframe mask yet) or if the true target pad is further than the 12.5 m ceiling
+  allows for any other reason. The position alone cannot tell the two cases apart, so a rule like "after N refusals
+  the prior is dropped" would hand the lock to the lookalike after N frames in exactly the case the gate exists for;
+  locking the wrong object is the owner's decision (AGENTS.md rule 2), so no such rule is built. Each refusal is
+  logged (`guidance-ground-refused` with metres and chi-square) and counted. **Seams, not built:** the height and the attitude
   come in through two callables (`GuidanceLink.height_at`, `GuidanceLink.attitude_at`) that the pose stream
   (`feat/pose-stream`) and the gimbal's per-frame 0x25 angles can replace without touching the gate; the ground
   place is relative (forward, right) and becomes north/east by one rotation once a heading exists; the check is keyed

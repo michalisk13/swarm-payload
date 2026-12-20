@@ -388,13 +388,17 @@ class GroundGateConfig:
     and an association. OFF by default: off is exactly the pixel gate of before. On, a box is also compared with the
     followed target pad's predicted place in metres on the ground (along the line of sight from the height and the
     camera's depression, sideways from the pixel offset), and refused when it is further than the chi-square gate
-    or `ceiling_m`. Without a fresh height, a depression, or a ray that meets the ground the pixel gate alone decides,
-    counted `ground-gate-unavailable:<why>`: it never accepts blindly and never refuses blindly.
+    or the ceiling (`ceiling_frac` times `spacing_m` metres; there is no setting for the product). Without a fresh
+    height, a depression, a ray that meets the ground, or a place carried through a camera motion that was measured
+    on every frame since the last detection (`guidance.ego_motion`, which this option needs: the pair
+    `ground_gate.enabled: true`, `ego_motion: false` is refused) the pixel gate alone decides, counted
+    `ground-gate-unavailable:<why>`: it never accepts blindly and never refuses blindly.
 
     Every sigma is an ASSUMED value (README "Ground-distance gate" says which were measured): the height is the
     node's height above HOME, not above ground, so on sloping ground it is wrong by the slope times the distance
-    from home. `spacing_m` is the site design's distance between target pads (25 m); it only sizes the ceiling
-    (`ceiling_m` = `ceiling_frac` of it) and correctness does not depend on it."""
+    from home. `spacing_m` is an ASSUMED site number (25 m between target pads at the 2026-12-18 site; missions do not
+    state one); it only sizes the ceiling (`ceiling_frac` of it, 12.5 m), which refuses whatever the covariance
+    says."""
 
     enabled: bool = False
     chi2: float = 13.8  # two degrees of freedom, 99.9 %
@@ -1079,6 +1083,12 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
     if out.enabled and len(set(reports.subjects.values())) > MAX_GUIDANCE_LABELS:
         raise ConfigError(f"{s.where}.enabled: the stream takes at most {MAX_GUIDANCE_LABELS} different subjects "
                           "(reports.subjects)")
+    if out.ground_gate.enabled and not out.ego_motion:
+        # A dependent option, refused like `gimbal.tilt.dynamic` without follow: the ground check judges a box against
+        # the place the measured camera motion carried the track to; with the measure off it has no prior and could
+        # only ever answer "unavailable" (before 2026-12-20 it refused the true target pad instead).
+        raise ConfigError(f"{s.where}.ground_gate.enabled: needs {s.where}.ego_motion (the ground check compares a box "
+                          "with the place the camera's measured motion carried the target pad to)")
     return out
 
 

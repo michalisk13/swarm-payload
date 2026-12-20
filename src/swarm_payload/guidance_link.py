@@ -17,7 +17,8 @@ the connection, the clock, the reconnects and what the service reports about all
   token belongs to as the app, and refuses any client without the `app` scope (403).
 - **Readiness** says why the stream cannot serve: `guidance:<code>` while there is no welcomed session, and
   `guidance:frame-age`, `guidance:capture-sigma`, `guidance:low-rate` when this camera does not meet the
-  limits the node sent.
+  limits the node sent; `guidance:ground-gate-no-motion-measure` when `guidance.ground_gate` is on and the
+  camera-motion measure it needs cannot run.
 """
 
 from __future__ import annotations
@@ -81,6 +82,7 @@ BRIDGE_CONFIDENCE = 0.3  # the most `confidence_pct` a template find is sent wit
 MAX_TEMPLATES = 6  # appearance templates kept (the followed track, the lost lock's, a few before)
 FIT_REASONS = ("frame-age", "capture-sigma", "low-rate")
 STARTING = "starting:guidance"
+NO_MOTION_MEASURE = "guidance:ground-gate-no-motion-measure"
 
 Connect = Callable[..., WsConnection]
 
@@ -151,6 +153,12 @@ class GuidanceLink:
                                              else tuple(r.rect for r in cfg.reports.airframe_mask)))
             except ImportError:
                 health.count("guidance:ego-motion-unavailable")
+                if cfg.guidance.ground_gate.enabled:
+                    # What the configuration cannot see (it refuses the gate with `ego_motion: false`): the measure is
+                    # asked for and cannot run. The gate then never has a prior and answers `unavailable` every time;
+                    # that a configured check is not working is a readiness reason, for the whole run.
+                    health.degrade(NO_MOTION_MEASURE, "guidance.ground_gate is on but the camera-motion measure "
+                                   "cannot run (OpenCV is missing): the pixel gate alone decides every re-acquisition")
         # Set by the app when the gimbal's tilt may follow the height (GimbalKeeper.stamp): for a frame captured
         # at an instant, whether it may be sent and the pitch it must state. None here: nothing is ever stated.
         self.stamp: Callable[[int], tuple[bool, float | None]] | None = None

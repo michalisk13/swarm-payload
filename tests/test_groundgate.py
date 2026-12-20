@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("jsonschema", reason="the contract's schema needs jsonschema (pyproject extra dev)")
 from conftest import make_config
-from guidance_fakes import frame, pad
+from guidance_fakes import acquire, frame, granted, pad, released
 from test_guidance import MODEL, PERIOD_S, SUBJECTS, Rig, pan
 
 from swarm_payload.config import GroundGateConfig
@@ -292,3 +292,164 @@ def test_roll_of_ten_degrees_moves_the_sideways_offset_and_the_covariance_covers
     loose = check(rolled, CFG, right, ray(800, 460), (1e-6, 1e-6)).chi2
     hard = check(narrow, tight, right, ray(800, 460), (1e-6, 1e-6)).chi2
     assert loose is not None and hard is not None and loose < hard
+
+
+# ---- a prior that cannot be trusted: frames whose camera motion was not measured ---------------------------
+#
+# The defect (review of 2026-12-20, proven with a real guidance.Session): the gate compared a box with the carried
+# place also when the place had only been HELD (no homography for a frame: a Pi over `ego_budget_ms`, blur, a
+# restarted chain, `guidance.ego_motion: false`, OpenCV missing). A refused box never corrects the place, so the true
+# target pad was refused on every frame until `relock_window_s` (15 s), longer than the node keeps asking.
+
+# The node's side of a standoff, as swarm-orchestrator's mission/visit.py states it (the export of 2026-12-20):
+# a lock is released `lost` after the contract's lost_after_ms (3 s) without a visible measurement, an acquire waits
+# `acquire_expires_ms` (5 s), and STANDOFF_ATTEMPTS is 3 target servos per standoff.
+NODE_LOST_AFTER_S, NODE_ACQUIRE_MS, NODE_ATTEMPTS = 3.0, 5000, 3
+STILL = pan(0.0)  # the camera's motion, measured: none
+HIDDEN_FRAMES = 10  # 0.4 s without a detection: past the velocity horizon (0.3 s), so its return is a re-acquisition
+
+
+def comes_back(on: bool, dx: float, dy: float, hidden: Any, seconds: float = 20.0) -> tuple[float | None, int, Rig]:
+    """A lock on the target pad at (640, 300), from 35 m with the camera 35 degrees down; no detection for
+    HIDDEN_FRAMES frames whose camera motion is `hidden` (an EgoResult, or None: nobody measures it); then the SAME
+    target pad is detected (dx, dy) pixels from where it was, on every frame, with the camera's motion measured as
+    none. The node is played as above. Returns (seconds until the next visible measurement or None, target servos
+    the node used, the rig)."""
+    r = Rig(confirm=(3, 5))
+    if on:
+        r.s.ground_cfg = CFG
+    ground, why = make_view(CFG, 35.0, 0.5, -35.0, False, 0.0, 15.0, 1.0)
+    grants = [0]
+
+    def step(*detections: Any, ego: Any = STILL) -> list[dict[str, Any]]:
+        r.clock.advance(PERIOD_S)
+        obs = observe(frame(age_ms=r.age_ms, now_ns=r.clock(), sigma_us=r.sigma_us), detections, MODEL, SUBJECTS)
+        obs = replace(obs, ground=ground, ground_why=why)
+        if ego is not None:
+            obs = replace(obs, ego=ego, frame_width=1280)
+        out = r._keep(r.s.on_frame(obs, r.clock()))
+        for m in out:
+            if m["type"] == "candidate" and r.s.lock is None:
+                grants[0] += 1
+                r.node(granted(m["track_id"], f"L{grants[0]}"))
+        return out
+
+    r.node(acquire("req-1"))
+    for _ in range(25):
+        step(pad(x=640, y=300), ego=STILL if hidden is not None else None)
+    assert r.s.lock is not None
+    for _ in range(HIDDEN_FRAMES):
+        step(ego=hidden)
+    start = r.clock()
+    last_visible, servos = start - HIDDEN_FRAMES * int(PERIOD_S * 1e9), 1
+    while (r.clock() - start) / 1e9 < seconds:
+        out = step(pad(x=640 + dx, y=300 + dy), ego=STILL if hidden is not None else None)
+        if any(m["type"] == "measurement" and m["visible"] for m in out):
+            return (r.clock() - start) / 1e9, servos, r
+        lost = r.s.lock is not None and (r.clock() - last_visible) / 1e9 > NODE_LOST_AFTER_S
+        if lost:
+            assert r.s.lock is not None
+            r.node(released(r.s.lock.lock_id, "lost"))
+            last_visible = r.clock()
+        if r.s.lock is None and r.s.acquire is None and servos < NODE_ATTEMPTS:
+            servos += 1
+            r.node(acquire(f"req-{servos}", expires_ms=NODE_ACQUIRE_MS))
+        r.s.last_rx_ns = r.clock()  # the node's 2 Hz guidance_state, not played
+        r.tick()
+    return None, servos, r
+
+
+@pytest.mark.parametrize(("dx", "dy"), [(0, -70), (0, -100), (150, 0)])
+def test_the_true_target_pad_is_measured_again_at_once_after_frames_whose_motion_was_not_measured(
+        dx: float, dy: float) -> None:
+    """Fails before the fix: with the gate on the target pad was refused (`ground-refused:ceiling`, 315 times) for
+    the whole 20 s, all three of the node's target servos were spent and no visible measurement was ever sent again;
+    with the gate off it was measured on its first frame back. Now the gate says it has no prior and the pixel gate
+    decides, as with the gate off."""
+    from swarm_payload.egomotion import EgoResult  # noqa: PLC0415
+
+    off_back, off_servos, _ = comes_back(False, dx, dy, EgoResult(None))
+    back, servos, r = comes_back(True, dx, dy, EgoResult(None))
+    assert off_back == pytest.approx(PERIOD_S) and off_servos == 1  # the pixel gate takes it on the first frame
+    assert back == off_back and servos == 1  # and so does the ground gate now
+    assert r.counts["ground-gate-unavailable:camera-motion-unmeasured"] >= 1
+    assert not any(k.startswith("ground-refused") for k in r.counts) and r.counts["track-lost"] == 0
+    assert r.s.status()["ground_gate"]["ground-gate-unavailable:camera-motion-unmeasured"] >= 1
+
+
+def test_without_any_camera_motion_measure_the_ground_gate_never_refuses() -> None:
+    """`guidance.ego_motion: false`, OpenCV missing, frames without pixels: no frame carries a measure at all, the
+    track's place is never moved and `carry_var` stays 0, so before the fix a target pad only 30 px from where it was
+    (a drone's own drift in 0.4 s) was refused `far` on every frame for 20 s."""
+    back, servos, r = comes_back(True, 0, -30, None)
+    assert back == pytest.approx(PERIOD_S) and servos == 1
+    assert r.counts["ground-gate-unavailable:camera-motion-unmeasured"] >= 1
+    assert not any(k.startswith("ground-refused") for k in r.counts)
+
+
+def test_with_the_motion_measured_on_every_frame_a_box_far_from_the_carried_place_is_still_refused() -> None:
+    """The gate keeps its teeth where it has a prior: the camera's motion was measured (as none) on every frame, so a
+    red box 100 px up the picture (about 20 m further along the ground from 35 m at 35 degrees) is another object.
+    It is refused for as long as it is the only one, exactly as before the fix (this is the lookalike's case: the
+    position alone cannot tell it from a target pad whose carried place is wrong, see the README's known limits)."""
+    back, _, r = comes_back(True, 0, -100, STILL, seconds=6.0)
+    assert back is None
+    assert r.counts["ground-refused:ceiling"] + r.counts["ground-refused:far"] > 100
+    assert r.counts["ground-gate-unavailable:camera-motion-unmeasured"] == 0
+
+
+def test_one_unmeasured_frame_is_enough_and_the_next_real_detection_restores_the_prior() -> None:
+    """`Track.carry_measured`: one frame without a matrix among measured ones leaves the place un-carried (the gate
+    is unavailable, the pixel gate takes the box); the detection taken makes the place a measured one again, and
+    from there the gate refuses a lookalike 10 m behind as it always did."""
+    from swarm_payload.egomotion import EgoResult  # noqa: PLC0415
+
+    r = Rig()
+    r.s.ground_cfg = CFG
+    v = view()
+
+    def step(*detections: Any, ego: Any = STILL) -> None:
+        r.clock.advance(PERIOD_S)
+        obs = observe(frame(age_ms=r.age_ms, now_ns=r.clock(), sigma_us=r.sigma_us), detections, MODEL, SUBJECTS)
+        r._keep(r.s.on_frame(replace(obs, ground=v, ground_why="", ego=ego, frame_width=1280), r.clock()))
+
+    r.lock()
+    for _ in range(10):
+        step(pad(x=640, y=360))
+    for i in range(40):
+        step(ego=EgoResult(None) if i == 20 else pan(0.0))  # one overrun in 1.6 s
+    assert r.s.track is not None and not r.s.track.carry_measured
+    step(pad(x=640, y=360))  # the target pad, where it was
+    assert r.counts["ground-gate-unavailable:camera-motion-unmeasured"] == 1 and r.counts["track-reattached"] == 1
+    assert r.s.track.carry_measured and r.s.track.carry_var == 0.0
+    for _ in range(40):
+        step()
+    step(pad(x=640, y=behind_y(10)))
+    assert r.counts["track-reattached"] == 1
+    assert r.counts["ground-refused:far"] + r.counts["ground-refused:ceiling"] == 1
+
+
+def test_a_frame_the_session_drops_out_of_order_leaves_the_place_uncarried() -> None:
+    """The camera's motion was measured INTO a frame the session then drops (captured no later than the last one):
+    that motion is never applied, so the next matrix carries the place from the wrong picture. The place is marked
+    un-carried instead of trusted."""
+    r = Rig()
+    r.s.ground_cfg = CFG
+    r.lock()
+    r.see(pad(), ego=pan(0.0))
+    assert r.s.track is not None and r.s.track.carry_measured
+    r.see(ego=pan(0.0))
+    assert r.s.track.carry_measured
+    stale = observe(frame(age_ms=500.0, now_ns=r.clock(), sigma_us=500), [], MODEL, SUBJECTS)
+    assert r.s.on_frame(replace(stale, ego=pan(30.0), frame_width=1280), r.clock()) == []
+    assert r.counts["dropped:out-of-order-frame"] == 1 and not r.s.track.carry_measured
+
+
+def test_the_ground_gate_without_the_motion_measure_is_refused_when_the_configuration_is_read() -> None:
+    """A dependent option, like `gimbal.tilt.dynamic` without follow: the gate has no prior without the measure."""
+    from swarm_payload.config import ConfigError  # noqa: PLC0415
+
+    with pytest.raises(ConfigError, match=r"ground_gate\.enabled: needs config\.guidance\.ego_motion"):
+        make_config(guidance={"ego_motion": False, "ground_gate": {"enabled": True}})
+    assert make_config(guidance={"ego_motion": False}).guidance.ground_gate.enabled is False  # each alone is fine
+    assert make_config(guidance={"ground_gate": {"enabled": True}}).guidance.ego_motion is True

@@ -648,6 +648,29 @@ def test_the_link_sets_opencv_to_the_configured_thread_count(server: FakeWsServe
     assert cv2.getNumThreads() == 1
 
 
+def test_the_ground_gate_without_a_motion_measure_that_can_run_is_a_readiness_reason(
+        server: FakeWsServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The configuration refuses the gate with `ego_motion: false`; what it cannot see is a measure that is asked for
+    and cannot be imported (no OpenCV). The gate then answers `unavailable` every time (tests/test_groundgate.py), and
+    readiness says for the whole run that a configured check is not working."""
+    import sys  # noqa: PLC0415
+
+    monkeypatch.setitem(sys.modules, "swarm_payload.egomotion", None)  # `from .egomotion import ...` raises ImportError
+    cfg = make_config(node={"url": server.url}, guidance={"enabled": True, "ground_gate": {"enabled": True}})
+    health = Health(time.monotonic)
+    link = GuidanceLink(cfg, TokenSource("tok-1", None), NodeContext(), health, Metrics(), time.monotonic_ns)
+    try:
+        assert link._ego is None and health.has("guidance:ground-gate-no-motion-measure")
+        assert health.counters["guidance:ego-motion-unavailable"] == 1
+        plain = Health(time.monotonic)
+        off = make_config(node={"url": server.url}, guidance={"enabled": True})
+        other = GuidanceLink(off, TokenSource("tok-1", None), NodeContext(), plain, Metrics(), time.monotonic_ns)
+        other.close()
+        assert not plain.has("guidance:ground-gate-no-motion-measure")  # only with the gate on
+    finally:
+        link.close()
+
+
 def _compare_rig(subjects: list[str], sleep_s: float = 0.0) -> tuple[Any, Any, Any, list[str], list[Any]]:
     """A link's `_compare` over boxes of the given subjects (detector order), the followed one at x 1000."""
     import swarm_payload.guidance_link as gl  # noqa: PLC0415

@@ -643,6 +643,7 @@ class Session:
             # A frame captured no later than the last one taken (a backlog flushed in the wrong order, a stream timed
             # from its arrival): it would put the track back at an older place, and never reaches it.
             self.count("dropped:out-of-order-frame")
+            self.unmeasured_frame()  # the camera's motion was measured into this frame and is not applied
             return []
         self._last_frame_ns = obs.capture_mono_ns
         self._ground, self._ground_why = obs.ground, obs.ground_why
@@ -674,13 +675,27 @@ class Session:
         motion since the last frame, measured from the picture, whether or not it was detected in this one."""
         self._ego_frame = obs.ego is not None
         if obs.ego is None or obs.frame_width <= 0:
+            self.unmeasured_frame()
             return
-        done: set[int] = set()
-        for track in (self.track, self.prior, self.carried, self.acquire.prior if self.acquire else None):
-            if track is not None and id(track) not in done:
-                done.add(id(track))
-                track.coast(obs.capture_mono_ns, obs.ego.h, obs.frame_width)
+        for track in self._held():
+            track.coast(obs.capture_mono_ns, obs.ego.h, obs.frame_width)
         self.count("ego-measured" if obs.ego.h is not None else "ego-failed")
+
+    def _held(self) -> list[Track]:
+        """Every track this session holds, once each: the followed one, a lost lock's, one waiting for an acquire."""
+        out: list[Track] = []
+        for track in (self.track, self.prior, self.carried, self.acquire.prior if self.acquire else None):
+            if track is not None and not any(track is other for other in out):
+                out.append(track)
+        return out
+
+    def unmeasured_frame(self) -> None:
+        """A frame went by that the held tracks were not carried through: nobody measured the camera's motion (the
+        measure is off, OpenCV is missing, the frame has no pixels), or the frame was dropped after the measure was
+        taken from it (out of order here, a failed stage in the link). Their places are then held, not carried, and
+        the ground check says `unavailable:camera-motion-unmeasured` until the next real detection (track.py)."""
+        for track in self._held():
+            track.hold()
 
     def exclude_box(self, frame_width: int) -> tuple[float, float, float, float] | None:
         """Where the target is expected, in the frame's pixels: its box is kept out of the camera-motion
@@ -761,7 +776,8 @@ class Session:
         is where the target pad should be in metres. Asked of a re-acquisition and a relock only: a track held frame to
         frame has a tight pixel gate and its own target pad in view, the lookalike 25 m behind is a problem of a lock
         that was lost. Off (`ground_cfg` None) it is always True. Without what it needs
-        (a fresh height, a depression, a ray below the horizon, the camera's local scale) the pixel gate alone decides
+        (a fresh height, a depression, a ray below the horizon, the camera's local scale, and a place carried through
+        a camera motion that was measured on every frame since the last detection) the pixel gate alone decides
         and the reason is counted: the check never accepts or refuses on missing data."""
         cfg = self.ground_cfg
         if cfg is None:
@@ -816,8 +832,7 @@ class Session:
 
     def tracking(self) -> bool:
         """Is any track held (followed, a lost lock's, or waiting for an acquire) for the camera's motion to carry."""
-        return any(t is not None for t in (self.track, self.prior, self.carried,
-                                           self.acquire.prior if self.acquire else None))
+        return bool(self._held())
 
     def reference_subject(self) -> str | None:
         """The subject (colour) of the followed track, else the lost lock's: the one the template belongs to."""
