@@ -12,7 +12,12 @@ serial device, never sends a flight command, and opens no listening socket.
 Beyond loopback it reaches two things, each only when the configuration names it, and the installed unit
 allows exactly those addresses: an Ethernet camera (the SIYI A8 mini: its RTSP stream, and its SDK port to
 keep the gimbal's mode and angle), and on the demo drone one ground station that receives the processed
-video. Start at [Running as a service with the SIYI A8 mini](#running-as-a-service-with-the-siyi-a8-mini).
+video.
+
+**Setting up or checking a drone's forward camera? Use [docs/camera-guide.md](docs/camera-guide.md).** It is the one
+procedure, in order: checklist, exact commands, pass criteria, where each result is stored, when to redo what.
+This README is the reference behind it: how the app works, what each setting means, and the measurements the
+values come from. It holds no procedure of its own; where a section used to carry one, it now points to the guide.
 
 ## How the pieces fit
 
@@ -366,8 +371,8 @@ camera:
     transport: udp              # udp | tcp
     transport_api: ffmpeg       # ffmpeg | gstreamer: which OpenCV VideoCapture backend opens it
     codec: h265                 # h264 | h265 (builds the GStreamer pipeline; FFmpeg reads it from the SDP)
-    latency_ms: 200             # PLACEHOLDER, not measured: bench step W4 measures it. Required, no default
-    latency_sigma_ms: 50        # PLACEHOLDER, not measured: W4. Required, no default
+    latency_ms: 200             # EXAMPLE for a camera not measured yet. Required, no default. The A8 mini's
+    latency_sigma_ms: 50        # measured 132 and 25 are in deploy/config.siyi_a8.yaml (docs/camera-guide.md 4.2)
     # stream_clock_sigma_ms: 15 # set: the capture time comes from the stream's own timestamps (below)
     stall_timeout_s: 3          # 0.5..30
     max_frame_age_ms: 200       # 10..5000
@@ -587,11 +592,12 @@ instead: it is the same installer with the camera's options.
    the next 401.
 4. The node's drone profile must declare the front camera, or bearing reports answer 409 and the status
    shows `camera-not-declared`. In the node's config, top-level `cameras` (swarm/config.py CameraConfig):
-   `id: front` (= `camera.camera_id`), `roll_deg`/`pitch_deg`/`yaw_deg` as fitted (body FRD, Z-Y-X; the
-   node's default `pitch_deg` is -90, looking down: set 0 for the front camera; it must match
-   `camera.mount` within `tolerance_deg`), `offset_m`, `hfov_deg`/`vfov_deg` or `fx_px`/`fy_px`/`cx_px`/
-   `cy_px` (+ `distortion`), `width_px`/`height_px`, `attitude_sigma_deg`. The example config shows the
-   block. The signed mission must grant the app `bearing_sighting.v1` and name the subjects.
+   `id: front` (= `camera.camera_id`), a `mount` block with `roll_deg`/`pitch_deg`/`yaw_deg` as fitted (body
+   FRD, Z-Y-X; negative pitch is down; it must match `camera.mount` within `tolerance_deg`) and `offset_m`,
+   an `intrinsics` block with `width_px`/`height_px`, `hfov_deg`/`vfov_deg` and, when calibrated,
+   `fx_px`/`fy_px`/`cx_px`/`cy_px` (+ `distortion`), and `attitude_sigma_deg`. What must agree between the two
+   files: [docs/camera-guide.md](docs/camera-guide.md) section 5.6. The signed mission must grant the app
+   `bearing_sighting.v1` and name the subjects.
 5. The team's model: copy the `targets_rgb_640` folder (the `.hef` with its `metadata.yaml` and
    `nms_config.json`) to `/opt/swarm-payload/models/` (the service cannot read home directories) and set
    `detector.hailo.hef`. Class names come from `metadata.yaml` (`labels`, if given, must equal them in
@@ -617,13 +623,7 @@ the end of this section). The address plan is under [Standalone preview and vide
 
 ### 1. Install
 
-On the drone's Pi, from a checkout of this repository:
-
-```
-deploy/host-setup.sh                 # lists what is missing; changes nothing   (drone 1: add --video)
-sudo deploy/host-setup.sh --apply    # installs it and holds the Hailo packages (drone 1: add --video)
-sudo deploy/install.sh --camera siyi-a8 --model /path/to/targets_rgb_640    # drone 1: add --video 192.168.144.30:5600
-```
+The commands, in order: [docs/camera-guide.md](docs/camera-guide.md) section 5.3. What the two scripts do:
 
 - `host-setup.sh` looks after the host packages: `python3-hailort` exactly 4.23.0-1 (installed when missing,
   never replaced when another version is there, every installed Hailo package held), the Raspberry Pi OS
@@ -649,9 +649,9 @@ sudo deploy/install.sh --camera siyi-a8 --model /path/to/targets_rgb_640    # dr
 |---|---|---|
 | `node.url` | this Pi's node; set by the installer from the node's own configuration | never by hand, unless the installer says it could not |
 | `camera.rtsp` | `rtsp://192.168.144.25:8554/main.264`, TCP, H.265 1280x720 at 25 fps, GStreamer, `latency_ms: 132`, `latency_sigma_ms: 25`, `stream_clock_sigma_ms: 15` (157 measured with the light on 2026-12-16, less about 25 for the monitor) | another camera address, or a new delay measurement |
-| `camera.mount` | pitch -35 (negative is down): **nominal, not calibrated** | after the mount calibration (plan W6); within 5 degrees of `gimbal.pitch_deg` |
-| `gimbal` | `mode: follow`, `pitch_deg: -35` (owner, 2026-12-18; fpv at -40 until 2026-12-20), the SDK at `192.168.144.25:37260` |
-| `guidance` | `enabled: true`, `ground_gate.enabled: true` (round 7; owner, 2026-12-19): a standoff needs the stream | never off on a drone that flies visits | another angle: change it here **and** in `camera.mount` **and** in the node's camera declaration |
+| `camera.mount` | pitch -35 (negative is down): the angle the gimbal is set to, not a measurement (the measured difference is the node's `mount.pitch_offset_deg`) | another angle; it must stay within 5 degrees of `gimbal.pitch_deg` |
+| `gimbal` | `mode: follow`, `pitch_deg: -35` (owner, 2026-12-18; the template said fpv at -40 until 2026-12-20), the SDK at `192.168.144.25:37260` | another angle: change it here **and** in `camera.mount` **and** in the node's camera declaration |
+| `guidance` | `enabled: true`, `ground_gate.enabled: true` (round 7; owner, 2026-12-19) with `spacing_m: 25`, `ceiling_frac: 0.5` stated (a 12.5 m ceiling; owner, 2026-12-20): a standoff needs the stream | never off on a drone that flies visits |
 | `detector.hailo` | `targets_rgb_640/best.hef` and its sha256 | another model |
 | `reports.subjects` | `red`, `blue`, `yellow` to the mission's subject ids | the mission names them differently |
 | `video_out` | **off**; `sink: udp`, `udp_target: 192.168.144.30:5600` | never by hand: `install.sh --video` / `--no-video` |
@@ -677,13 +677,15 @@ the file; the app re-reads it on the next 401. This is not the node's own app ho
 API and nothing else): that sandbox has no way to reach an Ethernet camera, so swarm-payload keeps its own
 unit, and the node's `/healthz` does not list it under `app_processes`.
 
-**What the node and the mission must say** (swarm-orchestrator, release 2026-12-14):
+**What the node and the mission must say** (swarm-orchestrator):
 
-- The node's configuration declares the camera, top-level `cameras`: `id: front`, `pitch_deg: -40`,
-  `yaw_deg: 0`, `roll_deg: 0` (the same mount as `camera.mount`, within `tolerance_deg`), `width_px: 1280`,
-  `height_px: 720`, and the lens (`hfov_deg`/`vfov_deg`, or a calibration). Drone 1's A8 was calibrated
+- The node's configuration declares the camera, top-level `cameras`: `id: front`, and under `mount`
+  `pitch_deg: -35`, `yaw_deg: 0`, `roll_deg: 0` (the same mount as `camera.mount`, within `tolerance_deg`) and,
+  for the gimbal in follow, `stabilised: pitch_roll`; under `intrinsics` `width_px: 1280`, `height_px: 720` and the
+  lens (`hfov_deg`/`vfov_deg`, or a calibration). The full list of what must agree and how to check it:
+  [docs/camera-guide.md](docs/camera-guide.md) section 5.6. Drone 1's A8 was calibrated
   on 2026-12-16 (35 views, rms 0.49 px, 83.9 x 53.6 degrees; with swarm-vio's calibration page) and the result is in
-  that drone's node configuration; every other A8 needs its own (plan W5). Without the declaration bearing reports answer 409
+  that drone's node configuration; every other A8 needs its own (the guide's section 5.5). Without the declaration bearing reports answer 409
   and the status shows `camera-not-declared`; with another mount, `camera-mount-mismatch`.
 - The signed mission's `apps` section grants the client and names the subjects. When a mission has an
   `apps` section, a client it does not list publishes nothing (403 `publish-not-granted`); a subject it
@@ -708,11 +710,7 @@ unit, and the node's `/healthz` does not list it under `app_processes`.
 
 ### 3. Check
 
-```
-sudo deploy/install.sh status
-```
-
-Read-only. One line per check, `ok`, `FAIL`, `warn` or `off`; exit status 0 when none failed:
+`sudo deploy/install.sh status` ([docs/camera-guide.md](docs/camera-guide.md) sections 5.15 and 6). Read-only. One line per check, `ok`, `FAIL`, `warn` or `off`; exit status 0 when none failed:
 
 | Check | Passes when |
 |---|---|
@@ -732,11 +730,9 @@ Before the first start `gimbal` fails if the camera is in another mode (the serv
 
 ### 4. Run
 
-```
-sudo deploy/install.sh --start          # enable at boot and (re)start; refused while the check fails
-journalctl -u swarm-payload -f          # JSON lines
-sudo cat /run/swarm-payload/status.json
-```
+`sudo deploy/install.sh --start` enables the service at boot and (re)starts it; it is refused while the check
+fails ([docs/camera-guide.md](docs/camera-guide.md) section 5.15). The log is `journalctl -u swarm-payload -f`
+(JSON lines); the status is `/run/swarm-payload/status.json`.
 
 ### Gimbal ownership
 
@@ -840,8 +836,11 @@ pitch:
 - **The bounds are this drone's**: `min_pitch_deg` -55 by default because drone 1's own landing leg is in the
   picture at -60.
 
-Not verified on a gimbal: everything above ran against the tests' scripted camera only. Before a flight: the bench
-list in the node's design note, section 9.
+Tested against the tests' scripted camera. On a real gimbal: drone 1 flew with the tilt following the height on
+2026-12-18 (the node's `apps.camera_tilt` events of flights 2 and 3; swarm-orchestrator
+`tests/data/flights/2026-12-18-drone1/README.md`). The bench list in the node's design note, section 9 (the true
+pitch at each tilt), has no recorded result. The per-drone check: [docs/camera-guide.md](docs/camera-guide.md)
+section 5.9.
 
 ### Gimbal attitude stream (`gimbal.attitude_stream`, off by default)
 
@@ -1004,7 +1003,7 @@ scratch root; the doctor's checks against loopback servers. `systemd-analyze ver
 **Verified on drone 1 earlier the same day, outside the service**: the camera read through the same source
 by the preview (10 minutes, 25 fps, detector 12.5 ms) with video to the laptop; the pointing procedure
 through `siyi_cli set-mode fpv --pitch -40`; the delay (240 ms, sigma 25, with the
-four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Camera delay](#camera-delay-led-or-laptop-screen)).
+four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Camera delay](#camera-delay-the-white-flashing-screen-test)).
 
 **Not verified on a drone** (each with the command that would show it):
 
@@ -1022,7 +1021,7 @@ four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Cam
 | The doctor's RTSP `DESCRIBE` against the A8 (LIVE555), and that it does not disturb a running stream | `sudo deploy/install.sh status` while the service runs |
 | `python3-hailort=4.23.0-1` installable from the Pi's archive by `host-setup.sh --apply` | on a Pi without it |
 | The shipped `latency_ms: 132` (measured with the light on a monitor, whose own 10..40 ms is estimated) | `python -m swarm_payload.latency --screen` (section "Camera delay") |
-| Bearings with the nominal -40 mount (not calibrated), the lens on drones other than 1 (not calibrated), fpv in flight | plan W5, W6, then a shadow flight |
+| Bearings with the mount as it was on 2026-12-15 (fpv, nominal -40; since 2026-12-18 follow at -35 with drone 1's measured `pitch_offset_deg`), the lens on drones other than 1 (not calibrated) | [docs/camera-guide.md](docs/camera-guide.md) sections 5.5 and 5.8, then a shadow flight |
 
 ### Recording the camera (raw, no boxes)
 
@@ -1202,11 +1201,12 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   it was detected: position through the matrix, velocity through its Jacobian, variance plus `h_sigma_px` (1.5 px)
   per transition (`ego-measured`). A transition that could not be measured (blind, featureless, a gap) gives no
   matrix and **no guess**: the variance grows by `noh_sigma_px` (25 px) instead and the position stays
-  (`ego-failed`). The velocity moves the position for the first 0.3 s of coasting only. The camera's attitude
+  (`ego-failed`); from that frame until the next real detection the track's place is a held one, not a carried one
+  (`Track.carry_measured` false), and the ground-distance gate below has no prior. The velocity moves the position for the first 0.3 s of coasting only. The camera's attitude
   (`Session attitude_at`, with `track.rotation_shift`) is a backup for a frame without a measurement and is **not
   wired on the drone**: the node answers a pose only for a past instant (about 0.5 s later, API v2 section 4.3), the
   frames are sent within 100 ms, and no capture-time stamp of the gimbal's yaw exists in this app, so none can be
-  proven. The 25 m spacing of the target pads (site design) is not used: the gate must hold without it.
+  proven. No distance between target pads is assumed anywhere: the gate must hold without one.
   **Identity by appearance** (`appearance.py`, `guidance.appearance`, on): a 48 px grey template of the followed
   target (updated with weight 0.3 from accepted detections only, and only from one that looks at least `reacquire_min_similarity` like it, counted `template-update-refused`; a box of another shape is resized to the template's, never swapped in), compared with normalised correlation (the best match within 15 % of the box's size around it, so a box a few pixels off still matches; a box cut by the picture's border is compared by its visible part at the target's scale: measured on synthetic textures 0.56, 0.26, 0.12 for cuts of 10, 25 and 40 px before, 1.0 after, and 0.26 for another object). **The target pad turned** (the drone yawed; third review): the template is also tried turned by 10, 20, 30, 45 and
   60 degrees either way and at 0.7, 0.85, 1.0, 1.2 and 1.4 times `expected` (the track's box is an average of boxes, a
@@ -1250,6 +1250,14 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   nearest is always compared). A box left over is **not proven**: it is marked `uncompared`, counted
   `appearance-skipped`, and never taken on a re-acquisition (`identity-refused:uncompared`; it can be on a later frame);
   this is not the same as a box with no template at all (no OpenCV), which the gate alone decides.
+  **"Nearest" is in the frame's pixels (fix of 2026-12-20).** Until then the expected place was asked for at a frame
+  width of 1 (`Observation.frame_width` was set only with a motion measure, and after the comparison), so the boxes'
+  pixels were measured against a point in frame widths: "nearest first" was "nearest the picture's top-left corner".
+  With a second box of the colour in the picture (drone 1's red leg bands, a roof) and the budget spent, the true
+  target pad could be the one left `uncompared` and refused for that frame, with `visible: false` sent under the lock
+  (`tests/test_guidance_link.py`, through the worker with real pictures: fails before). The observation now always
+  carries the frame's width (`Observation.frame_width_px`, set by `observe`), and a width that is not a positive
+  pixel count is an error, not a default.
   **Identity by box size (round 6, `camera.identity`).** Where grey structure is informative is a property of the camera
   (resolution, optics, compression), so it is a setting, in native pixels of the box (the information it holds), not a
   constant in the code: `size_boundary_px`, `try_penalties`, `veto`, `hue_tolerance` (`config.IdentityConfig`, validated;
@@ -1259,8 +1267,7 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   at lock time, never an absolute hue) **and the position gate does the rest**, and structure may only veto when even
   the best of its tries is under `veto` (the lowest of the real target pad's best tries over the small boxes, 0.23, rounded
   down by a 0.05 step after 0.05 of margin). `uncompared` boxes are still never accepted. Correctness does not depend on
-  the 25 m spacing of the target pads: the gate (`relock_gate`, the chi-square gate) is the position evidence; the
-  spacing could only justify its size. **What the A8 data say** (`tools/identity_calibrate.py` on the four locks, the
+  any spacing of the target pads: the gate (`relock_gate`, the chi-square gate) is the position evidence. **What the A8 data say** (`tools/identity_calibrate.py` on the four locks, the
   evidence is `tests/fixtures/identity_records.json`): structure never reached 95 % recall of the real target pad at under 5 %
   false acceptance at any size class (recall times colour: 0.67, 0.61, 0.81, 0.33, 0.97, 0.88, 0.90 for the classes
   under 1,000, 2,000, 3,500, 5,000, 8,000, 12,000 and above; cumulative from 5,000: 0.92), so the derived boundary is
@@ -1291,7 +1298,8 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   beyond it. Assumed values: the 5 % detector margin, the hue shift, the jitter, the collector's 0.7 to 1.4 ground boxes,
   the 5 and 95 % criteria (`RECALL`, `FALSE_RATE`, set before looking).
 
-  **A new camera** (recalibrate, do not copy the A8's numbers): 1. record a few flights with the camera over the target
+  **A new camera** (recalibrate, do not copy the A8's numbers; the same steps with their pass criterion are
+  [docs/camera-guide.md](docs/camera-guide.md) section 4.4): 1. record a few flights with the camera over the target
   target pad and other ground (the same recorder, any codec you fly with); 2. `python tools/identity_calibrate.py REC1.mp4
   REC2.mp4 ... --colour red --other green --save evidence.json` (several recordings, each with a lock; the first frame
   with a compact blob of the target colour is the lock; `--jitter 0.1 --hue-drift 11.5` runs the bad end); 3. paste the
@@ -1307,12 +1315,30 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   sideways from the pixel offset times range over f), the difference in metres is tested with a chi-square gate (13.8,
   2 dof) on a covariance of the pixel noise, the camera-motion measure's carried error (`Track.carry_var`: the filter's
   velocity and drift terms are NOT used, a target pad does not move on the ground) and the common bias (height, pitch,
-  roll through a numerical Jacobian of the difference), plus a hard ceiling `ceiling_frac` times `spacing_m` (12.5 m of
-  the 25 m site design: it only sizes a ceiling, correctness does not depend on the spacing). Heading is not needed.
+  roll through a numerical Jacobian of the difference). **No distance between target pads is assumed (owner,
+  2026-12-20; "No ceiling unless a spacing is stated" below).** Heading is not needed.
   **Fail closed in the only sense that is safe:** without a fresh height (`height_max_age_s`), a pitch, a ray at least
   `min_depression_deg` below the horizon, or the local scale, the check says so (`ground-gate-unavailable:<why>`, in
   the counters and `status().guidance.ground_gate`) and the pixel gate alone decides; it never accepts or refuses on
-  missing data. **Sources** (what the app has): the height is the node's `alt_rel_home_m`, i.e. **height above home,
+  missing data. **The prior is data too (fix of 2026-12-20).** The box is compared with the place the track was
+  CARRIED to through the camera's measured motion. When any frame since the last real detection had no measured motion
+  (no matrix: the measure ran over `ego_budget_ms`, blur, too few features, the chain restarted after a dropped frame;
+  or no measure at all: OpenCV missing, a frame without pixels), the place was only held and nothing states how far
+  the picture went meanwhile: the answer is `ground-gate-unavailable:camera-motion-unmeasured` and the pixel gate
+  decides, until the next real detection makes the place a measured one again (`Track.carry_measured`,
+  `groundgate.evaluate`). Before this the gate refused against the held place, and because a refused box never
+  corrects the place it refused the true target pad on every frame for `relock_window_s` (15 s), longer than the
+  node keeps asking (3 target servos, 5 s per acquire, an 8 s freeze): with the 12.5 m ceiling of that day a target
+  pad back 70 or 100 px higher or 150 px
+  to the side after 10 frames without a matrix was never measured again in 20 s and all three servos were spent
+  (`tests/test_groundgate.py`, a real `Session` with the node played; with the fix it is measured on its first frame
+  back, as with the gate off). **The price, said plainly:** on those frames the gate does not protect either: a
+  lookalike inside the pixel gate is taken as it was before round 7. On the 2026-12-18 recordings the service's own
+  measure gave no matrix on 28 of 4,449 frames (0.6 %, three segments of recording 20261208T055553Z-11, laptop, no
+  time budget; **the Pi's rate with the 25 ms budget is not measured**, counters `guidance:ego-failed` and
+  `guidance:ego-motion-overrun`). `guidance.ground_gate.enabled: true` with `guidance.ego_motion: false` is refused
+  when the configuration is read (the gate could never decide), and a measure that is asked for but cannot be
+  imported is the readiness reason `guidance:ground-gate-no-motion-measure`. **Sources** (what the app has): the height is the node's `alt_rel_home_m`, i.e. **height above home,
   not above ground**, polled by `groundgate.HeightSource` (one pose lookup every `height_poll_s`, at an instant the node
   can bracket; its own supervised worker "height", own request budget); on sloping ground it is wrong by the slope times
   the distance from home, and `sigma_height_m` (3, assumed) plus `climb_mps` times the reading's age cover it. The
@@ -1320,6 +1346,51 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   in fpv the camera is fixed to the airframe, the drone's own pitch is unknown and `sigma_pitch_body_deg` (8, assumed)
   is used. Roll 0 with `sigma_roll_deg` (assumed; the roll's sign convention was not verified). **Switching:** edit
   `guidance.ground_gate.enabled` and restart the service; off is exactly the pixel gate (`test_off_is_the_pixel_gate_exactly`).
+  **No ceiling unless a spacing is stated (owner, 2026-12-20).** Round 7 also refused any box further than 12.5 m
+  from the carried place whatever the covariance said: half of an assumed 25 m between target pads, one site's layout
+  (target pads are laid 35 m apart now, and a mission states no such distance). That number is gone from the code:
+  `guidance.ground_gate.spacing_m` is optional with no default, and
+  without it the chi-square test alone decides (`ground-refused:far`; the reason `ground-refused:ceiling` cannot
+  occur). A file that states `spacing_m` (1 to 1000 m, what the operator knows of the site) gets the ceiling
+  `ceiling_frac` (0.5) times it exactly as before; `ceiling_frac` without `spacing_m` is refused.
+  `groundgate.check(..., ceiling_m=None)` takes the ceiling as an argument: the seam for its proper source, the
+  mission's own value sent by the node with the acquire (proposed optional field `min_same_colour_separation_m`,
+  absent = no ceiling; **not built**, after Monday, backlog C11). **Monday's install template states the value on
+  purpose** (`deploy/config.siyi_a8.yaml`: `spacing_m: 25`, `ceiling_frac: 0.5`, owner, 2026-12-20), so the drones
+  fly with the 12.5 m ceiling. What that is: a re-found box more than 12.5 m on the ground from where the followed
+  target pad was is not that target pad (a target pad does not move). It only compares boxes of the followed colour,
+  so other colours' target pads do not matter; it tells the target pad from same-colour look-alikes (a roof, the
+  drone's own leg bands). It is stated for the field lay-out, not assumed by the code, and after Monday the value
+  comes from the mission. **What it costs to state none, said plainly: the gate is weaker
+  without the ceiling, and it is nearly nothing at a low height; no other bound was put in its place.** The
+  chi-square test opens as the carried error grows (1.5 px a frame), so it delays a far object rather than keeping
+  it out, and from 10 m the 3 m of assumed height sigma make it refuse nothing inside the picture. Computed
+  2026-12-20 (laptop; `groundgate.check`, A8 fx 712.55, flat ground, the camera's motion measured on every frame of
+  the gap; the target pad at the 102 picture positions of every 10th red box of flight 3, a red object injected
+  behind it along the line of sight, counted where it lies inside the 192 px relock gate; **height and depression
+  are ASSUMED**, so this is a model on real picture positions, not a replay of a flight), refused with the 12.5 m
+  ceiling -> with no spacing stated:
+
+  | height, depression | object | inside the pixel gate | after 1 s | 3 s | 8 s | 15 s |
+  |---|---|---|---|---|---|---|
+  | 30 m, 35 deg | 25 m behind | 46 of 102 | 46 -> 46 | 46 -> 41 | 46 -> 11 | 46 -> 0 |
+  | 35 m, 35 deg | 25 m behind | 56 of 102 | 56 -> 56 | 56 -> 51 | 56 -> 20 | 56 -> 2 |
+  | 40 m, 35 deg | 25 m behind | 90 of 102 | 90 -> 90 | 90 -> 85 | 90 -> 53 | 90 -> 29 |
+  | 30 / 35 / 40 m, 35 deg | 10 m behind | 102 of 102 | 97 / 97 / 95, unchanged | 67 / 65 / 61, unchanged | 26 / 5 / 1, unchanged | 0, unchanged |
+  | 10 m, 35 deg | 13 / 15 / 20 m behind | 28 / 8 / 3 of 102 | all -> 0 | all -> 0 | all -> 0 | all -> 0 |
+  | 10 m, 35 deg | 10 m behind | 38 of 102 | 0 -> 0 | 0 -> 0 | 0 -> 0 | 0 -> 0 |
+  | 10 m, 45 and 55 deg | 10 to 25 m behind | 0 of 102 (the pixel gate keeps them out) | - | - | - | - |
+
+  So round 7's "25 m behind: all refused at every gap" holds without a stated spacing only for a short gap: all at
+  1 s, about nine in ten at 3 s, a quarter to six in ten at 8 s, almost none at 15 s from 30 to 35 m (a third from 40 m).
+  An object 10 m behind was never the ceiling's (it is inside 12.5 m): unchanged. On the optical axis the chi-square
+  test alone first refuses an object 4.5 to 5.5 m behind after 0.4 s, 7 to 8.5 m after 1 s, 13 to 16 m after 3 s
+  (30 to 40 m, 35 degrees), and none inside the picture from 8 s on, or from 10 m at any gap. In a session
+  (`tests/test_groundgate.py`): a box 100 px up the picture (about 20 m further) with the motion measured is refused
+  for 6 s and more with 25 m stated, and for 30 frames (1.2 s) and then taken with none. What still stands between
+  such an object and the lock: the pixel gate, the appearance check, the 15 s relock window, and the node's own
+  anchor gate on the lock's ground point. **The numbers of the next paragraph were measured WITH the 12.5 m ceiling
+  (round 7, before this change); with no spacing stated their "25 m behind" rows weaken as the table says.**
   **Measured on the real 2026-12-18 flights (drone 1, red detections of the payload logs, FC relative altitude, gimbal
   follow, fx 712.55, flat ground; replay `rng.py`-style, two of the three flights had usable red detections and height,
   172 frames sampled, every 10th pad frame, edge boxes included, the gimbal pitch from the status records every 2 s):** the real target pad, carried through a measured camera motion and re-acquired after 1, 3, 8
@@ -1353,6 +1424,20 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   reappears, an oracle): the target pad is taken back at the frame it reappears with the gate off and on (0 extra
   frames, 3 in one loss with a red distractor in view, equal off and on); a distractor 10 m behind never took the lock
   in those replays even with the gate off, so they cannot show the gate's benefit: the 172-frame replay and the tests do.
+  **Replay of real pictures (2026-12-20, `tools/groundgate_replay.py`, laptop; simulated inputs are named, nothing
+  here is a flight).** The recording's pictures go through the default blind check, the service's `EgoMotion` and a
+  real `Session` with the gate on; the detector is a red-blob stand-in (not the Hailo model), the height and
+  depression are ASSUMED (35 m, 35 degrees; the recording does not carry them), the node is played. The real 2.0 s
+  blind spell (segment 00004, frames 622 to 672, 51 concealed frames): the measure spans it (100 features followed, 99
+  agreeing), the target pad is taken back on the first frame after it under the same track id with
+  `ground-accepted` and no refusal, also at 20 m / 47 degrees and 40 m / 30 degrees
+  (`tests/test_groundgate_replay.py` replays the saved inputs, `tests/data/blind_spell_seg4_560_760.json.gz`); with
+  that one measure discarded (the labelled bad end, assumed: a Pi over its budget on that frame) the gate is
+  unavailable and the pixel gate takes it back on the same frame. Frames 0 to 620 of the same segment with the
+  stand-in's box withheld for 10 frames in every 50: 12 re-acquisitions, 12 `ground-accepted`, 0 refused, one track
+  id. Carried over 0.3 to 3 s of really measured motion (the review's scan, three segments, 204 to 291 samples per
+  gap), the red sheet's carried place was wrong by 1.0 to 5.1 px median, 17.6 px at most, and the gate refused none
+  at 30, 35 and 40 m with 35 degrees assumed.
   **Cost** (`python tools/groundgate_bench.py`, laptop, 2 cpus, 5,000 runs): `make_view` 0.0015 ms, `height_at` 0.0004 ms,
   one candidate 0.034 ms median (0.043 p99), six candidates 0.21 ms median (0.24 p99, 0.50 max); the Pi 5 is to be run
   with the same script. **Known limits, accepted for Monday (owner, 2026-12-19):** a red object 10 m behind after a
@@ -1361,7 +1446,16 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   replay's camera motion is the track's own carry model, not the app's `EgoMotion` on the flights' pictures; no
   second red target pad, run-in and dive only partly covered (the replay samples every 10th frame of all red
   detections with a known height, the gimbal pitch from the 2 s status records); a pitch known only from the read-back is as good as
-  the gimbal's 30 s recheck keeps it within `gimbal.tolerance_deg`. **Seams, not built:** the height and the attitude
+  the gimbal's 30 s recheck keeps it within `gimbal.tolerance_deg`. **A refusal is not bounded in time (decided
+  2026-12-20, open for the owner):** where the motion WAS measured on every frame, a box the gate refuses is refused
+  on every frame while it stays where it is and the prior lives (`relock_window_s`), which is right for a lookalike
+  and wrong for the true target pad if the carried place itself is wrong (a measure that followed the airframe or a
+  moving background: drone 1 has no airframe mask yet). Without a stated spacing the refusal ends by itself as the
+  carried error grows (the chi-square test opens: the table above); with one, the ceiling refuses for as long as the
+  prior lives. The position alone cannot tell the two cases apart, so a rule like "after N refusals
+  the prior is dropped" would hand the lock to the lookalike after N frames in exactly the case the gate exists for;
+  locking the wrong object is the owner's decision (AGENTS.md rule 2), so no such rule is built. Each refusal is
+  logged (`guidance-ground-refused` with metres and chi-square) and counted. **Seams, not built:** the height and the attitude
   come in through two callables (`GuidanceLink.height_at`, `GuidanceLink.attitude_at`) that the pose stream
   (`feat/pose-stream`) and the gimbal's per-frame 0x25 angles can replace without touching the gate; the ground
   place is relative (forward, right) and becomes north/east by one rotation once a heading exists; the check is keyed
@@ -1378,8 +1472,10 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   candidates inside the gate the one with the best look and place together is taken (`identity-by-appearance`: the similarity less
   half the way to the gate's edge, so a rival that looks 0.15 better does not outrank the expected one, one that looks 0.75 better does); a target found again after
   more than 0.3 s without a detection, and every relock, needs a similarity of at least 0.45 and a width within 2.5 times
-  the old track's (`identity-refused:appearance`, `identity-refused:size`), so another red object inside the gate
-  does not take the lock; a relock inherits the lost track's template. Where the detector gave nothing for the
+  the old track's (`identity-refused:appearance`, `identity-refused:size`; settings `guidance.reacquire_min_similarity`
+  and `guidance.size_ratio_max`, which reach the session since 2026-12-20: before, the first only gated what the
+  template learnt and the session kept its built-in 0.45, and the second was not a setting), so another red object
+  inside the gate does not take the lock; a relock inherits the lost track's template. Where the detector gave nothing for the
   locked target, the template is searched within 0.75 box sizes of the expected place for at most `bridge_s` (1 s), and a
   find of at least 0.6 is a visible measurement with three times the noise that never feeds the template
   (`bridge-found`; each run is logged `guidance-bridge-start` / `guidance-bridge-end`: the measurement has no field to mark it, backlog C9). A find is not a detection: it does not count as a confirmation hit and does not restart the
@@ -1418,6 +1514,18 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   measurement, counted `dropped:camera-blind:<reason>`. The node then sees silence, which the contract reads as
   "the stream died" (holding `stale` after 500 ms, released `stale-stream` after 3 s), not `visible: false`
   ("looked and saw nothing"). The track coasts meanwhile. `camera_fit.rate_hz` counts usable frames only.
+- **One bad frame costs one frame (fix of 2026-12-20).** An unexpected exception in a frame's work (the template
+  search and comparison, the gimbal's stamp, the ground view, the session, the JSON encoding) is caught at the link,
+  where the frame is owned: the frame is dropped and nothing of it is sent (the node sees one frame of silence, never
+  a wrong measurement), the motion measure's chain restarts, the held tracks are marked un-carried (so the ground
+  gate does not trust a place that frame did not carry), and the next frame is served as usual under the same lock
+  and connection. Counted `guidance:frame-error:<stage>` and `guidance:dropped:frame-error`, logged
+  `guidance-frame-error` with its traceback, stage, frame, lock and track once per stage and error type, kept in the
+  status (`guidance.frame_errors`), and readiness carries `guidance:frame-error` until 50 frames in a row went
+  through (`FIT_WINDOW`, the window the camera's fit is judged over). A failure after the frame was sent (the
+  template's update) drops nothing. Before, such an exception reached the app's worker loop, which waits 1 s,
+  doubling to 30 s, before the next step (`worker:guidance`): seconds of silence under a lock for one bad picture.
+  A fault that repeats on every frame is still a silent stream; readiness and the log say which stage.
 - **Never late.** One slot holds the newest frame; a frame too old at send time, or one the socket does not take
   at once, is dropped and counted, not queued. Detection never waits for the stream.
 - **Limits** (frame age, capture sigma, rates) are taken from the node's `welcome`, with `task_limits.target_servo`
@@ -1426,6 +1534,8 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   numbers, from the first second and without a lock; the log says `guidance-camera-unfit` and the status has
   `guidance.camera_fit`. A frame over the age limit is not sent. One over the sigma limit is sent with its true
   sigma, and the node holds (`capture-uncertain`).
+- **The ground gate without its motion measure** (`guidance.ground_gate` on, OpenCV missing) is readiness
+  `guidance:ground-gate-no-motion-measure` for the whole run.
 - **No stream** is readiness `guidance:<code>` (`unreachable`, `forbidden`, `unknown-camera`, `too-many-streams`,
   `unsupported-version`, `node-restarting`, ...). Reconnect: 0.5 s doubling to 5 s, never sooner than the node's
   `Retry-After`. Nothing survives a reconnect. Counters are `guidance:*`.
@@ -1436,8 +1546,11 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
 frames 145 ms old at the stream, sigma 15 ms, 25.5 frames/s. The node of `release/2026-12-14` without that change takes
 at most 100 ms and 2 ms: with it the app reports both and no standoff can track.
 
-**On drone 1 since 2026-12-16:** the service connects to the real node (stream 1.2), idle: no lock has been held there,
-on the bench or in flight. The node's camera declaration is provisional (the maker's 81 degrees, no calibration).
+**On drone 1, as written on 2026-12-16:** the service connects to the real node (stream 1.2), idle: no lock had been held there,
+on the bench or in flight, and the node's camera declaration was provisional (the maker's 81 degrees, no calibration).
+Since then the lens was calibrated (2026-12-16, "What the node and the mission must say" above) and drone 1 flew three
+standoff missions on 2026-12-18 with the calibrated declaration (swarm-orchestrator
+`tests/data/flights/2026-12-18-drone1/README.md`); this section was not rewritten after those flights.
 
 **Tested on the laptop only:** the protocol on a controlled clock and the worker over a real loopback socket,
 every message of both sides checked against the contract's schema (`tests/test_guidance.py`,
@@ -1504,8 +1617,9 @@ and `set-mode`.
 - The modes, as SIYI names them: **follow** holds pitch and roll against the horizon and turns in yaw with
   the drone (the unit's mode when first read); **lock** also keeps its compass direction when the drone
   turns; **FPV** holds the camera fixed to the airframe, so it tilts and rolls with the drone.
-- **The default is FPV at 40 degrees down** (owner, 2026-12-15: the camera must look where the drone looks
-  and not move against the airframe). In FPV the commanded pitch is against the airframe: with the drone on
+- **The set-up of 2026-12-15 was FPV at 40 degrees down** (owner, 2026-12-15: the camera must look where the drone looks
+  and not move against the airframe). **Since 2026-12-18 it is follow at 35 degrees down** (owner; "Gimbal
+  ownership" above); `deploy/gimbal.sh` with a bare number still selects FPV, so say `follow` to it. In FPV the commanded pitch is against the airframe: with the drone on
   its gear, -40 was commanded and the camera reported -44.5 (taken to be the drone's own 4 degrees
   nose-down plus a report against the horizon; not verified). Not flown: how much the picture shakes
   without stabilisation, and what that does to detection.
@@ -1516,8 +1630,8 @@ and `set-mode`.
 
 ```
 deploy/gimbal.sh status      # mode and angles, changes nothing
-deploy/gimbal.sh 40          # FPV mode, 40 degrees down (the default set-up; owner, 2026-12-15)
-deploy/gimbal.sh follow 30   # follow mode, 30 degrees down (also: lock, fpv)
+deploy/gimbal.sh follow 35   # follow mode, 35 degrees down: the set-up since 2026-12-18 (also: lock, fpv)
+deploy/gimbal.sh 40          # a bare number: FPV mode, 40 degrees down (the set-up of 2026-12-15)
 deploy/gimbal.sh up 10       # 10 degrees above level
 deploy/gimbal.sh watch       # the angles twice a second
 ```
@@ -1532,24 +1646,26 @@ of a 0x81 reply. So `centre`, `set-stream` and `set-ip` have not run against a c
 mode and the angle at start when its configuration has a `gimbal:` section
 ([Gimbal ownership](#gimbal-ownership)); that has run against the tests' scripted camera only.
 
-## Camera delay (LED or laptop screen)
+## Camera delay (the white flashing screen test)
+
+**The procedure is [docs/camera-guide.md](docs/camera-guide.md) section 4.2.** This section is the reference: how
+the tool works and every measurement made with it. The measurement the configuration carries (132 ms, sigma 25,
+drone 1, 2026-12-16) was made with the **white flashing screen test**: a window on a screen in the camera's view
+turns white and black (`--screen`). Call it by that name. The tool can also switch a lamp on a GPIO pin
+(`--gpio N`); that variant has never been run.
 
 `python -m swarm_payload.latency` measures `camera.rtsp.latency_ms` and its sigma (plan row W4): a light in
 the camera's view is switched at random moments and the arrival of the first frame that shows each switch
 is timed, on this Pi's monotonic clock, through the configured camera source.
 
-```
-python -m swarm_payload.latency --config deploy/config.siyi_a8.yaml --gpio 17               # an LED on GPIO 17
-python -m swarm_payload.latency --config deploy/config.siyi_a8.yaml --screen 192.168.144.30:5700   # no LED
-```
-
 - `latency = median(switch -> arrival) - half a frame interval`: the switch falls at a random point between
   two exposures. The loop that waits between switches ends on a frame's arrival, so the tool adds a random
   wait of up to two frame intervals before each switch; without it every reading carried the same error of
   up to one interval (found by the test with a simulated camera).
-- The LED is found by itself (the 24-pixel block that changes most between on and off); under 12 grey
+- The light is found by itself (the 24-pixel block that changes most between on and off); under 12 grey
   levels of change it is refused ("the LED is not visible"). Fewer than 80 % of the switches seen within
   1.5 s: refused. `--switches` (default 200, about 1 s each), `--json` (carries `roi` and `contrast`).
+  In this tool's messages and option help "the LED" means the light, whichever it is.
 - **Live aim view:** with `--screen ... --aim-view 120` the laptop's window shows the camera's live picture in its
   lower half and flashes the upper half. The line on the picture says `NOT SEEN`, or `SEEN 2/3, contrast 95 good,
   fills 30 %`; the green box is the light. Turn the camera or the screen until `AIM GOOD`; the whole window then
@@ -1607,7 +1723,8 @@ python -m swarm_payload.latency --config deploy/config.siyi_a8.yaml --screen 192
   95 % 218), **157 ms, 1-sigma 27 ms** with the monitor's delay in it. Less 10..40 ms for the monitor (an
   estimate, not measured) that is 117..147 ms, and the configuration carries the middle, **132 ms**. Why the
   sums gave 91 is not known: the two measurements disagree by about 40 ms, so 132 ms is an
-  estimate, not a settled figure. An LED (`--gpio`) removes the monitor and the Wi-Fi from the figure.
+  estimate, not a settled figure: **measured 157 ms less an assumed 25 ms for the monitor**. A lamp on a GPIO pin
+  (`--gpio`) would remove the monitor and the Wi-Fi from the figure.
 
 ## Standalone preview and video out
 
@@ -1752,7 +1869,7 @@ This repository does not set addresses or routes.
 - `deploy/mediamtx.swarm-payload.yml` was written without a MediaMTX to load it (names as of MediaMTX 1.9
   and later; MediaMTX refuses a name it does not know, at start). The unit passed `systemd-analyze verify`
   on a laptop except for the missing binary; `/opt/mediamtx/mediamtx` is an assumed place.
-- `deploy/config.siyi_a8.yaml`: the mount is the nominal -40 degrees, not a calibration; the latency and its
+- `deploy/config.siyi_a8.yaml`: the mount is the angle the gimbal is set to (-35 degrees, follow), not a measurement; the latency and its
   sigma are the ones measured with `--screen` (above); 25 fps measured while the camera's setting says 30;
   `transport: udp` is untested. As shipped its `video_out` is off: for a preview with video, run
   `python -m swarm_payload.provision video --config <a copy> --target 192.168.144.30:5600` on a copy.
@@ -1794,7 +1911,7 @@ for target detections (see the API gaps in the commit history and the hand-off r
 
 ### 2026-12-11: next steps toward the 6-drone pad demo
 
-The demo (about 2026-12-18, not confirmed): 6 drones, coloured landing pads, two drones per pad; find, classify
+The demo (about 2026-12-18, not confirmed): 6 drones, coloured target pads, two drones per target pad; find, classify
 by colour, lock and hover (scenario A), landing on the pads if the owner keeps it in (B); processed video with
 boxes and LOCKED to the C2. Plan and order for all three repositories: swarm-orchestrator
 `docs/roadmap/demo-landing-pads-plan.md` (branch `docs/status-2026-12-11`), items P1-P7. Nothing below has
@@ -1812,6 +1929,7 @@ run on hardware yet; simulation results count as "not proven".
 
 ## Plans and backlog
 
+- [docs/camera-guide.md](docs/camera-guide.md): **the forward camera's set-up and calibration guide** (the procedure).
 - [docs/backlog.md](docs/backlog.md): open work for this repository.
-- [docs/camera-integration-2026-12-16.md](docs/camera-integration-2026-12-16.md): the front camera plan (Marios's features, the SIYI A8 mini).
+- [docs/camera-integration-2026-12-16.md](docs/camera-integration-2026-12-16.md): the front camera plan of 2026-12-14 (Marios's features, the SIYI A8 mini); dated, kept for its reasons.
 - [models/MODELS.md](models/MODELS.md): the models used, with their checksums (the files are not in git).

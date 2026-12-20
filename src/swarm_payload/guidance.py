@@ -67,6 +67,8 @@ GRANT_GRACE_S = 1.0  # a grant can cross our local expiry of its acquire
 NODE_SILENT_S = 5.0  # the node sends guidance_state at 2 Hz: this long without a word, it is gone
 SEND_MARGIN_MS = 2.0  # our clock read to the node's receipt, on loopback
 MAX_TARGETS = 64
+# The Session's defaults for a caller that states none; the service states both from its configuration
+# (guidance.reacquire_min_similarity, guidance.size_ratio_max).
 REACQUIRE_MIN_SIMILARITY = 0.45  # normalised correlation of a box with the lost target's template
 SIZE_RATIO_MAX = 2.5  # a re-acquired box is within this ratio of the old track's width
 EDGE_PX = 2.0  # a box within this of the picture's border is cut off by it (reports.EDGE_PX)
@@ -106,6 +108,15 @@ def _number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
         return None
     return float(value)
+
+
+def _pixels_per_frame_width(frame_width_px: int) -> float:
+    """The factor from the tracks' unit (frame widths) to a frame's pixels. A width that is not one is refused, not
+    defaulted: with `obs.frame_width or 1` (before 2026-12-20) the expected place came out in frame widths and was
+    compared with boxes in pixels, so "the box nearest the target" was the one nearest the top-left corner."""
+    if isinstance(frame_width_px, bool) or not isinstance(frame_width_px, int) or frame_width_px <= 0:
+        raise ValueError(f"a frame's width in pixels is a positive integer, not {frame_width_px!r}")
+    return float(frame_width_px)
 
 
 class SessionEnd(Exception):
@@ -168,9 +179,12 @@ class Observation:
     # camera declaration says mount.yaw_source: measured (guidance_link.py): another node refuses an unknown field.
     camera_attitude: CameraAttitude | None = None
     # How the camera moved since the previous frame this session saw, from the picture (egomotion.EgoResult; None
-    # when nobody measures it, `h` None when it could not be), and the frame's width in pixels.
+    # when nobody measures it, `h` None when it could not be).
     ego: EgoResult | None = None
-    frame_width: int = 0
+    # The frame's width in PIXELS: what turns a track's place (frame widths) into the frame's pixels, for the motion
+    # matrix and for every pixel box (`Target.box_px`). `observe` always sets it from the frame itself, with or
+    # without a motion measure; 0 only in an observation built by hand without a picture (nothing is carried then).
+    frame_width_px: int = 0
     # What the ground-distance check needs for this frame (groundgate.py), or why there is none (`ground_why`).
     ground: GroundView | None = None
     ground_why: str = ""
@@ -251,7 +265,7 @@ def observe(frame: Frame, detections: Sequence[Detection], camera: CameraModel, 
                               or d.y_max >= frame.height - EDGE_PX,
                               (d.x_min, d.y_min, d.x_max, d.y_max)))
     sigma = capture_sigma_us if capture_sigma_us is not None else frame.sigma_us
-    return Observation(frame.capture_mono_ns, frame.basis, sigma, tuple(targets))
+    return Observation(frame.capture_mono_ns, frame.basis, sigma, tuple(targets), frame_width_px=frame.width)
 
 
 # ---- the node's limits and whether this camera meets them -------------------------------------------
@@ -647,6 +661,7 @@ class Session:
             # A frame captured no later than the last one taken (a backlog flushed in the wrong order, a stream timed
             # from its arrival): it would put the track back at an older place, and never reaches it.
             self.count("dropped:out-of-order-frame")
+            self.unmeasured_frame()  # the camera's motion was measured into this frame and is not applied
             return []
         self._last_frame_ns = obs.capture_mono_ns
         self._ground, self._ground_why = obs.ground, obs.ground_why
@@ -677,25 +692,39 @@ class Session:
         """Carry every track this session holds (the followed one, a lost lock's prior) through the camera's own
         motion since the last frame, measured from the picture, whether or not it was detected in this one."""
         self._ego_frame = obs.ego is not None
-        if obs.ego is None or obs.frame_width <= 0:
+        if obs.ego is None or obs.frame_width_px <= 0:
+            self.unmeasured_frame()
             return
-        done: set[int] = set()
-        for track in (self.track, self.prior, self.carried, self.acquire.prior if self.acquire else None):
-            if track is not None and id(track) not in done:
-                done.add(id(track))
-                track.coast(obs.capture_mono_ns, obs.ego.h, obs.frame_width)
+        for track in self._held():
+            track.coast(obs.capture_mono_ns, obs.ego.h, obs.frame_width_px)
         self.count("ego-measured" if obs.ego.h is not None else "ego-failed")
 
-    def exclude_box(self, frame_width: int) -> tuple[float, float, float, float] | None:
-        """Where the target is expected, in the frame's pixels: its box is kept out of the camera-motion
-        measurement. The followed track, else the lost lock's."""
+    def _held(self) -> list[Track]:
+        """Every track this session holds, once each: the followed one, a lost lock's, one waiting for an acquire."""
+        out: list[Track] = []
+        for track in (self.track, self.prior, self.carried, self.acquire.prior if self.acquire else None):
+            if track is not None and not any(track is other for other in out):
+                out.append(track)
+        return out
+
+    def unmeasured_frame(self) -> None:
+        """A frame went by that the held tracks were not carried through: nobody measured the camera's motion (the
+        measure is off, OpenCV is missing, the frame has no pixels), or the frame was dropped after the measure was
+        taken from it (out of order here, a failed stage in the link). Their places are then held, not carried, and
+        the ground check says `unavailable:camera-motion-unmeasured` until the next real detection (track.py)."""
+        for track in self._held():
+            track.hold()
+
+    def exclude_box(self, frame_width_px: int) -> tuple[float, float, float, float] | None:
+        """Where the target is expected, as a box in the frame's PIXELS (x0, y0, x1, y1): kept out of the camera-motion
+        measurement, and the place the boxes of a frame are ordered by. The followed track, else the lost lock's."""
         track = self.track or self._prior()
         if track is None or track.size[0] <= 0:
             return None
+        px = _pixels_per_frame_width(frame_width_px)
         u, v = track.position
         w, h = track.size
-        return ((u - w / 2) * frame_width, (v - h / 2) * frame_width, (u + w / 2) * frame_width,
-                (v + h / 2) * frame_width)
+        return (u - w / 2) * px, (v - h / 2) * px, (u + w / 2) * px, (v + h / 2) * px
 
     def _shift(self, track: Track) -> Callable[[int], tuple[float, float] | None] | None:
         """For a capture time: the image displacement the camera's own turn caused since `track`'s last detection,
@@ -763,9 +792,10 @@ class Session:
                        shift: Callable[[int], tuple[float, float] | None] | None) -> bool:
         """The ground-distance evidence (groundgate.py), one more term beside the pixel gate and the appearance: the box
         is where the target pad should be in metres. Asked of a re-acquisition and a relock only: a track held frame to
-        frame has a tight pixel gate and its own target pad in view, the lookalike 25 m behind is a problem of a lock
+        frame has a tight pixel gate and its own target pad in view, the lookalike behind it is a problem of a lock
         that was lost. Off (`ground_cfg` None) it is always True. Without what it needs
-        (a fresh height, a depression, a ray below the horizon, the camera's local scale) the pixel gate alone decides
+        (a fresh height, a depression, a ray below the horizon, the camera's local scale, and a place carried through
+        a camera motion that was measured on every frame since the last detection) the pixel gate alone decides
         and the reason is counted: the check never accepts or refuses on missing data."""
         cfg = self.ground_cfg
         if cfg is None:
@@ -777,7 +807,10 @@ class Session:
         if view is None:
             self._ground_fallback(why)
             return True
-        verdict = evaluate(track, t, None if shift is None else shift(t.capture_mono_ns), view, cfg)
+        # The ceiling is the one the configuration states, if any (`spacing_m`; none is assumed). The seam for its
+        # proper source: the mission's value, sent by the node with the acquire (backlog C11), goes in here.
+        verdict = evaluate(track, t, None if shift is None else shift(t.capture_mono_ns), view, cfg,
+                           ceiling_m=cfg.ceiling_m)
         if verdict.why.startswith("unavailable"):
             self._ground_fallback(verdict.why.split(":", 1)[1])
             return True
@@ -820,20 +853,20 @@ class Session:
 
     def tracking(self) -> bool:
         """Is any track held (followed, a lost lock's, or waiting for an acquire) for the camera's motion to carry."""
-        return any(t is not None for t in (self.track, self.prior, self.carried,
-                                           self.acquire.prior if self.acquire else None))
+        return bool(self._held())
 
     def reference_subject(self) -> str | None:
         """The subject (colour) of the followed track, else the lost lock's: the one the template belongs to."""
         track = self.track or self._prior()
         return None if track is None else track.subject
 
-    def reference_size_px(self, frame_width: int) -> tuple[float, float] | None:
+    def reference_size_px(self, frame_width_px: int) -> tuple[float, float] | None:
         """The followed track's (or the lost lock's) box in pixels, the scale a border-cut box is compared at."""
         track = self.track or self._prior()
         if track is None or track.size[0] <= 0 or track.size[1] <= 0:
             return None
-        return track.size[0] * frame_width, track.size[1] * frame_width
+        px = _pixels_per_frame_width(frame_width_px)
+        return track.size[0] * px, track.size[1] * px
 
     def reference_ids(self) -> list[str]:
         """The track ids whose template the next frame's boxes are compared with, best first."""
@@ -843,7 +876,7 @@ class Session:
                 out += [track.id] + ([track.parent] if track.parent else [])
         return out
 
-    def expected_px(self, frame_width: int, bridge_s: float,
+    def expected_px(self, frame_width_px: int, bridge_s: float,
                     capture_ns: int) -> tuple[str, float, float, float, float] | None:
         """For the locked track that has been unseen for no more than `bridge_s`: (subject, centre x, centre y,
         width, height) in the frame's pixels where the target is expected: the place the template is looked for
@@ -852,9 +885,9 @@ class Session:
         if (self.lock is None or track is None or track.id != self.lock.track_id or track.size[0] <= 0
                 or not 0.0 < track.unseen_s(capture_ns) <= bridge_s):
             return None
+        px = _pixels_per_frame_width(frame_width_px)
         u, v = track.position
-        return (track.subject, u * frame_width, v * frame_width, track.size[0] * frame_width,
-                track.size[1] * frame_width)
+        return track.subject, u * px, v * px, track.size[0] * px, track.size[1] * px
 
     def _prior(self) -> Track | None:
         """The track a new one must follow: the lost lock's, for the lock in force or the acquire in progress, and

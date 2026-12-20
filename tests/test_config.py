@@ -145,6 +145,11 @@ def test_the_a8_configuration_keeps_the_gimbal_in_follow_35_degrees_down_and_fli
     assert cfg.gimbal is not None
     assert (cfg.gimbal.mode, cfg.gimbal.pitch_deg) == ("follow", -35)  # owner, 2026-12-18; as drone 1 flew
     assert cfg.guidance.enabled and cfg.guidance.ground_gate.enabled  # a standoff needs the stream; round 7 on
+    # Owner, 2026-12-20: the template STATES the spacing for the field lay-out (a 12.5 m ceiling); the code assumes
+    # none, and the example file shows it only commented out.
+    gate = cfg.guidance.ground_gate
+    assert (gate.spacing_m, gate.ceiling_frac, gate.ceiling_m) == (25.0, 0.5, 12.5)
+    assert load(EXAMPLE).guidance.ground_gate.ceiling_m is None
     assert (cfg.gimbal.host, cfg.gimbal.port) == ("192.168.144.25", 37260)
     assert cfg.camera.mount.pitch_deg == cfg.gimbal.pitch_deg  # the angle the node must declare too
     assert cfg.gimbal.recheck_s == 30 and cfg.gimbal.settle_s == 5
