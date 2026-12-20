@@ -888,7 +888,7 @@ def test_the_files_identity_settings_reach_the_session_and_decide_a_re_acquisiti
         rig.end()
 
 
-def _two_pads(a: tuple[int, int], b: tuple[int, int] | None) -> Any:
+def _two_target_pads(a: tuple[int, int], b: tuple[int, int] | None) -> Any:
     """`_picture` with the target pad at `a` and, when given, a second red one at `b`."""
     img = _picture(a)
     if b is not None:
@@ -938,16 +938,16 @@ def test_with_a_second_box_of_its_colour_in_the_picture_the_target_pad_is_still_
     play(conn, acquire())
     wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
     for _ in range(3):
-        rig.show(pad(x=900, y=500), image=_two_pads((900, 500), None))
+        rig.show(pad(x=900, y=500), image=_two_target_pads((900, 500), None))
     track = str(conn.next(kind="candidate")["track_id"])
     play(conn, granted(track, "L1"))
     wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
-    rig.show(pad(x=900, y=500), image=_two_pads((900, 500), None))
+    rig.show(pad(x=900, y=500), image=_two_target_pads((900, 500), None))
     wait_for(lambda: any(m["visible"] for m in conn.messages("measurement")))
     time.sleep(0.45)  # past the velocity horizon (0.3 s) without a frame
     before = len(conn.messages("measurement"))
     rig.show(pad(x=300, y=200, confidence=0.95), pad(x=900, y=500, confidence=0.6),
-             image=_two_pads((900, 500), (300, 200)))
+             image=_two_target_pads((900, 500), (300, 200)))
     wait_for(lambda: len(conn.messages("measurement")) == before + 1)
     m = conn.messages("measurement")[-1]
     assert m["visible"] is True and m["track_id"] == track
