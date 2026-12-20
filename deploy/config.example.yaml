@@ -61,7 +61,9 @@ camera:
   #   veto: 0.15                        # tools/identity_calibrate.py (README "A new camera") and paste its block here
   #   hue_tolerance: 15
   # (under `guidance:`) ground_gate: {enabled: false}   # a ground-distance check for a re-acquisition, off by default; README
-  #   "Ground-distance gate": enabled, sigma_height_m, sigma_pitch_deg, ceiling_frac * spacing_m (25), height_poll_s
+  #   "Ground-distance gate": enabled, sigma_height_m, sigma_pitch_deg, height_poll_s. No distance between target pads
+  #   is assumed: spacing_m (1..1000 m) is optional, and only when it is stated is a box further than ceiling_frac
+  #   (0.5) of it refused outright; without it the chi-square test alone decides (weaker, most of all at a low height).
   #   Needs guidance.ego_motion: true (refused otherwise): on a frame whose camera motion was not measured the check
   #   has no prior, says ground-gate-unavailable:camera-motion-unmeasured, and the pixel gate decides.
   # blind:

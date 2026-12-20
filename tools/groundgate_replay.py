@@ -8,7 +8,7 @@ ever refused, and is a blind spell bridged? Standalone, for the laptop.
 What is real: the pictures (a recording of the service's own recorder), `streamhealth.blind_reason` with the default
 `camera.blind` (a blind frame never reaches the guidance worker), `egomotion.EgoMotion` at the service's defaults
 (the track's own box masked out, the chain dropped while nothing is tracked, as `GuidanceLink._measure_ego`), and
-`guidance.Session` with `guidance.ground_gate` on at the code's defaults.
+`guidance.Session` with `guidance.ground_gate` on at the code's defaults (no spacing stated: no ceiling in metres).
 
 What is NOT real, so what this cannot prove (AGENTS.md rules 1, 4, 5):
 - **The detector is a stand-in**: the red blob (HSV threshold) nearest the last one, not the Hailo model. Its boxes

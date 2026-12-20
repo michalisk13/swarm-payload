@@ -1074,7 +1074,7 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   (`Session attitude_at`, with `track.rotation_shift`) is a backup for a frame without a measurement and is **not
   wired on the drone**: the node answers a pose only for a past instant (about 0.5 s later, API v2 section 4.3), the
   frames are sent within 100 ms, and no capture-time stamp of the gimbal's yaw exists in this app, so none can be
-  proven. The 25 m spacing of the target pads (site design) is not used: the gate must hold without it.
+  proven. No distance between target pads is assumed anywhere: the gate must hold without one.
   **Identity by appearance** (`appearance.py`, `guidance.appearance`, on): a 48 px grey template of the followed
   target (updated with weight 0.3 from accepted detections only, and only from one that looks at least `reacquire_min_similarity` like it, counted `template-update-refused`; a box of another shape is resized to the template's, never swapped in), compared with normalised correlation (the best match within 15 % of the box's size around it, so a box a few pixels off still matches; a box cut by the picture's border is compared by its visible part at the target's scale: measured on synthetic textures 0.56, 0.26, 0.12 for cuts of 10, 25 and 40 px before, 1.0 after, and 0.26 for another object). **The target pad turned** (the drone yawed; third review): the template is also tried turned by 10, 20, 30, 45 and
   60 degrees either way and at 0.7, 0.85, 1.0, 1.2 and 1.4 times `expected` (the track's box is an average of boxes, a
@@ -1135,8 +1135,7 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   at lock time, never an absolute hue) **and the position gate does the rest**, and structure may only veto when even
   the best of its tries is under `veto` (the lowest of the real target pad's best tries over the small boxes, 0.23, rounded
   down by a 0.05 step after 0.05 of margin). `uncompared` boxes are still never accepted. Correctness does not depend on
-  the 25 m spacing of the target pads: the gate (`relock_gate`, the chi-square gate) is the position evidence; the
-  spacing could only justify its size. **What the A8 data say** (`tools/identity_calibrate.py` on the four locks, the
+  any spacing of the target pads: the gate (`relock_gate`, the chi-square gate) is the position evidence. **What the A8 data say** (`tools/identity_calibrate.py` on the four locks, the
   evidence is `tests/fixtures/identity_records.json`): structure never reached 95 % recall of the real target pad at under 5 %
   false acceptance at any size class (recall times colour: 0.67, 0.61, 0.81, 0.33, 0.97, 0.88, 0.90 for the classes
   under 1,000, 2,000, 3,500, 5,000, 8,000, 12,000 and above; cumulative from 5,000: 0.92), so the derived boundary is
@@ -1183,8 +1182,8 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   sideways from the pixel offset times range over f), the difference in metres is tested with a chi-square gate (13.8,
   2 dof) on a covariance of the pixel noise, the camera-motion measure's carried error (`Track.carry_var`: the filter's
   velocity and drift terms are NOT used, a target pad does not move on the ground) and the common bias (height, pitch,
-  roll through a numerical Jacobian of the difference), plus a hard ceiling `ceiling_frac` times `spacing_m` (12.5 m of
-  the 25 m site design: it only sizes a ceiling, correctness does not depend on the spacing). Heading is not needed.
+  roll through a numerical Jacobian of the difference). **No distance between target pads is assumed (owner,
+  2026-12-20; "No ceiling unless a spacing is stated" below).** Heading is not needed.
   **Fail closed in the only sense that is safe:** without a fresh height (`height_max_age_s`), a pitch, a ray at least
   `min_depression_deg` below the horizon, or the local scale, the check says so (`ground-gate-unavailable:<why>`, in
   the counters and `status().guidance.ground_gate`) and the pixel gate alone decides; it never accepts or refuses on
@@ -1196,7 +1195,8 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   decides, until the next real detection makes the place a measured one again (`Track.carry_measured`,
   `groundgate.evaluate`). Before this the gate refused against the held place, and because a refused box never
   corrects the place it refused the true target pad on every frame for `relock_window_s` (15 s), longer than the
-  node keeps asking (3 target servos, 5 s per acquire, an 8 s freeze): a target pad back 70 or 100 px higher or 150 px
+  node keeps asking (3 target servos, 5 s per acquire, an 8 s freeze): with the 12.5 m ceiling of that day a target
+  pad back 70 or 100 px higher or 150 px
   to the side after 10 frames without a matrix was never measured again in 20 s and all three servos were spent
   (`tests/test_groundgate.py`, a real `Session` with the node played; with the fix it is measured on its first frame
   back, as with the gate off). **The price, said plainly:** on those frames the gate does not protect either: a
@@ -1213,6 +1213,45 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   in fpv the camera is fixed to the airframe, the drone's own pitch is unknown and `sigma_pitch_body_deg` (8, assumed)
   is used. Roll 0 with `sigma_roll_deg` (assumed; the roll's sign convention was not verified). **Switching:** edit
   `guidance.ground_gate.enabled` and restart the service; off is exactly the pixel gate (`test_off_is_the_pixel_gate_exactly`).
+  **No ceiling unless a spacing is stated (owner, 2026-12-20).** Round 7 also refused any box further than 12.5 m
+  from the carried place whatever the covariance said: half of an assumed 25 m between target pads, one site's layout
+  (target pads are laid 35 m apart now, and a mission states no such distance). That number is gone from the code,
+  the configuration and the installed template: `guidance.ground_gate.spacing_m` is optional with no default, and
+  without it the chi-square test alone decides (`ground-refused:far`; the reason `ground-refused:ceiling` cannot
+  occur). A file that states `spacing_m` (1 to 1000 m, what the operator knows of the site) gets the ceiling
+  `ceiling_frac` (0.5) times it exactly as before; `ceiling_frac` without `spacing_m` is refused.
+  `groundgate.check(..., ceiling_m=None)` takes the ceiling as an argument: the seam for its proper source, the
+  mission's own value sent by the node with the acquire (proposed optional field `min_same_colour_separation_m`,
+  absent = no ceiling; **not built**, after Monday, backlog C11). **What it costs, said plainly: the gate is weaker
+  without the ceiling, and it is nearly nothing at a low height; no other bound was put in its place.** The
+  chi-square test opens as the carried error grows (1.5 px a frame), so it delays a far object rather than keeping
+  it out, and from 10 m the 3 m of assumed height sigma make it refuse nothing inside the picture. Computed
+  2026-12-20 (laptop; `groundgate.check`, A8 fx 712.55, flat ground, the camera's motion measured on every frame of
+  the gap; the target pad at the 102 picture positions of every 10th red box of flight 3, a red object injected
+  behind it along the line of sight, counted where it lies inside the 192 px relock gate; **height and depression
+  are ASSUMED**, so this is a model on real picture positions, not a replay of a flight), refused with the 12.5 m
+  ceiling -> with no spacing stated:
+
+  | height, depression | object | inside the pixel gate | after 1 s | 3 s | 8 s | 15 s |
+  |---|---|---|---|---|---|---|
+  | 30 m, 35 deg | 25 m behind | 46 of 102 | 46 -> 46 | 46 -> 41 | 46 -> 11 | 46 -> 0 |
+  | 35 m, 35 deg | 25 m behind | 56 of 102 | 56 -> 56 | 56 -> 51 | 56 -> 20 | 56 -> 2 |
+  | 40 m, 35 deg | 25 m behind | 90 of 102 | 90 -> 90 | 90 -> 85 | 90 -> 53 | 90 -> 29 |
+  | 30 / 35 / 40 m, 35 deg | 10 m behind | 102 of 102 | 97 / 97 / 95, unchanged | 67 / 65 / 61, unchanged | 26 / 5 / 1, unchanged | 0, unchanged |
+  | 10 m, 35 deg | 13 / 15 / 20 m behind | 28 / 8 / 3 of 102 | all -> 0 | all -> 0 | all -> 0 | all -> 0 |
+  | 10 m, 35 deg | 10 m behind | 38 of 102 | 0 -> 0 | 0 -> 0 | 0 -> 0 | 0 -> 0 |
+  | 10 m, 45 and 55 deg | 10 to 25 m behind | 0 of 102 (the pixel gate keeps them out) | - | - | - | - |
+
+  So round 7's "25 m behind: all refused at every gap" holds without a stated spacing only for a short gap: all at
+  1 s, about nine in ten at 3 s, a quarter to six in ten at 8 s, almost none at 15 s from 30 to 35 m (a third from 40 m).
+  An object 10 m behind was never the ceiling's (it is inside 12.5 m): unchanged. On the optical axis the chi-square
+  test alone first refuses an object 4.5 to 5.5 m behind after 0.4 s, 7 to 8.5 m after 1 s, 13 to 16 m after 3 s
+  (30 to 40 m, 35 degrees), and none inside the picture from 8 s on, or from 10 m at any gap. In a session
+  (`tests/test_groundgate.py`): a box 100 px up the picture (about 20 m further) with the motion measured is refused
+  for 6 s and more with 25 m stated, and for 30 frames (1.2 s) and then taken with none. What still stands between
+  such an object and the lock: the pixel gate, the appearance check, the 15 s relock window, and the node's own
+  anchor gate on the lock's ground point. **The numbers of the next paragraph were measured WITH the 12.5 m ceiling
+  (round 7, before this change); with no spacing stated their "25 m behind" rows weaken as the table says.**
   **Measured on the real 2026-12-18 flights (drone 1, red detections of the payload logs, FC relative altitude, gimbal
   follow, fx 712.55, flat ground; replay `rng.py`-style, two of the three flights had usable red detections and height,
   172 frames sampled, every 10th pad frame, edge boxes included, the gimbal pitch from the status records every 2 s):** the real target pad, carried through a measured camera motion and re-acquired after 1, 3, 8
@@ -1272,8 +1311,9 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   2026-12-20, open for the owner):** where the motion WAS measured on every frame, a box the gate refuses is refused
   on every frame while it stays where it is and the prior lives (`relock_window_s`), which is right for a lookalike
   and wrong for the true target pad if the carried place itself is wrong (a measure that followed the airframe or a
-  moving background: drone 1 has no airframe mask yet) or if the true target pad is further than the 12.5 m ceiling
-  allows for any other reason. The position alone cannot tell the two cases apart, so a rule like "after N refusals
+  moving background: drone 1 has no airframe mask yet). Without a stated spacing the refusal ends by itself as the
+  carried error grows (the chi-square test opens: the table above); with one, the ceiling refuses for as long as the
+  prior lives. The position alone cannot tell the two cases apart, so a rule like "after N refusals
   the prior is dropped" would hand the lock to the lookalike after N frames in exactly the case the gate exists for;
   locking the wrong object is the owner's decision (AGENTS.md rule 2), so no such rule is built. Each refusal is
   logged (`guidance-ground-refused` with metres and chi-square) and counted. **Seams, not built:** the height and the attitude

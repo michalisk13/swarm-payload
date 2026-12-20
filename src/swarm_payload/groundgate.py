@@ -1,9 +1,14 @@
 """Ground-distance check for a re-acquisition and an association (guidance.ground_gate; README "Ground-distance gate").
 
-The pixel gate of the track cannot tell a red object 25 m BEHIND the target pad along the line of sight from the pad
-itself: from 18 to 68 m away at the 2026-12-18 flights it is only 87 to 234 px from it, inside a relock gate of about
-190 px in 37 % of detections. On the ground it is 25 m. This module places two pixels of one frame on the ground and
-compares them.
+The pixel gate of the track cannot tell a red object some way BEHIND the target pad along the line of sight from the
+target pad itself: at the 2026-12-18 flights (18 to 68 m away) an object injected 25 m behind was only 87 to 234 px
+from it, inside a relock gate of about 190 px in 37 % of detections. On the ground it is metres away. This module
+places two pixels of one frame on the ground and compares them.
+
+No distance between target pads is assumed (owner, 2026-12-20): the test is the chi-square gate on the difference's
+covariance. A ceiling in metres is applied only when the caller passes one (`check(..., ceiling_m=)`): today that is
+the operator's stated `guidance.ground_gate.spacing_m`, later the mission's own value sent by the node with the
+acquire (proposed field `min_same_colour_separation_m`; not built, backlog C11).
 
 What it does and does not need:
 
@@ -89,8 +94,13 @@ def delta(view: GroundView, a: tuple[float, float], b: tuple[float, float]) -> t
 
 
 def check(view: GroundView, cfg: GroundGateConfig, box: tuple[float, float], predicted: tuple[float, float],
-          var_angle: tuple[float, float]) -> Verdict:
+          var_angle: tuple[float, float], ceiling_m: float | None = None) -> Verdict:
     """Is the box (angles from the optical axis, radians) where the target pad should be on the ground?
+
+    `ceiling_m`: a box further than this many metres from the predicted place is refused whatever the covariance says
+    ("ceiling"). None (the default): no such limit, the chi-square test alone decides ("far"). The value is the
+    caller's to source (a stated site spacing today, the mission's through the node's acquire later); this function
+    assumes none.
 
     `var_angle` is the variance of (box - predicted) in radians^2 per image axis: the track's innovation variance
     (its prediction and the detector's noise together) turned into angle through the local scale. Covariance of the
@@ -129,16 +139,18 @@ def check(view: GroundView, cfg: GroundGateConfig, box: tuple[float, float], pre
         return Verdict(True, "unavailable:degenerate-covariance")
     inv = [[cov[1][1] / det, -cov[0][1] / det], [-cov[1][0] / det, cov[0][0] / det]]
     chi2 = d0[0] * (inv[0][0] * d0[0] + inv[0][1] * d0[1]) + d0[1] * (inv[1][0] * d0[0] + inv[1][1] * d0[1])
-    if metres > cfg.spacing_m * cfg.ceiling_frac:
+    if ceiling_m is not None and metres > ceiling_m:
         return Verdict(False, "ceiling", chi2, metres)
     if chi2 > cfg.chi2:
         return Verdict(False, "far", chi2, metres)
     return Verdict(True, "", chi2, metres)
 
 
-def evaluate(track: Any, t: Any, shift: tuple[float, float] | None, view: GroundView, cfg: GroundGateConfig) -> Verdict:
+def evaluate(track: Any, t: Any, shift: tuple[float, float] | None, view: GroundView, cfg: GroundGateConfig,
+             ceiling_m: float | None = None) -> Verdict:
     """`check` for a detection `t` (a guidance.Target) against `track` (track.Track): the track's prediction at the
-    capture time, in angles through the target's local scale (`kx`, `ky`: radians per frame width).
+    capture time, in angles through the target's local scale (`kx`, `ky`: radians per frame width). `ceiling_m` is
+    passed on to `check` (None: no ceiling).
 
     The variance is the detector's noise plus `track.carry_var`, the camera-motion measure's own error since the last
     real detection, and NOT the filter's velocity and drift terms: a target pad does not move on the ground, so how
@@ -156,7 +168,8 @@ def evaluate(track: Any, t: Any, shift: tuple[float, float] | None, view: Ground
     predicted = (t.angle_x_rad + (pu - t.u) * t.kx, t.angle_y_rad + (pv - t.v) * t.ky)
     r = track.motion.meas_sigma * (1.6 if t.edge else 1.0)
     var = track.carry_var + r * r
-    return check(view, cfg, (t.angle_x_rad, t.angle_y_rad), predicted, ((t.kx ** 2) * var, (t.ky ** 2) * var))
+    return check(view, cfg, (t.angle_x_rad, t.angle_y_rad), predicted, ((t.kx ** 2) * var, (t.ky ** 2) * var),
+                 ceiling_m)
 
 
 def replace_view(view: GroundView, name: str, step: float) -> GroundView:
