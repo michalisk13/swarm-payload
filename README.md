@@ -12,7 +12,12 @@ serial device, never sends a flight command, and opens no listening socket.
 Beyond loopback it reaches two things, each only when the configuration names it, and the installed unit
 allows exactly those addresses: an Ethernet camera (the SIYI A8 mini: its RTSP stream, and its SDK port to
 keep the gimbal's mode and angle), and on the demo drone one ground station that receives the processed
-video. Start at [Running as a service with the SIYI A8 mini](#running-as-a-service-with-the-siyi-a8-mini).
+video.
+
+**Setting up or checking a drone's forward camera? Use [docs/camera-guide.md](docs/camera-guide.md).** It is the one
+procedure, in order: checklist, exact commands, pass criteria, where each result is stored, when to redo what.
+This README is the reference behind it: how the app works, what each setting means, and the measurements the
+values come from. It holds no procedure of its own; where a section used to carry one, it now points to the guide.
 
 ## How the pieces fit
 
@@ -365,8 +370,8 @@ camera:
     transport: udp              # udp | tcp
     transport_api: ffmpeg       # ffmpeg | gstreamer: which OpenCV VideoCapture backend opens it
     codec: h265                 # h264 | h265 (builds the GStreamer pipeline; FFmpeg reads it from the SDP)
-    latency_ms: 200             # PLACEHOLDER, not measured: bench step W4 measures it. Required, no default
-    latency_sigma_ms: 50        # PLACEHOLDER, not measured: W4. Required, no default
+    latency_ms: 200             # EXAMPLE for a camera not measured yet. Required, no default. The A8 mini's
+    latency_sigma_ms: 50        # measured 132 and 25 are in deploy/config.siyi_a8.yaml (docs/camera-guide.md 4.2)
     # stream_clock_sigma_ms: 15 # set: the capture time comes from the stream's own timestamps (below)
     stall_timeout_s: 3          # 0.5..30
     max_frame_age_ms: 200       # 10..5000
@@ -586,11 +591,12 @@ instead: it is the same installer with the camera's options.
    the next 401.
 4. The node's drone profile must declare the front camera, or bearing reports answer 409 and the status
    shows `camera-not-declared`. In the node's config, top-level `cameras` (swarm/config.py CameraConfig):
-   `id: front` (= `camera.camera_id`), `roll_deg`/`pitch_deg`/`yaw_deg` as fitted (body FRD, Z-Y-X; the
-   node's default `pitch_deg` is -90, looking down: set 0 for the front camera; it must match
-   `camera.mount` within `tolerance_deg`), `offset_m`, `hfov_deg`/`vfov_deg` or `fx_px`/`fy_px`/`cx_px`/
-   `cy_px` (+ `distortion`), `width_px`/`height_px`, `attitude_sigma_deg`. The example config shows the
-   block. The signed mission must grant the app `bearing_sighting.v1` and name the subjects.
+   `id: front` (= `camera.camera_id`), a `mount` block with `roll_deg`/`pitch_deg`/`yaw_deg` as fitted (body
+   FRD, Z-Y-X; negative pitch is down; it must match `camera.mount` within `tolerance_deg`) and `offset_m`,
+   an `intrinsics` block with `width_px`/`height_px`, `hfov_deg`/`vfov_deg` and, when calibrated,
+   `fx_px`/`fy_px`/`cx_px`/`cy_px` (+ `distortion`), and `attitude_sigma_deg`. What must agree between the two
+   files: [docs/camera-guide.md](docs/camera-guide.md) section 5.6. The signed mission must grant the app
+   `bearing_sighting.v1` and name the subjects.
 5. The team's model: copy the `targets_rgb_640` folder (the `.hef` with its `metadata.yaml` and
    `nms_config.json`) to `/opt/swarm-payload/models/` (the service cannot read home directories) and set
    `detector.hailo.hef`. Class names come from `metadata.yaml` (`labels`, if given, must equal them in
@@ -616,13 +622,7 @@ the end of this section). The address plan is under [Standalone preview and vide
 
 ### 1. Install
 
-On the drone's Pi, from a checkout of this repository:
-
-```
-deploy/host-setup.sh                 # lists what is missing; changes nothing   (drone 1: add --video)
-sudo deploy/host-setup.sh --apply    # installs it and holds the Hailo packages (drone 1: add --video)
-sudo deploy/install.sh --camera siyi-a8 --model /path/to/targets_rgb_640    # drone 1: add --video 192.168.144.30:5600
-```
+The commands, in order: [docs/camera-guide.md](docs/camera-guide.md) section 5.3. What the two scripts do:
 
 - `host-setup.sh` looks after the host packages: `python3-hailort` exactly 4.23.0-1 (installed when missing,
   never replaced when another version is there, every installed Hailo package held), the Raspberry Pi OS
@@ -648,9 +648,9 @@ sudo deploy/install.sh --camera siyi-a8 --model /path/to/targets_rgb_640    # dr
 |---|---|---|
 | `node.url` | this Pi's node; set by the installer from the node's own configuration | never by hand, unless the installer says it could not |
 | `camera.rtsp` | `rtsp://192.168.144.25:8554/main.264`, TCP, H.265 1280x720 at 25 fps, GStreamer, `latency_ms: 132`, `latency_sigma_ms: 25`, `stream_clock_sigma_ms: 15` (157 measured with the light on 2026-12-16, less about 25 for the monitor) | another camera address, or a new delay measurement |
-| `camera.mount` | pitch -35 (negative is down): **nominal, not calibrated** | after the mount calibration (plan W6); within 5 degrees of `gimbal.pitch_deg` |
-| `gimbal` | `mode: follow`, `pitch_deg: -35` (owner, 2026-12-18; fpv at -40 until 2026-12-20), the SDK at `192.168.144.25:37260` |
-| `guidance` | `enabled: true`, `ground_gate.enabled: true` (round 7; owner, 2026-12-19) with `spacing_m: 25`, `ceiling_frac: 0.5` stated (a 12.5 m ceiling; owner, 2026-12-20): a standoff needs the stream | never off on a drone that flies visits | another angle: change it here **and** in `camera.mount` **and** in the node's camera declaration |
+| `camera.mount` | pitch -35 (negative is down): the angle the gimbal is set to, not a measurement (the measured difference is the node's `mount.pitch_offset_deg`) | another angle; it must stay within 5 degrees of `gimbal.pitch_deg` |
+| `gimbal` | `mode: follow`, `pitch_deg: -35` (owner, 2026-12-18; the template said fpv at -40 until 2026-12-20), the SDK at `192.168.144.25:37260` | another angle: change it here **and** in `camera.mount` **and** in the node's camera declaration |
+| `guidance` | `enabled: true`, `ground_gate.enabled: true` (round 7; owner, 2026-12-19) with `spacing_m: 25`, `ceiling_frac: 0.5` stated (a 12.5 m ceiling; owner, 2026-12-20): a standoff needs the stream | never off on a drone that flies visits |
 | `detector.hailo` | `targets_rgb_640/best.hef` and its sha256 | another model |
 | `reports.subjects` | `red`, `blue`, `yellow` to the mission's subject ids | the mission names them differently |
 | `video_out` | **off**; `sink: udp`, `udp_target: 192.168.144.30:5600` | never by hand: `install.sh --video` / `--no-video` |
@@ -676,13 +676,15 @@ the file; the app re-reads it on the next 401. This is not the node's own app ho
 API and nothing else): that sandbox has no way to reach an Ethernet camera, so swarm-payload keeps its own
 unit, and the node's `/healthz` does not list it under `app_processes`.
 
-**What the node and the mission must say** (swarm-orchestrator, release 2026-12-14):
+**What the node and the mission must say** (swarm-orchestrator):
 
-- The node's configuration declares the camera, top-level `cameras`: `id: front`, `pitch_deg: -40`,
-  `yaw_deg: 0`, `roll_deg: 0` (the same mount as `camera.mount`, within `tolerance_deg`), `width_px: 1280`,
-  `height_px: 720`, and the lens (`hfov_deg`/`vfov_deg`, or a calibration). Drone 1's A8 was calibrated
+- The node's configuration declares the camera, top-level `cameras`: `id: front`, and under `mount`
+  `pitch_deg: -35`, `yaw_deg: 0`, `roll_deg: 0` (the same mount as `camera.mount`, within `tolerance_deg`) and,
+  for the gimbal in follow, `stabilised: pitch_roll`; under `intrinsics` `width_px: 1280`, `height_px: 720` and the
+  lens (`hfov_deg`/`vfov_deg`, or a calibration). The full list of what must agree and how to check it:
+  [docs/camera-guide.md](docs/camera-guide.md) section 5.6. Drone 1's A8 was calibrated
   on 2026-12-16 (35 views, rms 0.49 px, 83.9 x 53.6 degrees; with swarm-vio's calibration page) and the result is in
-  that drone's node configuration; every other A8 needs its own (plan W5). Without the declaration bearing reports answer 409
+  that drone's node configuration; every other A8 needs its own (the guide's section 5.5). Without the declaration bearing reports answer 409
   and the status shows `camera-not-declared`; with another mount, `camera-mount-mismatch`.
 - The signed mission's `apps` section grants the client and names the subjects. When a mission has an
   `apps` section, a client it does not list publishes nothing (403 `publish-not-granted`); a subject it
@@ -707,11 +709,7 @@ unit, and the node's `/healthz` does not list it under `app_processes`.
 
 ### 3. Check
 
-```
-sudo deploy/install.sh status
-```
-
-Read-only. One line per check, `ok`, `FAIL`, `warn` or `off`; exit status 0 when none failed:
+`sudo deploy/install.sh status` ([docs/camera-guide.md](docs/camera-guide.md) sections 5.15 and 6). Read-only. One line per check, `ok`, `FAIL`, `warn` or `off`; exit status 0 when none failed:
 
 | Check | Passes when |
 |---|---|
@@ -731,11 +729,9 @@ Before the first start `gimbal` fails if the camera is in another mode (the serv
 
 ### 4. Run
 
-```
-sudo deploy/install.sh --start          # enable at boot and (re)start; refused while the check fails
-journalctl -u swarm-payload -f          # JSON lines
-sudo cat /run/swarm-payload/status.json
-```
+`sudo deploy/install.sh --start` enables the service at boot and (re)starts it; it is refused while the check
+fails ([docs/camera-guide.md](docs/camera-guide.md) section 5.15). The log is `journalctl -u swarm-payload -f`
+(JSON lines); the status is `/run/swarm-payload/status.json`.
 
 ### Gimbal ownership
 
@@ -837,8 +833,11 @@ pitch:
 - **The bounds are this drone's**: `min_pitch_deg` -55 by default because drone 1's own landing leg is in the
   picture at -60.
 
-Not verified on a gimbal: everything above ran against the tests' scripted camera only. Before a flight: the bench
-list in the node's design note, section 9.
+Tested against the tests' scripted camera. On a real gimbal: drone 1 flew with the tilt following the height on
+2026-12-18 (the node's `apps.camera_tilt` events of flights 2 and 3; swarm-orchestrator
+`tests/data/flights/2026-12-18-drone1/README.md`). The bench list in the node's design note, section 9 (the true
+pitch at each tilt), has no recorded result. The per-drone check: [docs/camera-guide.md](docs/camera-guide.md)
+section 5.9.
 
 ### Drone 1 (the demo drone) and the others
 
@@ -873,7 +872,7 @@ scratch root; the doctor's checks against loopback servers. `systemd-analyze ver
 **Verified on drone 1 earlier the same day, outside the service**: the camera read through the same source
 by the preview (10 minutes, 25 fps, detector 12.5 ms) with video to the laptop; the pointing procedure
 through `siyi_cli set-mode fpv --pitch -40`; the delay (240 ms, sigma 25, with the
-four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Camera delay](#camera-delay-led-or-laptop-screen)).
+four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Camera delay](#camera-delay-the-white-flashing-screen-test)).
 
 **Not verified on a drone** (each with the command that would show it):
 
@@ -891,7 +890,7 @@ four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Cam
 | The doctor's RTSP `DESCRIBE` against the A8 (LIVE555), and that it does not disturb a running stream | `sudo deploy/install.sh status` while the service runs |
 | `python3-hailort=4.23.0-1` installable from the Pi's archive by `host-setup.sh --apply` | on a Pi without it |
 | The shipped `latency_ms: 132` (measured with the light on a monitor, whose own 10..40 ms is estimated) | `python -m swarm_payload.latency --screen` (section "Camera delay") |
-| Bearings with the nominal -40 mount (not calibrated), the lens on drones other than 1 (not calibrated), fpv in flight | plan W5, W6, then a shadow flight |
+| Bearings with the mount as it was on 2026-12-15 (fpv, nominal -40; since 2026-12-18 follow at -35 with drone 1's measured `pitch_offset_deg`), the lens on drones other than 1 (not calibrated) | [docs/camera-guide.md](docs/camera-guide.md) sections 5.5 and 5.8, then a shadow flight |
 
 ### Recording the camera (raw, no boxes)
 
@@ -1166,7 +1165,8 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   beyond it. Assumed values: the 5 % detector margin, the hue shift, the jitter, the collector's 0.7 to 1.4 ground boxes,
   the 5 and 95 % criteria (`RECALL`, `FALSE_RATE`, set before looking).
 
-  **A new camera** (recalibrate, do not copy the A8's numbers): 1. record a few flights with the camera over the target
+  **A new camera** (recalibrate, do not copy the A8's numbers; the same steps with their pass criterion are
+  [docs/camera-guide.md](docs/camera-guide.md) section 4.4): 1. record a few flights with the camera over the target
   target pad and other ground (the same recorder, any codec you fly with); 2. `python tools/identity_calibrate.py REC1.mp4
   REC2.mp4 ... --colour red --other green --save evidence.json` (several recordings, each with a lock; the first frame
   with a compact blob of the target colour is the lock; `--jitter 0.1 --hue-drift 11.5` runs the bad end); 3. paste the
@@ -1413,8 +1413,11 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
 frames 145 ms old at the stream, sigma 15 ms, 25.5 frames/s. The node of `release/2026-12-14` without that change takes
 at most 100 ms and 2 ms: with it the app reports both and no standoff can track.
 
-**On drone 1 since 2026-12-16:** the service connects to the real node (stream 1.2), idle: no lock has been held there,
-on the bench or in flight. The node's camera declaration is provisional (the maker's 81 degrees, no calibration).
+**On drone 1, as written on 2026-12-16:** the service connects to the real node (stream 1.2), idle: no lock had been held there,
+on the bench or in flight, and the node's camera declaration was provisional (the maker's 81 degrees, no calibration).
+Since then the lens was calibrated (2026-12-16, "What the node and the mission must say" above) and drone 1 flew three
+standoff missions on 2026-12-18 with the calibrated declaration (swarm-orchestrator
+`tests/data/flights/2026-12-18-drone1/README.md`); this section was not rewritten after those flights.
 
 **Tested on the laptop only:** the protocol on a controlled clock and the worker over a real loopback socket,
 every message of both sides checked against the contract's schema (`tests/test_guidance.py`,
@@ -1481,8 +1484,9 @@ and `set-mode`.
 - The modes, as SIYI names them: **follow** holds pitch and roll against the horizon and turns in yaw with
   the drone (the unit's mode when first read); **lock** also keeps its compass direction when the drone
   turns; **FPV** holds the camera fixed to the airframe, so it tilts and rolls with the drone.
-- **The default is FPV at 40 degrees down** (owner, 2026-12-15: the camera must look where the drone looks
-  and not move against the airframe). In FPV the commanded pitch is against the airframe: with the drone on
+- **The set-up of 2026-12-15 was FPV at 40 degrees down** (owner, 2026-12-15: the camera must look where the drone looks
+  and not move against the airframe). **Since 2026-12-18 it is follow at 35 degrees down** (owner; "Gimbal
+  ownership" above); `deploy/gimbal.sh` with a bare number still selects FPV, so say `follow` to it. In FPV the commanded pitch is against the airframe: with the drone on
   its gear, -40 was commanded and the camera reported -44.5 (taken to be the drone's own 4 degrees
   nose-down plus a report against the horizon; not verified). Not flown: how much the picture shakes
   without stabilisation, and what that does to detection.
@@ -1493,8 +1497,8 @@ and `set-mode`.
 
 ```
 deploy/gimbal.sh status      # mode and angles, changes nothing
-deploy/gimbal.sh 40          # FPV mode, 40 degrees down (the default set-up; owner, 2026-12-15)
-deploy/gimbal.sh follow 30   # follow mode, 30 degrees down (also: lock, fpv)
+deploy/gimbal.sh follow 35   # follow mode, 35 degrees down: the set-up since 2026-12-18 (also: lock, fpv)
+deploy/gimbal.sh 40          # a bare number: FPV mode, 40 degrees down (the set-up of 2026-12-15)
 deploy/gimbal.sh up 10       # 10 degrees above level
 deploy/gimbal.sh watch       # the angles twice a second
 ```
@@ -1508,24 +1512,26 @@ of a 0x81 reply. So `centre`, `set-stream` and `set-ip` have not run against a c
 mode and the angle at start when its configuration has a `gimbal:` section
 ([Gimbal ownership](#gimbal-ownership)); that has run against the tests' scripted camera only.
 
-## Camera delay (LED or laptop screen)
+## Camera delay (the white flashing screen test)
+
+**The procedure is [docs/camera-guide.md](docs/camera-guide.md) section 4.2.** This section is the reference: how
+the tool works and every measurement made with it. The measurement the configuration carries (132 ms, sigma 25,
+drone 1, 2026-12-16) was made with the **white flashing screen test**: a window on a screen in the camera's view
+turns white and black (`--screen`). Call it by that name. The tool can also switch a lamp on a GPIO pin
+(`--gpio N`); that variant has never been run.
 
 `python -m swarm_payload.latency` measures `camera.rtsp.latency_ms` and its sigma (plan row W4): a light in
 the camera's view is switched at random moments and the arrival of the first frame that shows each switch
 is timed, on this Pi's monotonic clock, through the configured camera source.
 
-```
-python -m swarm_payload.latency --config deploy/config.siyi_a8.yaml --gpio 17               # an LED on GPIO 17
-python -m swarm_payload.latency --config deploy/config.siyi_a8.yaml --screen 192.168.144.30:5700   # no LED
-```
-
 - `latency = median(switch -> arrival) - half a frame interval`: the switch falls at a random point between
   two exposures. The loop that waits between switches ends on a frame's arrival, so the tool adds a random
   wait of up to two frame intervals before each switch; without it every reading carried the same error of
   up to one interval (found by the test with a simulated camera).
-- The LED is found by itself (the 24-pixel block that changes most between on and off); under 12 grey
+- The light is found by itself (the 24-pixel block that changes most between on and off); under 12 grey
   levels of change it is refused ("the LED is not visible"). Fewer than 80 % of the switches seen within
   1.5 s: refused. `--switches` (default 200, about 1 s each), `--json` (carries `roi` and `contrast`).
+  In this tool's messages and option help "the LED" means the light, whichever it is.
 - **Live aim view:** with `--screen ... --aim-view 120` the laptop's window shows the camera's live picture in its
   lower half and flashes the upper half. The line on the picture says `NOT SEEN`, or `SEEN 2/3, contrast 95 good,
   fills 30 %`; the green box is the light. Turn the camera or the screen until `AIM GOOD`; the whole window then
@@ -1583,7 +1589,8 @@ python -m swarm_payload.latency --config deploy/config.siyi_a8.yaml --screen 192
   95 % 218), **157 ms, 1-sigma 27 ms** with the monitor's delay in it. Less 10..40 ms for the monitor (an
   estimate, not measured) that is 117..147 ms, and the configuration carries the middle, **132 ms**. Why the
   sums gave 91 is not known: the two measurements disagree by about 40 ms, so 132 ms is an
-  estimate, not a settled figure. An LED (`--gpio`) removes the monitor and the Wi-Fi from the figure.
+  estimate, not a settled figure: **measured 157 ms less an assumed 25 ms for the monitor**. A lamp on a GPIO pin
+  (`--gpio`) would remove the monitor and the Wi-Fi from the figure.
 
 ## Standalone preview and video out
 
@@ -1728,7 +1735,7 @@ This repository does not set addresses or routes.
 - `deploy/mediamtx.swarm-payload.yml` was written without a MediaMTX to load it (names as of MediaMTX 1.9
   and later; MediaMTX refuses a name it does not know, at start). The unit passed `systemd-analyze verify`
   on a laptop except for the missing binary; `/opt/mediamtx/mediamtx` is an assumed place.
-- `deploy/config.siyi_a8.yaml`: the mount is the nominal -40 degrees, not a calibration; the latency and its
+- `deploy/config.siyi_a8.yaml`: the mount is the angle the gimbal is set to (-35 degrees, follow), not a measurement; the latency and its
   sigma are the ones measured with `--screen` (above); 25 fps measured while the camera's setting says 30;
   `transport: udp` is untested. As shipped its `video_out` is off: for a preview with video, run
   `python -m swarm_payload.provision video --config <a copy> --target 192.168.144.30:5600` on a copy.
@@ -1788,6 +1795,7 @@ run on hardware yet; simulation results count as "not proven".
 
 ## Plans and backlog
 
+- [docs/camera-guide.md](docs/camera-guide.md): **the forward camera's set-up and calibration guide** (the procedure).
 - [docs/backlog.md](docs/backlog.md): open work for this repository.
-- [docs/camera-integration-2026-12-16.md](docs/camera-integration-2026-12-16.md): the front camera plan (Marios's features, the SIYI A8 mini).
+- [docs/camera-integration-2026-12-16.md](docs/camera-integration-2026-12-16.md): the front camera plan of 2026-12-14 (Marios's features, the SIYI A8 mini); dated, kept for its reasons.
 - [models/MODELS.md](models/MODELS.md): the models used, with their checksums (the files are not in git).
