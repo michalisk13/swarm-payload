@@ -788,7 +788,7 @@ class Session:
                        shift: Callable[[int], tuple[float, float] | None] | None) -> bool:
         """The ground-distance evidence (groundgate.py), one more term beside the pixel gate and the appearance: the box
         is where the target pad should be in metres. Asked of a re-acquisition and a relock only: a track held frame to
-        frame has a tight pixel gate and its own target pad in view, the lookalike 25 m behind is a problem of a lock
+        frame has a tight pixel gate and its own target pad in view, the lookalike behind it is a problem of a lock
         that was lost. Off (`ground_cfg` None) it is always True. Without what it needs
         (a fresh height, a depression, a ray below the horizon, the camera's local scale, and a place carried through
         a camera motion that was measured on every frame since the last detection) the pixel gate alone decides
@@ -803,7 +803,10 @@ class Session:
         if view is None:
             self._ground_fallback(why)
             return True
-        verdict = evaluate(track, t, None if shift is None else shift(t.capture_mono_ns), view, cfg)
+        # The ceiling is the one the configuration states, if any (`spacing_m`; none is assumed). The seam for its
+        # proper source: the mission's value, sent by the node with the acquire (backlog C11), goes in here.
+        verdict = evaluate(track, t, None if shift is None else shift(t.capture_mono_ns), view, cfg,
+                           ceiling_m=cfg.ceiling_m)
         if verdict.why.startswith("unavailable"):
             self._ground_fallback(verdict.why.split(":", 1)[1])
             return True

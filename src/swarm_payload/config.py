@@ -388,7 +388,7 @@ class GroundGateConfig:
     and an association. OFF by default: off is exactly the pixel gate of before. On, a box is also compared with the
     followed target pad's predicted place in metres on the ground (along the line of sight from the height and the
     camera's depression, sideways from the pixel offset), and refused when it is further than the chi-square gate
-    or the ceiling (`ceiling_frac` times `spacing_m` metres; there is no setting for the product). Without a fresh
+    allows (or than a ceiling in metres, only when one is stated: below). Without a fresh
     height, a depression, a ray that meets the ground, or a place carried through a camera motion that was measured
     on every frame since the last detection (`guidance.ego_motion`, which this option needs: the pair
     `ground_gate.enabled: true`, `ego_motion: false` is refused) the pixel gate alone decides, counted
@@ -396,14 +396,20 @@ class GroundGateConfig:
 
     Every sigma is an ASSUMED value (README "Ground-distance gate" says which were measured): the height is the
     node's height above HOME, not above ground, so on sloping ground it is wrong by the slope times the distance
-    from home. `spacing_m` is an ASSUMED site number (25 m between target pads at the 2026-12-18 site; missions do not
-    state one); it only sizes the ceiling (`ceiling_frac` of it, 12.5 m), which refuses whatever the covariance
-    says."""
+    from home.
+
+    **No assumed distance between target pads (owner, 2026-12-20).** `spacing_m` is not stated by default and there is
+    then NO ceiling: the chi-square test alone decides. Until that day the code assumed 25 m (one site's layout) and
+    refused anything further than half of it, whatever the covariance said; a mission states no such distance, so the
+    software must not. A file that does state `spacing_m` (the distance to the nearest other object of the colour, as
+    the operator knows it for the site) gets the ceiling `ceiling_frac` times it (`ceiling_m`), exactly as before;
+    `ceiling_frac` without `spacing_m` is refused. Without the ceiling the gate is weaker, most of all at a low height
+    (README "Ground-distance gate": at 10 m the chi-square test refuses nothing inside the picture)."""
 
     enabled: bool = False
     chi2: float = 13.8  # two degrees of freedom, 99.9 %
-    spacing_m: float = 25.0
-    ceiling_frac: float = 0.5
+    spacing_m: float | None = None  # not stated: no ceiling
+    ceiling_frac: float = 0.5  # of `spacing_m`, when that is stated
     sigma_height_m: float = 3.0  # assumed: height above home on sloping ground
     climb_mps: float = 2.0  # assumed: how fast the height may change while the reading ages
     sigma_pitch_deg: float = 2.0  # assumed: the gimbal's earth-frame pitch (follow), read back or kept
@@ -415,6 +421,11 @@ class GroundGateConfig:
     height_poll_s: float = 1.0  # one node pose lookup this often (height_source in app.py)
     height_max_age_s: float = 3.0
     source: str = "assumed sigmas; replay of drone 1's flights of 2026-12-18 (README Ground-distance gate)"
+
+    @property
+    def ceiling_m(self) -> float | None:
+        """The hard limit in metres this file states, None when it states no spacing (no ceiling)."""
+        return None if self.spacing_m is None else self.spacing_m * self.ceiling_frac
 
 
 @dataclass(frozen=True)
@@ -1027,10 +1038,15 @@ MAX_GUIDANCE_LABELS = 32  # the stream's bound on hello.labels
 
 def _ground_gate(s: _Section) -> GroundGateConfig:
     d = GroundGateConfig
+    spacing_stated = s.data.get("spacing_m") is not None
+    if s.data.get("ceiling_frac") is not None and not spacing_stated:
+        raise ConfigError(f"{s.where}.ceiling_frac: only with {s.where}.spacing_m (there is no ceiling without a "
+                          "stated spacing, and no spacing is assumed)")
     out = GroundGateConfig(
         enabled=s.flag("enabled", d.enabled),
         chi2=float(s.num("chi2", d.chi2, 1.0, 100.0)),
-        spacing_m=float(s.num("spacing_m", d.spacing_m, 1.0, 1000.0)),
+        # Optional, no default: stated, it is validated as it always was; not stated (or null), there is no ceiling.
+        spacing_m=float(s.num("spacing_m", 1.0, 1.0, 1000.0)) if spacing_stated else s._get("spacing_m"),
         ceiling_frac=float(s.num("ceiling_frac", d.ceiling_frac, 0.05, 2.0)),
         sigma_height_m=float(s.num("sigma_height_m", d.sigma_height_m, 0.0, 50.0)),
         climb_mps=float(s.num("climb_mps", d.climb_mps, 0.0, 20.0)),
