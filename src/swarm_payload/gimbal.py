@@ -123,6 +123,7 @@ class GimbalKeeper:
         self._readings: deque[tuple[int, float, float, int]] = deque(maxlen=64)
         self._epoch = 0  # counts the confirmations: a read-back belongs to the one it was taken in
         self._moved_ns = -1  # when the last move to a new pitch began: nothing captured up to then has that pitch
+        self._retargeted = False  # a retarget is waiting for its confirmation (worker thread only)
         self._status: dict[str, Any] = {"state": "starting", "mode_wanted": cfg.mode, "pitch_wanted_deg": cfg.pitch_deg}
         health.degrade("starting:gimbal")
 
@@ -225,10 +226,16 @@ class GimbalKeeper:
         """A new pitch to keep, or a change of whether it is stated (gimbal.tilt.dynamic). From here on nothing
         is vouched for until the gimbal has been pointed and read back: frames captured before or while it moves
         are dropped by the gate, so none is published under the other pitch or the other rule. Readiness is not
-        degraded for the move itself (it is the service working, not a fault); a move that fails is."""
+        degraded for the move itself (it is the service working, not a fault); a move that fails is.
+
+        The gate closes even for a step smaller than tolerance_deg. Kept open, the frames taken while the gimbal moves
+        would state the old read-back (up to the step off), and the next read-back would come only at the re-check:
+        the rule is that a stated pitch is the read-back of the confirmation the frame was captured in. The hold this
+        costs is the confirmation's own time, short in follow since the yaw is not waited for (`gimbal.confirm_yaw`)."""
         was = self._target_deg
         self._target_deg = pitch_deg
         self._moved_ns = now
+        self._retargeted = True
         self._due_ns = now
         self._retry.reset()
         with self._lock:
@@ -244,7 +251,7 @@ class GimbalKeeper:
         assert self._client is not None
         cfg = replace(self.cfg, pitch_deg=self._target_deg)
         done = point(self._client, cfg.mode, cfg.pitch_deg, tolerance_deg=cfg.tolerance_deg, settle_s=cfg.settle_s,
-                     clock=self._clock, sleep=self._sleep)
+                     clock=self._clock, sleep=self._sleep, judge_yaw=cfg.confirm_yaw == "judge")
         if not done.settled:
             raise GimbalNotConfirmed(f"the gimbal was still moving {cfg.settle_s:g} s after the command")
         read_ns = self.now_ns()  # when the read-back that the status keeps was in hand (just after it was taken)
@@ -252,6 +259,10 @@ class GimbalKeeper:
         if off is not None and cfg.angle_check == "enforce":
             raise GimbalNotConfirmed(off)
         now = self.now_ns()
+        # A new pitch's hold, from the request to the read-back that ends it (frames are dropped meanwhile); None
+        # for a pointing that was not a retarget.
+        moved_s = None if not self._retargeted else round((read_ns - self._moved_ns) / NS, 3)
+        self._retargeted = False
         self._retry.reset()
         self._early_left = EARLY_RECHECKS
         self._due_ns = self._next_recheck(now)
@@ -265,13 +276,15 @@ class GimbalKeeper:
             self._status.update(
                 pitch_measured_deg=self._measured_deg,
                 state="confirmed", mode=done.mode, mode_changed=done.mode_changed, pitch_judged=done.pitch_judged,
+                yaw_judged=done.yaw_judged, retarget_confirm_s=moved_s,
                 pitch_read_deg=done.attitude.pitch_deg, yaw_read_deg=done.attitude.yaw_deg,
                 roll_read_deg=done.attitude.roll_deg, read_mono_ns=read_ns, error=None)
         self.health.count("gimbal-pointed")
         self.health.recover("starting:gimbal")
         self.health.recover("gimbal")
         log(LOG, logging.INFO, "gimbal-confirmed", mode=done.mode, mode_changed=done.mode_changed,
-            pitch_wanted_deg=cfg.pitch_deg, pitch_read_deg=done.attitude.pitch_deg, pitch_judged=done.pitch_judged)
+            pitch_wanted_deg=cfg.pitch_deg, pitch_read_deg=done.attitude.pitch_deg, pitch_judged=done.pitch_judged,
+            yaw_read_deg=done.attitude.yaw_deg, yaw_judged=done.yaw_judged, retarget_confirm_s=moved_s)
 
     def _next_recheck(self, now: int) -> int:
         if not self.cfg.recheck_s:

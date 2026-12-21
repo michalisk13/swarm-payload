@@ -154,6 +154,8 @@ gimbal:
   timeout_s: 1                         # per try of one request
   retries: 2
   settle_s: 5                          # the bound on each wait (mode read-back, gimbal still)
+  # confirm_yaw: ignore                # follow's default (not written): a new pitch is confirmed on its pitch alone,
+  #                                      the yaw (which trails a turn) is read and logged; judge: wait for the yaw too
   recheck_s: 30                        # 0: only at start and after a stream reopen
   # The gimbal's own yaw, pitch and roll at each picture's capture time, from its attitude stream (SDK 0x25; README
   # "Gimbal attitude stream"). OFF by default; SIMULATED ONLY: it has never run on the A8. First the bench test

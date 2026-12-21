@@ -324,6 +324,7 @@ class VideoOutConfig:
 
 GIMBAL_MODES = ("lock", "follow", "fpv")  # siyi.GIMBAL_MODE_FUNCTION (tests/test_config.py keeps them equal)
 GIMBAL_ANGLE_CHECKS = ("off", "warn", "enforce")
+GIMBAL_CONFIRM_YAW = ("judge", "ignore")
 # How far camera.mount.pitch_deg may be from gimbal.pitch_deg in fpv: the mount is the calibrated angle
 # (plan W6), the gimbal's the nominal one, so they differ by the calibration's correction, not by more.
 GIMBAL_MOUNT_MARGIN_DEG = 5.0
@@ -412,6 +413,12 @@ class GimbalConfig:
     # log, and pointed again a bounded number of times; enforce: pointed again and not vouched for until right.
     angle_check: Literal["off", "warn", "enforce"] = "warn"
     angle_tolerance_deg: float = 5.0
+    # Whether a pointing (start, re-point, a new pitch of gimbal.tilt.dynamic) waits for the YAW's read-back too.
+    # judge: pitch and yaw within tolerance_deg (lock). ignore (follow only, and follow's default when the file does
+    # not state it): the pitch alone; the yaw is read, kept in the status and logged, not judged. In follow the
+    # yaw trails the drone's turn by seconds, which held every pitch step while the drone turned (flight r000275,
+    # 2026-12-21). The pitch is never vouched for before it reads back, either way.
+    confirm_yaw: Literal["judge", "ignore"] = "judge"
     tilt: GimbalTiltConfig = field(default_factory=GimbalTiltConfig)
     attitude_stream: GimbalAttitudeStreamConfig = field(default_factory=GimbalAttitudeStreamConfig)
 
@@ -518,6 +525,12 @@ class GuidanceConfig:
     template_alpha: float = 0.3
     bridge_s: float = 1.0
     bridge_min_similarity: float = 0.6
+    # The share of the frame's period that the template comparisons of one frame may take together (guidance_link.py
+    # `_compare`; the nearest box is always compared). Was the constant COMPARE_BUDGET_FRAC (0.3) until 2026-12-21.
+    compare_budget_frac: float = 0.3
+    # A measurement or candidate sent with less than this many ms left before the node's max_frame_age is counted
+    # `guidance:sent-near-age-limit` (0: off). A warning only: the limit and what is sent do not change.
+    frame_age_warn_ms: float = 20.0
     ground_gate: GroundGateConfig = field(default_factory=GroundGateConfig)
 
 
@@ -1002,10 +1015,17 @@ def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
         recheck_s=recheck,
         angle_check=cast(Any, s.text("angle_check", GimbalConfig.angle_check, GIMBAL_ANGLE_CHECKS)),
         angle_tolerance_deg=float(s.num("angle_tolerance_deg", GimbalConfig.angle_tolerance_deg, 2.0, 20.0)),
+        # Not stated: resolved below from the mode (ignore in follow, judge otherwise).
+        confirm_yaw=cast(Any, s.text("confirm_yaw", "", GIMBAL_CONFIRM_YAW)),
         tilt=_gimbal_tilt(s.section("tilt")),
         attitude_stream=_gimbal_attitude_stream(s.section("attitude_stream")),
     )
     s.done()
+    if not out.confirm_yaw:
+        out = replace(out, confirm_yaw="ignore" if out.mode == "follow" else "judge")
+    elif out.confirm_yaw == "ignore" and out.mode != "follow":
+        # In lock the yaw is held against the earth and is part of where the camera looks; in fpv nothing is judged.
+        raise ConfigError(f"{s.where}.confirm_yaw: ignore needs mode follow, not {out.mode}")
     tilt, stated = out.tilt, (s.data.get("tilt") or {}).get("dynamic")
     problem = ""
     if out.mode != "follow":
@@ -1164,6 +1184,8 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         template_alpha=float(s.num("template_alpha", GuidanceConfig.template_alpha, 0.01, 1.0)),
         bridge_s=float(s.num("bridge_s", GuidanceConfig.bridge_s, 0.0, 5.0)),
         bridge_min_similarity=float(s.num("bridge_min_similarity", GuidanceConfig.bridge_min_similarity, 0.0, 1.0)),
+        compare_budget_frac=float(s.num("compare_budget_frac", GuidanceConfig.compare_budget_frac, 0.0, 1.0)),
+        frame_age_warn_ms=float(s.num("frame_age_warn_ms", GuidanceConfig.frame_age_warn_ms, 0.0, 100.0)),
         confirm_hits=s.num("confirm_hits", GuidanceConfig.confirm_hits, 1, 10, integer=True),
         confirm_window=s.num("confirm_window", GuidanceConfig.confirm_window, 1, 20, integer=True),
         ground_gate=_ground_gate(s.section("ground_gate")),

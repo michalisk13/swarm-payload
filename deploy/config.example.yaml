@@ -226,6 +226,8 @@ guidance:
   template_alpha: 0.3                  # weight of each accepted box in the template
   bridge_s: 1.0                        # the template may carry the lock this long over a missed detection (0: off)
   bridge_min_similarity: 0.6
+  compare_budget_frac: 0.3            # 0..1: the share of the frame's period one frame's template comparisons may take
+  frame_age_warn_ms: 20               # 0..100: count frames sent this close to the node's max_frame_age (0: off)
   confirm_hits: 3                      # a new track is proposed once seen in 3 ...
   confirm_window: 5                    # ... of the last 5 frames
 

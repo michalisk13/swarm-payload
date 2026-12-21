@@ -754,6 +754,17 @@ attitude stream on a socket of its own and commands nothing:
   the mode does not read back within `settle_s`, the gimbal is still moving after `settle_s`, or, in lock and
   follow, the pitch does not read back within `tolerance_deg`. The attempt is repeated after 1, 2, 4 ... 30 s
   for as long as the service runs; the camera coming up later needs no restart.
+- **The yaw's read-back** (`gimbal.confirm_yaw`, 2026-12-21): in `lock` (`judge`, the only choice there) the yaw must
+  read back within `tolerance_deg` of 0 too. In `follow` the default is `ignore`: the pitch alone confirms, the yaw is
+  read, kept in the status (`yaw_read_deg`, `yaw_judged: false`) and logged (`gimbal-confirmed`), not judged. Why: in
+  follow the yaw trails the drone's turn, and on flight r000275 (drone 1, 2026-12-21) a 1.1 degree pitch step asked
+  during a turn of about 28 deg/s waited about 5 s for the yaw, the target stream silent under the lock all that time.
+  Without the yaw's wait the pitch's reading is taken no sooner than 0.2 s (`POLL_S`) after the command and not
+  while the pitch turns faster than 10 deg/s (`PITCH_MOVING_DPS`): that reading is what every frame states until the
+  next re-check, and one taken as the command lands would still show the old pitch (a step under the tolerance
+  would pass at once). `confirm_yaw: judge` in follow brings the old behaviour back. Not measured: the A8's pitch
+  response time (a gimbal that starts moving more than 0.2 s after the command would be confirmed on its old
+  reading, within `tolerance_deg`). `retarget_confirm_s` in the status is how long the last new pitch's hold lasted.
 - **In fpv the angle cannot be confirmed by reading it back**: the command is against the airframe, the
   camera's reading against the horizon (the drone on its gear read -44.5 for -40). The status then says
   `pitch_judged: false` and carries `pitch_read_deg` as it came. What is confirmed in fpv is the mode, that
@@ -1246,8 +1257,16 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   hue is compared the same way, untested). **Cost** (laptop, 2 cpus, loaded; not measured on the Pi 5): a matching box returns after the direct try
   (0.1 ms), a turned one 5 to 8 ms, a stranger **3 to 6 ms median, 8 to 16 ms p95**, against 0.13 ms without `expected`.
   It is bounded per frame: only boxes of the **followed colour**, the nearest to the expected place first, at most
-  **6 of them** and **30 % of the frame's period** together (`COMPARE_CAP`, `COMPARE_BUDGET_FRAC`, 12 ms at 25 fps; the
-  nearest is always compared). A box left over is **not proven**: it is marked `uncompared`, counted
+  **6 of them** and **30 % of the frame's period** together (`COMPARE_CAP`, `guidance.compare_budget_frac` 0.3, 12 ms
+  at 25 fps; the nearest is always compared). **Only when identity is in question** (2026-12-21): the comparison
+  runs when the session asks for a similarity, on a re-acquisition or relock, or when more than one box of the
+  colour is inside the followed track's gate; a frame with one box in the gate (a second red box far away
+  included) sends without it (counter `appearance-unneeded`). Its inputs (the template, the expected place and
+  size) are taken before the frame goes in, so the result is the one an up-front comparison gave, and when it ran
+  the frame's age is judged again after it (`tests/test_guidance_deferred_compare.py`: the same messages, field by
+  field). Flight r000275 (2026-12-21): the hand-off grew from 14 to 25..31 ms mean under the lock with two red boxes
+  per frame, and frames reached the 200 ms age limit (`dropped:stale`); what share the comparison had there is not
+  known (no stage timing then): see "Hand-off timing". A box left over is **not proven**: it is marked `uncompared`, counted
   `appearance-skipped`, and never taken on a re-acquisition (`identity-refused:uncompared`; it can be on a later frame);
   this is not the same as a box with no template at all (no OpenCV), which the gate alone decides.
   **"Nearest" is in the frame's pixels (fix of 2026-12-20).** Until then the expected place was asked for at a frame
@@ -1528,6 +1547,13 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   A fault that repeats on every frame is still a silent stream; readiness and the log say which stage.
 - **Never late.** One slot holds the newest frame; a frame too old at send time, or one the socket does not take
   at once, is dropped and counted, not queued. Detection never waits for the stream.
+- **Hand-off timing** (2026-12-21). The status's `metrics` time each frame's work in the worker:
+  `guidance_wait_ms` (detected to taken by the worker), `guidance_handoff_ms` (taken to sent), and per stage
+  `guidance_stage_<stage>_ms` for `grey`, `motion` (the camera-motion measure), `bridge` (the template find over a
+  missed detection), `observe`, `prepare` (gimbal stamp, ground view, attitude), `compare` (only the frames that ran
+  it), `session`, `send`, and `learn` (the template's update, after the send). A measurement or candidate sent with
+  less than `guidance.frame_age_warn_ms` (20) left before the node's `max_frame_age` is counted
+  `guidance:sent-near-age-limit`: the frames a few more milliseconds would have cost. The limit is unchanged.
 - **Limits** (frame age, capture sigma, rates) are taken from the node's `welcome`, with `task_limits.target_servo`
   over the general ones if the node sends it (proposed for stream 1.2, not released). When the camera does not
   meet them, readiness carries `guidance:frame-age`, `guidance:capture-sigma` or `guidance:low-rate` with the
