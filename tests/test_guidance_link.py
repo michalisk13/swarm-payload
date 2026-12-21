@@ -1073,3 +1073,90 @@ def test_each_picture_under_a_lock_leaves_a_hand_off_line_for_the_detection_log(
         assert lines[-1]["drop"] == ["stale"] and "sent" not in lines[-1]
     finally:
         rig.end()
+
+
+def test_a_picture_superseded_while_another_is_worked_on_never_marks_the_one_being_sent(
+        server: FakeWsServer) -> None:
+    """Review of release/2026-12-22: `dropped:superseded` is counted on the detector's thread, while the worker
+    has another picture's `gh` line open. The drop belongs to the superseded picture's own line; the picture
+    being worked on and sent must not carry it, and no line may change after it was handed to the log (its
+    writer thread serialises it: a dict growing under it raises and ends the detection log)."""
+    import json  # noqa: PLC0415
+
+    handed: list[tuple[dict[str, Any], str]] = []
+    rig = Rig(server)
+    rig.link.trace = lambda line: handed.append((line, json.dumps(line, sort_keys=True)))
+    worked: list[int] = []
+    real = rig.link._frame
+
+    def frame_with_a_detector_in_between(conn: Any, session: Any, picture: Any, *rest: Any) -> None:
+        if not worked and session.lock is not None:
+            worked.append(picture.seq)
+            detector = threading.Thread(target=lambda: (rig.show(pad()), rig.show(pad())))  # the 2nd supersedes
+            detector.start()
+            detector.join(5)
+        real(conn, session, picture, *rest)
+
+    rig.link._frame = frame_with_a_detector_in_between  # type: ignore[method-assign]
+    rig.run()
+    try:
+        conn = open_stream(server, rig)
+        lock(conn, rig)
+        rig.show(pad())
+        wait_for(lambda: bool(worked) and any(line.get("seq") == worked[0] and "sent" in line
+                                              for line, _ in handed))
+        wait_for(lambda: any(line.get("drop") == ["superseded"] for line, _ in handed))
+        mine = next(line for line, _ in handed if line.get("seq") == worked[0] and "ms" in line)
+        assert mine["sent"] == "measurement" and "drop" not in mine
+        superseded = next(line for line, _ in handed if line.get("drop") == ["superseded"])
+        assert superseded["seq"] == worked[0] + 1 and "sent" not in superseded
+        for line, at_hand_off in handed:
+            assert json.dumps(line, sort_keys=True) == at_hand_off  # unchanged after the hand-off
+    finally:
+        rig.end()
+
+
+def test_drops_counted_on_the_detector_thread_never_touch_the_workers_picture(server: FakeWsServer) -> None:
+    """Concurrent counting from both threads: the worker's lines hold only the worker's own drop reasons, and
+    nothing raises in either thread or in a writer serialising the lines as they come."""
+    import json  # noqa: PLC0415
+
+    errors: list[BaseException] = []
+    lines: list[dict[str, Any]] = []
+    rig = Rig(server)
+
+    def writer(line: dict[str, Any]) -> None:
+        lines.append(line)
+        try:
+            json.dumps(line)
+        except Exception as error:  # the detection log's writer would end here
+            errors.append(error)
+
+    rig.link.trace = writer
+    rig.run()
+    try:
+        conn = open_stream(server, rig)
+        lock(conn, rig)
+        stop = threading.Event()
+
+        def detector() -> None:
+            try:
+                while not stop.is_set():
+                    rig.show(pad())
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=detector) for _ in range(2)]
+        for t in threads:
+            t.start()
+        time.sleep(1.0)
+        stop.set()
+        for t in threads:
+            t.join(5)
+        wait_for(lambda: any("sent" in line for line in lines))
+        assert errors == []
+        for line in list(lines):
+            if "ms" in line:  # a line the worker opened
+                assert "superseded" not in line.get("drop", [])
+    finally:
+        rig.end()

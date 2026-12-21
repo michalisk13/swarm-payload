@@ -23,12 +23,14 @@ that variable (tests, benches, the preview) nothing is written. Lines:
   force): `seq` and `c` (capture, ns) of the picture; `sent` (measurement | candidate), `sent_mono_ns` and `age_ms`
   (capture to send, against the node's max_frame_age) when it was sent; `drop`, the reasons it was not (or a part was
   not): `gimbal-unconfirmed`, `camera-blind:<why>` and `superseded` (a newer picture took its place before the worker
-  got to it) come from the detector's thread with no timings; `stale`, `rate-limited`, `out-of-order`,
-  `out-of-view`, `socket-busy`, `gimbal-pitch-unknown`, `unmappable`, `frame-error`, `no-camera-model` from the
-  worker. `wait_ms` (detected to taken by the worker), `handoff_ms` (taken to sent) and `ms`, each stage's time
-  (`grey`, `motion` = the camera-motion measure, `bridge`, `observe`, `prepare` = gimbal stamp and ground view,
-  `compare` only when it ran, `session`, `send`, `learn` after the send). About 250 bytes, 6 kB/s at 25 pictures a
-  second, only under a lock or an acquire. TRACE_LINE: it goes through this writer's bounded queue like every line;
+  got to it) come from the detector's thread with no timings, each on its own picture's line (never on the line of the
+  picture the worker has in hand: fixed 2026-12-22, before that a sent picture could carry `superseded`); `stale`,
+  `rate-limited`, `out-of-order`, `out-of-view`, `socket-busy`, `gimbal-pitch-unknown`, `unmappable`, `frame-error`,
+  `no-camera-model` from the worker. `wait_ms` (detected to taken by the worker), `handoff_ms` (taken to sent) and
+  `ms`, each stage's time (`grey`, `motion` = the camera-motion measure, `bridge`, `observe`, `prepare` = gimbal stamp
+  and ground view, `compare` only when it ran, `session`, `send`, `learn` after the send). About 250 bytes, 6 kB/s at
+  25 pictures a second, only under a lock or an acquire. TRACE_LINE: it goes through this writer's bounded queue like
+  every line;
 - `status` (every 10 s): the service's status, with wall and monotonic time together to line the clocks up (the wall
   clock is wrong until GPS time arrives).
 

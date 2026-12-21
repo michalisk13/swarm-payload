@@ -237,10 +237,18 @@ class GuidanceLink:
         self.trace, self._tracing, self._traced = None, False, None
 
     def _count(self, name: str) -> None:
+        """On the worker's thread: count, and a drop reason goes on the line of the picture being worked on."""
         self.health.count(f"guidance:{name}")
         traced = self._traced
         if traced is not None and name.startswith(("dropped:", "candidate-withheld:")):
             traced.setdefault("drop", []).append(name.split(":", 1)[1])
+
+    def _count_shown(self, name: str) -> None:
+        """On the detector's thread: count only (Health.count takes its own lock). The worker's `_traced` is the
+        line of another picture, owned by the worker and handed to the log's writer thread when the worker is
+        done: a drop here goes on its own picture's line (`_trace_dropped`), never on that one, which it would
+        mark wrongly (a sent picture "superseded") and could change while the writer serialises it."""
+        self.health.count(f"guidance:{name}")
 
     def _trace_dropped(self, frame: Frame, why: str) -> None:
         """On the detector's thread: a picture that never reached the worker (TRACE_LINE in detectionlog.py)."""
@@ -265,18 +273,18 @@ class GuidanceLink:
             # The camera showed nothing it could have seen the target in (streamhealth.py): no measurement. The
             # node then sees silence (the contract's "the stream died": holds at stale_after, releases with
             # stale-stream), never `visible: false` ("looked and saw nothing"). The track coasts meanwhile.
-            self._count(f"dropped:camera-blind:{blind}")
+            self._count_shown(f"dropped:camera-blind:{blind}")
             self._trace_dropped(frame, f"camera-blind:{blind}")
             return
         if self.guard is not None and not self.guard.confirmed_at(frame.capture_mono_ns):
-            self._count("dropped:gimbal-unconfirmed")  # its angles are not those of the mount the node applies
+            self._count_shown("dropped:gimbal-unconfirmed")  # its angles are not those of the mount the node applies
             self._trace_dropped(frame, "gimbal-unconfirmed")
             return
         kept = reported(self.cfg, frame, detections)
         with self._lock:
             old, self._slot = self._slot, (frame, kept, done_ns)
         if old is not None:
-            self._count("dropped:superseded")
+            self._count_shown("dropped:superseded")
             self._trace_dropped(old[0], "superseded")
         with contextlib.suppress(OSError):  # already awake (the pipe is full), or closing
             self._wake_w.send(b"\0")
