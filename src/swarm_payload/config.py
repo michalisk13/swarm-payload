@@ -209,11 +209,37 @@ class MockConfig:
 
 
 @dataclass(frozen=True)
+class RecoveryConfig:
+    """The AI accelerator's recovery (accelerator.py, README "AI accelerator recovery"): the app asks after
+    `after_open_failures` failed opens in a row; the root helper (swarm-payload-accelerator.service) reloads
+    the Hailo driver and re-enumerates the device on the PCIe bus, at most `max_attempts` times per boot, the
+    n-th retry no sooner than backoff_s * 2^(n-1) (capped at backoff_max_s) after the one before. The helper
+    reads these values from the same file; the app reads only `enabled` and `after_open_failures`.
+
+    Where the defaults come from (drone 1, 2026-12-21): every reopen failed once the device was lost (19 of
+    19 and 8 of 8 in the two boots), so waiting longer buys nothing; 3 failures are the app's opens at 0, 1
+    and 3 s (pipeline.Retry), which tells a lost device from one slow first open. One reload with a PCIe
+    re-enumeration brought the device back at the first try; 3 attempts and 30 s (the app's own reopen
+    cap) bound a device that keeps falling off. The step and device timeouts are bounds far above what was
+    measured in that recovery's kernel log (the unload took 0.8 ms, the load to /dev/hailo0 0.17 s), so that
+    only a step hung in the kernel reaches them; they were not tuned."""
+
+    enabled: bool = True
+    after_open_failures: int = 3
+    max_attempts: int = 3
+    backoff_s: float = 30.0
+    backoff_max_s: float = 300.0
+    step_timeout_s: float = 20.0  # one modprobe; a step still running then is taken as hung in the kernel
+    device_wait_s: float = 10.0  # for /dev/hailo0 after the driver is loaded again
+
+
+@dataclass(frozen=True)
 class DetectorConfig:
     backend: Literal["hailo", "mock"] = "mock"
     hailo: HailoConfig = field(default_factory=HailoConfig)
     mock: MockConfig = field(default_factory=MockConfig)
     failure_streak: int = 5  # consecutive failures that make the detector degraded and reopen it
+    recovery: RecoveryConfig = field(default_factory=RecoveryConfig)
 
 
 @dataclass(frozen=True)
@@ -834,8 +860,26 @@ def _detector(s: _Section) -> DetectorConfig:
     mock = MockConfig(m.text("label", "target"), m.num("confidence", 0.9, 0.0, 1.0),
                       m.num("every_n", 1, 1, 1000, integer=True))
     m.done()
-    out = DetectorConfig(cast(Any, backend), hailo, mock, s.num("failure_streak", 5, 1, 1000, integer=True))
+    out = DetectorConfig(cast(Any, backend), hailo, mock, s.num("failure_streak", 5, 1, 1000, integer=True),
+                         _recovery(s.section("recovery")))
     s.done()
+    return out
+
+
+def _recovery(s: _Section) -> RecoveryConfig:
+    d = RecoveryConfig()
+    out = RecoveryConfig(
+        s.flag("enabled", d.enabled),
+        s.num("after_open_failures", d.after_open_failures, 1, 100, integer=True),
+        s.num("max_attempts", d.max_attempts, 1, 10, integer=True),
+        float(s.num("backoff_s", d.backoff_s, 1.0, 3600.0)),
+        float(s.num("backoff_max_s", d.backoff_max_s, 1.0, 86400.0)),
+        float(s.num("step_timeout_s", d.step_timeout_s, 1.0, 120.0)),
+        float(s.num("device_wait_s", d.device_wait_s, 0.5, 120.0)),
+    )
+    s.done()
+    if out.backoff_max_s < out.backoff_s:
+        raise ConfigError(f"{s.where}.backoff_max_s: must not be below backoff_s ({out.backoff_s:g})")
     return out
 
 

@@ -1,0 +1,58 @@
+# swarm-payload-accelerator: checks the AI accelerator (the Hailo-8) and recovers it when it is lost.
+# Installed by deploy/install.sh. Runs as root, briefly, and does one thing: open /dev/hailo0; when that
+# fails and nothing holds the driver, unload hailo_pci, remove the device from the PCIe bus, rescan its
+# port, load the driver again (python -m swarm_payload.accelerator; README "AI accelerator recovery").
+# It runs at boot before the detector, and whenever swarm-payload-accelerator.path sees the app's request.
+# It never reboots the Pi and never touches the swarm node, the flight controller or any serial device.
+[Unit]
+Description=Swarm payload: AI accelerator (Hailo-8) check and recovery
+Documentation=file:///opt/swarm-payload/README.md
+# At boot: the device is looked at (and recovered) before the detector opens it. Ordering only: the payload
+# starts whatever this finds, and shows the outcome in its readiness.
+Before=swarm-payload.service
+After=systemd-modules-load.service systemd-udevd.service
+# The helper bounds its own attempts (detector.recovery.max_attempts per boot); this only stops a runaway.
+StartLimitIntervalSec=300
+StartLimitBurst=30
+
+[Service]
+Type=oneshot
+ExecStart=/opt/swarm-payload/venv/bin/python -m swarm_payload.accelerator --config /etc/swarm-payload/config.yaml
+# Two modprobe steps of at most detector.recovery.step_timeout_s (120 s at most) and the device wait: a
+# helper still running after this is stuck in the kernel and its state says so at the next run.
+TimeoutStartSec=300
+# The state the app reads (/run/swarm-payload-accelerator/state.json): kept between runs, gone at reboot.
+RuntimeDirectory=swarm-payload-accelerator
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+Slice=swarm-apps.slice
+Nice=5
+
+# Root, but only what the steps need: loading and unloading a module (CAP_SYS_MODULE); the sysfs remove and
+# rescan files and /dev/hailo0 are root's by ownership. systemctl (try-restart of the payload, only when the
+# device's number changed) talks to systemd over its local socket.
+CapabilityBoundingSet=CAP_SYS_MODULE
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @module
+# Not set, on purpose: ProtectKernelModules= (the helper loads a module) and ProtectKernelTunables= (it writes
+# /sys/bus/pci); DevicePolicy= (the device's number may change across a reload).
+
+[Install]
+WantedBy=multi-user.target

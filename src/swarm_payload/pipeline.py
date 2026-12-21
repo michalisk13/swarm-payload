@@ -18,6 +18,8 @@ import threading
 from collections.abc import Callable
 from typing import Protocol
 
+from . import accelerator
+from .accelerator import RecoveryClient
 from .cameras import CameraCloseTimeout
 from .config import Config
 from .filters import COUNTERS, camera_pitch_deg, verdict
@@ -41,6 +43,8 @@ STALL_PERIODS = 3
 REOPEN_S = 5.0
 REOPEN_PERIODS = 6
 BACKOFF_CAP_S = 30.0
+RECOVERY_POLL_S = 1.0  # how often a closed detector reads the accelerator helper's state (a 4 kB file at most)
+ACCELERATOR_REASONS = ("accelerator:recovering", "accelerator:failed")
 
 
 class SightingSink(Protocol):
@@ -168,30 +172,35 @@ class CameraStage:
 
 class DetectorStage:
     def __init__(self, detector: Detector, cfg: Config, queue: FrameQueue, publisher: SightingSink, health: Health,
-                 stop: threading.Event, now_ns: Callable[[], int], metrics: Metrics | None = None) -> None:
+                 stop: threading.Event, now_ns: Callable[[], int], metrics: Metrics | None = None,
+                 recovery: RecoveryClient | None = None) -> None:
         self.detector, self.cfg, self.queue, self.publisher = detector, cfg, queue, publisher
         self.health, self.stop, self.now_ns, self.metrics = health, stop, now_ns, metrics
         self.is_open = False
         self.streak = 0
+        # The AI accelerator's recovery (accelerator.py): failed opens in a row, and what the video shows.
+        self.recovery = recovery
+        self.open_failures = 0
+        self.note = ""
+        self._polled_ns: int | None = None
         # Reset only by a successful detect: a backend that opens but fails deterministically on every
         # frame is reopened after 1, 2, 4 ... 30 s, never every failure_streak frames (a reopen storm).
         self.retry = Retry(1.0, now_ns)
 
     def step(self) -> None:
         if not self.is_open:
+            if self.recovery is not None and self.open_failures:
+                self._watch_recovery()
             if (left := self.retry.remaining_s()) > 0:
                 self.stop.wait(min(left, READ_TIMEOUT_S))
                 return
             try:
                 self.detector.open()
             except Exception as error:
-                self.health.count("detector-open-failed")
-                self.health.degrade("detector", f"open: {type(error).__name__}: {error}")
-                wait = self.retry.failed()
-                log(LOG, logging.ERROR, "detector-open-failed", detector=self.detector.name, error=str(error),
-                    retry_in_s=wait)
+                self._open_failed(error)
                 return
             self.is_open = True
+            self._opened()
             self.health.recover("starting:detector")
         frame = self.queue.get(READ_TIMEOUT_S)
         if frame is None:
@@ -234,6 +243,49 @@ class DetectorStage:
             self.metrics.observe("queue_wait_ms", (start - frame.received_mono_ns) / 1e6)
             self.metrics.observe("detect_ms", (done - start) / 1e6)
             self.metrics.observe("detector_overhead_ms", (self.now_ns() - done) / 1e6)
+
+    def _open_failed(self, error: Exception) -> None:
+        self.open_failures += 1
+        self.health.count("detector-open-failed")
+        self.health.degrade("detector", f"open: {type(error).__name__}: {error}")
+        wait = self.retry.failed()
+        log(LOG, logging.ERROR, "detector-open-failed", detector=self.detector.name, error=str(error),
+            retry_in_s=wait, open_failures=self.open_failures)
+        if self.recovery is not None and self.open_failures >= self.cfg.detector.recovery.after_open_failures:
+            self.recovery.request(self.open_failures, f"{type(error).__name__}: {error}")
+            self._polled_ns = None  # show the helper's answer at the next step
+
+    def _watch_recovery(self) -> None:
+        """While the detector is closed after failed opens: show the helper's state, and open again at once
+        when the helper says the device opens (instead of waiting out a backoff of up to 30 s)."""
+        assert self.recovery is not None
+        now = self.now_ns()
+        if self._polled_ns is not None and now - self._polled_ns < RECOVERY_POLL_S * NS:
+            return
+        self._polled_ns = now
+        state = self.recovery.state()
+        requested = self.recovery.requested_mono is not None
+        shown = accelerator.reasons(state, requested)
+        for code in ACCELERATOR_REASONS:
+            if code in shown:
+                self.health.degrade(code, shown[code])
+            else:
+                self.health.recover(code)
+        self.note = accelerator.video_note(state, requested)
+        if self.recovery.answered(state) and self.retry.remaining_s() > 0:
+            log(LOG, logging.INFO, "detector-reopen-after-recovery", accelerator=state.state if state else None)
+            self.retry.reset()
+
+    def _opened(self) -> None:
+        if self.open_failures and self.recovery is not None:
+            log(LOG, logging.INFO, "detector-opened-after-failures", open_failures=self.open_failures,
+                recovery_requested=self.recovery.requested_mono is not None)
+        self.open_failures = 0
+        self.note = ""
+        if self.recovery is not None:
+            self.recovery.requested_mono = None
+        for code in ACCELERATOR_REASONS:
+            self.health.recover(code)
 
     def _failed(self, error: Exception) -> None:
         self.streak += 1

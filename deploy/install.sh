@@ -18,8 +18,9 @@
 #   --model DIR             copy the detector's model (best.hef, metadata.yaml, nms_config.json) from DIR to
 #                           /opt/swarm-payload/models/<DIR's name>. best.hef must have the sha256 that the
 #                           camera's configuration pins; another file is refused before anything is changed.
-#   --enable                enable the service at boot (only when the configuration check passes).
-#   --start                 --enable, and (re)start it now.
+#   --enable                enable the service at boot (only when the configuration check passes), with the
+#                           AI accelerator's check and recovery (swarm-payload-accelerator.service and .path).
+#   --start                 --enable, and (re)start it now (and start watching for the app's recovery requests).
 #
 # Examples:
 #   sudo deploy/install.sh --camera siyi-a8 --video 192.168.144.30:5600 --start    # drone 1
@@ -41,6 +42,7 @@ ETC=$ROOT/etc/swarm-payload
 SYSTEMD_DIR=$ROOT/etc/systemd/system
 USER_NAME=swarm-payload
 UNIT=$SYSTEMD_DIR/swarm-payload.service
+ACCELERATOR_UNITS=(swarm-payload-accelerator.service swarm-payload-accelerator.path)
 MARKER="$PREFIX/.swarm-payload-layout"
 LAYOUT_VERSION=1
 MIN_FREE_MB=300
@@ -59,7 +61,7 @@ NO_VIDEO=0
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 say() { echo "install.sh: $*"; }
-usage() { sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # IP[:PORT] of one ground station -> "IP:PORT" (port 5600 unless given). The configuration check is the
 # authority (unicast, port 1024..65535); this refuses a malformed value before anything is changed.
@@ -142,6 +144,13 @@ if [ "$COMMAND" = status ]; then
     else
         echo "FAIL  unit     $UNIT is not installed (sudo deploy/install.sh)"
     fi
+    for accel_unit in "${ACCELERATOR_UNITS[@]}"; do
+        if [ -f "$SYSTEMD_DIR/$accel_unit" ]; then
+            echo "ok    unit     $accel_unit; enabled: $(systemctl is-enabled "$accel_unit" 2>/dev/null || true)"
+        else
+            echo "FAIL  unit     $accel_unit is not installed (sudo deploy/install.sh)"
+        fi
+    done
     [ -x "$PREFIX/venv/bin/python" ] || die "$PREFIX/venv is not installed: nothing more to check (sudo deploy/install.sh)"
     # As the service's user: what it can read is what the service can read. Outside the unit, so not
     # inside its network sandbox: the doctor compares the drop-in with the configuration instead.
@@ -296,6 +305,11 @@ fi
 # --- the unit and its drop-ins ----------------------------------------------------------------------
 install -d -m 0755 "$SYSTEMD_DIR"
 install -m 0644 "$SRC/deploy/swarm-payload.service" "$UNIT"
+# The AI accelerator's check and recovery (root, briefly; README "AI accelerator recovery"): at boot before the
+# app, and on the app's request through the path unit. Enabled and started with the service below.
+for accel_unit in "${ACCELERATOR_UNITS[@]}"; do
+    install -m 0644 "$SRC/deploy/$accel_unit" "$SYSTEMD_DIR/$accel_unit"
+done
 # Order after this Pi's node instance (swarm-orchestrator@<sysid>.service), never requiring it.
 bash "$SRC/deploy/node-order.sh" "$SYSTEMD_DIR"
 # The payload runs in the node's apps slice (CPUWeight 10 against the node's 1000). A node without it
@@ -326,8 +340,10 @@ if [ "$ENABLE" -eq 1 ] && [ "$CHECK_OK" -ne 1 ]; then
     # Never enable or start a service that would exit 2 at once (and never be restarted).
     die "not enabling or starting: the configuration check did not pass (token in $ETC/token, then re-run)"
 fi
-[ "$ENABLE" -eq 1 ] && systemctl enable swarm-payload.service
-[ "$START" -eq 1 ] && systemctl restart swarm-payload.service
+[ "$ENABLE" -eq 1 ] && systemctl enable swarm-payload.service "${ACCELERATOR_UNITS[@]}"
+# The path unit first, so that a request the app makes at once is seen; the helper itself runs at boot (and
+# whenever it is asked), not here.
+[ "$START" -eq 1 ] && systemctl start swarm-payload-accelerator.path && systemctl restart swarm-payload.service
 
 # --- summary ----------------------------------------------------------------------------------------
 say "installed $(cd "$SRC" && git rev-parse --short HEAD 2>/dev/null || echo unknown) to $PREFIX"
@@ -339,6 +355,7 @@ else
     echo "  network        NOT UPDATED: the configuration does not load"
 fi
 if [ -e "$ETC/token" ]; then echo "  token          present"; else echo "  token          MISSING: $ETC/token"; fi
+echo "  accelerator    ${ACCELERATOR_UNITS[*]} installed$([ "$ENABLE" -eq 1 ] && echo ', enabled')"
 if [ "$CHECK_OK" -eq 1 ]; then echo "  check          passed"; else echo "  check          NOT passed"; fi
 if [ "$START" -eq 1 ]; then
     echo "  service        enabled and restarted"

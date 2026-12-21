@@ -684,11 +684,15 @@ sudo deploy/install.sh --start
 sudo cat /run/swarm-payload/status.json
 ```
 
-**Expect.** One line per check: `hailort`, `hold`, `unit`, `config`, `token`, `camera`, `gimbal`, `hailo`, `model`,
-`node`, `video`, `sandbox`, `service`.
+**Expect.** One line per check: `hailort`, `hold`, `unit` (three: the service and the AI accelerator helper's
+`.service` and `.path`), `config`, `token`, `camera`, `gimbal`, `hailo`, `accel`, `model`, `node`, `video`,
+`sandbox`, `service`.
 
 **Pass.** No `FAIL`; after the start, `ready: true` in the status file within about a minute. Before the first
-start `gimbal` may fail (the app sets the mode at start) and `service` warns that nothing runs.
+start `gimbal` may fail (the app sets the mode at start) and `service` warns that nothing runs; `accel` warns
+until the helper's boot check has run once (at the next boot, or `sudo systemctl start
+swarm-payload-accelerator.service`). `accel FAIL` or the reason `accelerator:failed`: the Hailo-8 was lost and
+not recovered; reboot the Pi on the ground, disarmed (README "AI accelerator recovery").
 
 **If it fails.** `--start` is refused while the check fails; the failing line says why. `sandbox FAIL`: an address
 in the configuration changed; run the installer again.

@@ -160,7 +160,7 @@ class VideoFeed:
                 image = self._image(frame)
                 if self.cfg.video_out.overlay:
                     header = overlay.Header(frame.seq, (t0 - frame.capture_mono_ns) / 1e6,
-                                            "live" if looked else "none", STALE_AFTER_MS, note if looked else "")
+                                            "live" if looked else "none", STALE_AFTER_MS, note)
                     image = overlay.draw(image, kept, header, ignored=ignored)
             except Exception as error:  # OpenCV missing, or a frame that is not an image: no picture, counted
                 image = None

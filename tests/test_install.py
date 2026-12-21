@@ -64,8 +64,16 @@ def test_a_drone_without_the_video_link_gets_the_camera_and_nothing_else(tmp_pat
     assert allowed(pi) == ["192.168.144.25"] and "TasksMax" not in pi.dropin.read_text()
     unit = (pi.systemd / "swarm-payload.service").read_text()
     assert "IPAddressDeny=any" in unit and "IPAddressAllow=localhost" in unit
-    assert pi.calls("systemctl") == ["systemctl daemon-reload", "systemctl enable swarm-payload.service",
-                                     "systemctl restart swarm-payload.service"]
+    assert pi.calls("systemctl") == [
+        "systemctl daemon-reload",
+        "systemctl enable swarm-payload.service swarm-payload-accelerator.service swarm-payload-accelerator.path",
+        "systemctl start swarm-payload-accelerator.path", "systemctl restart swarm-payload.service"]
+    # The accelerator's recovery helper is installed beside the service, byte for byte (README "AI accelerator
+    # recovery"); the request file it watches is in the service's own runtime directory.
+    for name in ("swarm-payload-accelerator.service", "swarm-payload-accelerator.path"):
+        assert (pi.systemd / name).read_bytes() == (DEPLOY / name).read_bytes()
+    assert "PathModified=/run/swarm-payload/accelerator-recover.request" in (
+        pi.systemd / "swarm-payload-accelerator.path").read_text()
     assert "dpkg -s ffmpeg" not in pi.calls("dpkg")
     assert "network        loopback, 192.168.144.25 (camera), 192.168.144.25 (gimbal); nothing else" in done.stdout
     assert "check          passed" in done.stdout and "service        enabled and restarted" in done.stdout
@@ -154,13 +162,16 @@ def test_status_changes_nothing_and_reports_each_check(tmp_path: Path) -> None:
     out = done.stdout
     assert "ok    hailort  python3-hailort 4.23.0-1" in out and "warn  hold" in out and "ok    unit" in out
     names = [line.split()[1] for line in out.splitlines() if line.split()[0] in ("ok", "FAIL", "warn", "off")]
-    assert names == ["hailort", "hold", "unit", "config", "token", "camera", "gimbal", "hailo", "model", "node",
-                     "video", "sandbox", "service"]
+    assert names == ["hailort", "hold", "unit", "unit", "unit", "config", "token", "camera", "gimbal", "hailo",
+                     "accel", "model", "node", "video", "sandbox", "service"]
+    assert "ok    unit     swarm-payload-accelerator.path; enabled: enabled" in out
+    # The helper has never run on a laptop: no state, said as a warning (the boot check writes it on a Pi).
+    assert "warn  accel    /run/swarm-payload-accelerator/state.json: the helper has not run in this boot" in out
     assert "ok    sandbox  the unit allows loopback and 192.168.144.25" in out
     assert "off   video" in out
     assert done.returncode == 1  # no camera, gimbal, Hailo or node on a laptop: the checks say so
     assert {p: p.read_bytes() for p in pi.root.rglob("*") if p.is_file() and "venv" not in p.parts} == snapshot
-    assert [c.split()[1] for c in pi.calls("systemctl")] == ["is-enabled", "is-active"]
+    assert [c.split()[1] for c in pi.calls("systemctl")] == ["is-enabled", "is-active", "is-enabled", "is-enabled"]
     assert pi.calls("useradd") == [] and pi.calls("pip") == []
 
 

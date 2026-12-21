@@ -199,8 +199,8 @@ def test_the_command_prints_one_line_a_check_and_fails_when_one_does(
     assert doctor.main(["--config", str(config), "--systemd-dir", str(tmp_path), "--timeout", "1"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert [line.split()[1] for line in lines[:-1]] == [
-        "config", "token", "camera", "gimbal", "hailo", "model", "node", "video", "sandbox", "service"]
-    assert lines[-1] == "swarm-payload doctor: all 10 checks passed or are off"
+        "config", "token", "camera", "gimbal", "hailo", "accel", "model", "node", "video", "sandbox", "service"]
+    assert lines[-1] == "swarm-payload doctor: all 11 checks passed or are off"
     rtsp.status = "RTSP/1.0 404 Not Found"
     assert doctor.main(["--config", str(config), "--systemd-dir", str(tmp_path), "--json"]) == 1
     result = json.loads(capsys.readouterr().out)

@@ -1,0 +1,14 @@
+# The app's request to recover the AI accelerator: swarm-payload touches this file in its own runtime
+# directory after detector.recovery.after_open_failures failed opens in a row (accelerator.py), and this
+# starts swarm-payload-accelerator.service. The file's content is never read by the helper: it decides
+# from the device and its own state, so a request can at most make it look again. Installed by install.sh.
+[Unit]
+Description=Swarm payload: watch for the app's request to recover the AI accelerator
+Documentation=file:///opt/swarm-payload/README.md
+
+[Path]
+PathModified=/run/swarm-payload/accelerator-recover.request
+Unit=swarm-payload-accelerator.service
+
+[Install]
+WantedBy=multi-user.target

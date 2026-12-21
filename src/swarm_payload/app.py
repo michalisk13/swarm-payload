@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from . import thermal
+from .accelerator import RecoveryClient
 from .cameras import make_source
 from .config import Config, gimbal_stabilisation
 from .detectionlog import DetectionLog, default_directory
@@ -107,6 +108,14 @@ def airframe_reader(api: NodeApi) -> Airframe:
         return float(roll), float(pitch)
 
     return read
+
+
+def recovery_client(cfg: Config, health: Health) -> RecoveryClient | None:
+    """The Hailo's recovery by the root helper (accelerator.py): only for the real accelerator. Its clock is the
+    system's monotonic one, shared with the helper process, never the app's injected clock."""
+    if cfg.detector.backend != "hailo" or not cfg.detector.recovery.enabled:
+        return None
+    return RecoveryClient(cfg.detector.recovery, health.count)
 
 
 class App:
@@ -188,7 +197,8 @@ class App:
                 "gimbal": None if cfg.gimbal is None else [cfg.gimbal.mode, cfg.gimbal.pitch_deg]}, now_ns)
             backend = DetectorTap(backend, self.detection_log.show, now_ns)
             self._audit_reports(self.detection_log)
-        self.detector = DetectorStage(backend, cfg, self.queue, sink, self.health, self.stop, now_ns, self.metrics)
+        self.detector = DetectorStage(backend, cfg, self.queue, sink, self.health, self.stop, now_ns, self.metrics,
+                                      recovery_client(cfg, self.health))
         self._shown_ns: deque[int] = deque(maxlen=FPS_WINDOW)  # the detector's thread only
         self.threads: dict[str, threading.Thread] = {}
 
@@ -252,7 +262,7 @@ class App:
             # marked NO DETECTOR, so the viewer sees the camera and the fault instead of a frozen frame.
             frame = self.queue.get(0.0)
             if frame is not None:
-                self.feed.show(frame, [], False)
+                self.feed.show(frame, [], False, self.detector.note)  # e.g. "AI ACCEL RECOVERING 1/3"
 
     def _loop(self, name: str, step: Callable[[], Any], close: Callable[[], None] | None) -> None:
         wait = 0.0

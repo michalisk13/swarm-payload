@@ -1,0 +1,91 @@
+# drone 1, boot 6415410d (13:20): swarm-payload journal 9..95 s (sudo journalctl -b <boot> -u swarm-payload -o short-monotonic)
+# nothing is logged from 22.3 s until systemd's watchdog kills the process at 84.7 s; the restarted app's opens fail
+[   10.111823] drone-1 python[1232]: {"ts":"2026-12-08T05:55:52.444Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:camera","detail":""}
+[   10.112255] drone-1 python[1232]: {"ts":"2026-12-08T05:55:52.444Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:detector","detail":""}
+[   10.112255] drone-1 python[1232]: {"ts":"2026-12-08T05:55:52.444Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:node","detail":""}
+[   10.112370] drone-1 python[1232]: {"ts":"2026-12-08T05:55:52.445Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:gimbal","detail":""}
+[   10.116460] drone-1 python[1232]: {"ts":"2026-12-08T05:55:52.449Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:guidance","detail":"the node has not welcomed the guidance stream yet"}
+[   12.613200] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.946Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"starting:guidance"}
+[   12.613562] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.946Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"guidance:no-camera-model","detail":"waiting for the node's camera declaration"}
+[   12.614257] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.947Z","level":"INFO","logger":"swarm_payload","event":"started","camera":"rtsp","detector":"hailo","node":"http://127.0.0.1:5001","kind":"bearing_sighting.v1","gimbal":"follow -35 deg","tilt":"dynamic","video_out":"192.168.144.30:5600"}
+[   12.614397] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.947Z","level":"WARNING","logger":"swarm_payload","event":"gimbal-mode-not-airframe-fixed","mode":"follow","node_must_declare":"pitch_roll","detail":"bearings are published only while the node declares this camera stabilised: pitch_roll"}
+[   12.614560] drone-1 systemd[1]: Started swarm-payload.service - Swarm payload target detector (API v2 app).
+[   12.616504] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.949Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"gimbal","detail":"SiyiTransportError: cannot send to 192.168.144.25:37260: [Errno 101] Network is unreachable"}
+[   12.616504] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.949Z","level":"WARNING","logger":"swarm_payload.gimbal","event":"gimbal-failed","error":"SiyiTransportError: cannot send to 192.168.144.25:37260: [Errno 101] Network is unreachable","retry_in_s":1.0}
+[   12.633355] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.965Z","level":"INFO","logger":"swarm_payload.tilt","event":"tilt-follow","pitch_deg":-35.0,"node_state":"hold","node_reason":"low","height_m":-0.7}
+[   12.635760] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.968Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"starting:node"}
+[   12.666701] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.999Z","level":"INFO","logger":"swarm_payload.gimbal","event":"gimbal-retarget","pitch_from_deg":-35.0,"pitch_to_deg":-35.0}
+[   12.666980] drone-1 python[1232]: {"ts":"2026-12-08T05:55:54.999Z","level":"WARNING","logger":"swarm_payload.gimbal","event":"gimbal-failed","error":"SiyiTransportError: cannot send to 192.168.144.25:37260: [Errno 101] Network is unreachable","retry_in_s":1.0}
+[   12.778399] drone-1 python[1232]: [2026-12-08 07:55:55.109] [error] [filesystem.cpp:161] CHECK failed - Failed to create directory /nonexistent/.hailo
+[   12.778399] drone-1 python[1232]: Cannot create directory at path /nonexistent/.hailo
+[   12.778568] drone-1 python[1232]: HailoRT warning: Cannot create log file hailort.log! Please check the directory . write permissions.
+[   13.021839] drone-1 python[1232]: {"ts":"2026-12-08T05:55:55.354Z","level":"INFO","logger":"swarm_payload.hailo","event":"hailo-open","hef":"/opt/swarm-payload/models/targets_rgb_640/best.hef","hef_sha256":"c5e4e926766637fd450bada66c36acd0d53603b635019dd0543f4864ac50e662","hef_pinned":true,"network_groups":["best"],"hailort_version":"4.23.0","hailort_supported":true,"scheduler":"none","input":[
+[   13.022246] drone-1 python[1232]: {"ts":"2026-12-08T05:55:55.355Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"starting:detector"}
+[   13.191729] drone-1 python[1232]: {"ts":"2026-12-08T05:55:55.524Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"guidance:no-camera-model"}
+[   13.191836] drone-1 python[1232]: {"ts":"2026-12-08T05:55:55.524Z","level":"INFO","logger":"swarm_payload.guidance","event":"guidance-welcomed","session":"s1-bf1e9c","client":"payload","node_version":"1.2","limits":{"min_rate_hz":10.0,"max_rate_hz":30.0,"max_frame_age_ms":200.0,"max_capture_sigma_us":25000.0}}
+[   13.240694] drone-1 python[1299]: [2026-12-08 07:55:55.573] [error] [filesystem.cpp:161] CHECK failed - Failed to create directory /nonexistent/.hailo
+[   13.240694] drone-1 python[1299]: Cannot create directory at path /nonexistent/.hailo
+[   13.241317] drone-1 python[1299]: HailoRT warning: Cannot create log file hailort.log! Please check the directory . write permissions.
+[   15.329655] drone-1 python[1232]: {"ts":"2026-12-08T05:55:57.662Z","level":"WARNING","logger":"swarm_payload.guidance","event":"guidance-camera-unfit","limit":"low-rate","detail":"0 frames/s processed, the node needs 10"}
+[   15.329655] drone-1 python[1232]: {"ts":"2026-12-08T05:55:57.662Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"guidance:low-rate","detail":"0 frames/s processed, the node needs 10"}
+[   16.724210] drone-1 python[1232]: {"ts":"2026-12-08T05:55:59.057Z","level":"WARNING","logger":"swarm_payload.gimbal","event":"gimbal-failed","error":"SiyiNoReply: no reply to command 0x19 in 3 tries over 3 s (command not supported by this firmware, or camera unreachable)","retry_in_s":2.0}
+[   17.284591] drone-1 python[1232]: [ WARN:0@4.804] global cap_gstreamer.cpp:2839 handleMessage OpenCV | GStreamer warning: Embedded video playback halted; module rtspsrc0 reported: Could not open resource for reading and writing.
+[   17.284676] drone-1 python[1232]: [ WARN:0@4.804] global cap_gstreamer.cpp:1698 open OpenCV | GStreamer warning: unable to start pipeline
+[   17.284705] drone-1 python[1232]: [ WARN:0@4.805] global cap_gstreamer.cpp:1173 isPipelinePlaying OpenCV | GStreamer warning: GStreamer: pipeline have not been created
+[   17.284736] drone-1 python[1232]: [ WARN:0@4.805] global cap.cpp:204 open VIDEOIO(GSTREAMER): backend is generally available but can't be used to capture by name
+[   17.288479] drone-1 python[1232]: {"ts":"2026-12-08T05:55:59.621Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"camera","detail":"RuntimeError: cannot open rtsp://192.168.144.25:8554/main.264: RuntimeError: the stream did not open"}
+[   17.288649] drone-1 python[1232]: {"ts":"2026-12-08T05:55:59.621Z","level":"WARNING","logger":"swarm_payload.pipeline","event":"camera-open-failed","source":"rtsp","error":"RuntimeError: cannot open rtsp://192.168.144.25:8554/main.264: RuntimeError: the stream did not open","retry_in_s":1.0}
+[   18.514905] drone-1 python[1232]: [ WARN:1@6.035] global cap_gstreamer.cpp:1750 open OpenCV | GStreamer warning: frame count is estimated by duration and fps
+[   18.517235] drone-1 python[1232]: {"ts":"2026-12-08T05:56:00.850Z","level":"INFO","logger":"swarm_payload.camera","event":"camera-open","backend":"rtsp","url":"rtsp://192.168.144.25:8554/main.264","api":"gstreamer","transport":"tcp","codec":"h265","size":[1280,720],"latency_ms":132.0,"latency_sigma_ms":25.0}
+[   18.517290] drone-1 python[1232]: {"ts":"2026-12-08T05:56:00.850Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"starting:camera"}
+[   19.432686] drone-1 python[1232]: {"ts":"2026-12-08T05:56:01.765Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"camera"}
+[   19.464558] drone-1 python[1232]: {"ts":"2026-12-08T05:56:01.797Z","level":"INFO","logger":"swarm_payload.videoout","event":"encoder-started","sink":"udp","target":"192.168.144.30:5600","size":[1280,720],"fps":15,"bitrate_kbps":2000}
+[   20.059477] drone-1 python[1232]: {"ts":"2026-12-08T05:56:02.392Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"starting:gimbal"}
+[   20.059837] drone-1 python[1232]: {"ts":"2026-12-08T05:56:02.392Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"gimbal"}
+[   20.059837] drone-1 python[1232]: {"ts":"2026-12-08T05:56:02.392Z","level":"INFO","logger":"swarm_payload.gimbal","event":"gimbal-confirmed","mode":"follow","mode_changed":false,"pitch_wanted_deg":-35.0,"pitch_read_deg":-34.6,"pitch_judged":true,"yaw_read_deg":-0.2,"yaw_judged":false,"retarget_confirm_s":7.393}
+[   21.126007] drone-1 python[1232]: {"ts":"2026-12-08T05:56:03.458Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"guidance:low-rate"}
+[   22.271625] drone-1 python[1232]: {"ts":"2026-12-08T05:56:04.604Z","level":"WARNING","logger":"swarm_payload.streamhealth","event":"stream-gap","gap_ms":998.2,"seq":48}
+[   84.713117] drone-1 systemd[1]: swarm-payload.service: Watchdog timeout (limit 1min)!
+[   84.713203] drone-1 systemd[1]: swarm-payload.service: Killing process 1232 (python) with signal SIGABRT.
+[   84.769482] drone-1 systemd[1]: swarm-payload.service: Main process exited, code=killed, status=6/ABRT
+[   84.769614] drone-1 systemd[1]: swarm-payload.service: Failed with result 'watchdog'.
+[   84.770019] drone-1 systemd[1]: swarm-payload.service: Consumed 23.884s CPU time, 359.2M memory peak.
+[   89.835005] drone-1 systemd[1]: swarm-payload.service: Scheduled restart job, restart counter is at 1.
+[   90.053562] drone-1 systemd[1]: Starting swarm-payload.service - Swarm payload target detector (API v2 app)...
+[   90.314585] drone-1 python[2671]: {"ts":"2026-12-21T11:21:26.720Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:camera","detail":""}
+[   90.314585] drone-1 python[2671]: {"ts":"2026-12-21T11:21:26.720Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:detector","detail":""}
+[   90.315060] drone-1 python[2671]: {"ts":"2026-12-21T11:21:26.720Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:node","detail":""}
+[   90.315060] drone-1 python[2671]: {"ts":"2026-12-21T11:21:26.721Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:gimbal","detail":""}
+[   90.319324] drone-1 python[2671]: {"ts":"2026-12-21T11:21:26.725Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"starting:guidance","detail":"the node has not welcomed the guidance stream yet"}
+[   91.401537] drone-1 python[2671]: {"ts":"2026-12-21T11:21:27.807Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"starting:guidance"}
+[   91.402304] drone-1 python[2671]: {"ts":"2026-12-21T11:21:27.808Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"guidance:no-camera-model","detail":"waiting for the node's camera declaration"}
+[   91.408288] drone-1 python[2671]: {"ts":"2026-12-21T11:21:27.814Z","level":"INFO","logger":"swarm_payload","event":"started","camera":"rtsp","detector":"hailo","node":"http://127.0.0.1:5001","kind":"bearing_sighting.v1","gimbal":"follow -35 deg","tilt":"dynamic","video_out":"192.168.144.30:5600"}
+[   91.408565] drone-1 python[2671]: {"ts":"2026-12-21T11:21:27.814Z","level":"WARNING","logger":"swarm_payload","event":"gimbal-mode-not-airframe-fixed","mode":"follow","node_must_declare":"pitch_roll","detail":"bearings are published only while the node declares this camera stabilised: pitch_roll"}
+[   91.408784] drone-1 systemd[1]: Started swarm-payload.service - Swarm payload target detector (API v2 app).
+[   91.427369] drone-1 python[2671]: [2026-12-21 13:21:27.831] [error] [filesystem.cpp:161] CHECK failed - Failed to create directory /nonexistent/.hailo
+[   91.427369] drone-1 python[2671]: Cannot create directory at path /nonexistent/.hailo
+[   91.427369] drone-1 python[2671]: HailoRT warning: Cannot create log file hailort.log! Please check the directory . write permissions.
+[   91.512176] drone-1 python[2671]: [HailoRT] [error] CHECK failed - Failed to open device file /dev/hailo0 with error 6
+[   91.536744] drone-1 python[2671]: {"ts":"2026-12-21T11:21:27.942Z","level":"INFO","logger":"swarm_payload.tilt","event":"tilt-follow","pitch_deg":-35.0,"node_state":"tracking","node_reason":null,"height_m":29.6}
+[   91.569395] drone-1 python[2671]: {"ts":"2026-12-21T11:21:27.943Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"detector","detail":"open: HailoRTDriverOperationFailedException: Failure in hailort driver ioctl. run 'dmesg | grep hailo' for more information"}
+[   91.569395] drone-1 python[2671]: {"ts":"2026-12-21T11:21:27.943Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"starting:node"}
+[   91.569395] drone-1 python[2671]: {"ts":"2026-12-21T11:21:27.943Z","level":"ERROR","logger":"swarm_payload.pipeline","event":"detector-open-failed","detector":"hailo","error":"Failure in hailort driver ioctl. run 'dmesg | grep hailo' for more information","retry_in_s":1.0}
+[   91.596614] drone-1 python[2694]: [2026-12-21 13:21:28.002] [error] [filesystem.cpp:161] CHECK failed - Failed to create directory /nonexistent/.hailo
+[   91.596614] drone-1 python[2694]: Cannot create directory at path /nonexistent/.hailo
+[   91.597023] drone-1 python[2694]: HailoRT warning: Cannot create log file hailort.log! Please check the directory . write permissions.
+[   91.767124] drone-1 python[2671]: {"ts":"2026-12-21T11:21:28.173Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"starting:gimbal"}
+[   91.767253] drone-1 python[2671]: {"ts":"2026-12-21T11:21:28.173Z","level":"INFO","logger":"swarm_payload.gimbal","event":"gimbal-confirmed","mode":"follow","mode_changed":false,"pitch_wanted_deg":-35.0,"pitch_read_deg":-34.9,"pitch_judged":true,"yaw_read_deg":-6.1,"yaw_judged":false,"retarget_confirm_s":null}
+[   91.767318] drone-1 python[2671]: {"ts":"2026-12-21T11:21:28.173Z","level":"INFO","logger":"swarm_payload.gimbal","event":"gimbal-retarget","pitch_from_deg":-35.0,"pitch_to_deg":-35.0}
+[   91.913320] drone-1 python[2671]: {"ts":"2026-12-21T11:21:28.312Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"guidance:no-camera-model"}
+[   91.913320] drone-1 python[2671]: {"ts":"2026-12-21T11:21:28.313Z","level":"INFO","logger":"swarm_payload.guidance","event":"guidance-welcomed","session":"s2-144c3b","client":"payload","node_version":"1.2","limits":{"min_rate_hz":10.0,"max_rate_hz":30.0,"max_frame_age_ms":200.0,"max_capture_sigma_us":25000.0}}
+[   92.027855] drone-1 python[2671]: {"ts":"2026-12-21T11:21:28.433Z","level":"INFO","logger":"swarm_payload.gimbal","event":"gimbal-confirmed","mode":"follow","mode_changed":false,"pitch_wanted_deg":-35.0,"pitch_read_deg":-35.0,"pitch_judged":true,"yaw_read_deg":1.4,"yaw_judged":false,"retarget_confirm_s":0.26}
+[   92.213925] drone-1 python[2671]: [ WARN:0@0.922] global cap_gstreamer.cpp:1750 open OpenCV | GStreamer warning: frame count is estimated by duration and fps
+[   92.214565] drone-1 python[2671]: {"ts":"2026-12-21T11:21:28.620Z","level":"INFO","logger":"swarm_payload.camera","event":"camera-open","backend":"rtsp","url":"rtsp://192.168.144.25:8554/main.264","api":"gstreamer","transport":"tcp","codec":"h265","size":[1280,720],"latency_ms":132.0,"latency_sigma_ms":25.0}
+[   92.214565] drone-1 python[2671]: {"ts":"2026-12-21T11:21:28.620Z","level":"INFO","logger":"swarm_payload.health","event":"recovered","reason":"starting:camera"}
+[   92.595273] drone-1 python[2671]: [HailoRT] [error] CHECK failed - Failed to open device file /dev/hailo0 with error 6
+[   92.596448] drone-1 python[2671]: {"ts":"2026-12-21T11:21:29.002Z","level":"ERROR","logger":"swarm_payload.pipeline","event":"detector-open-failed","detector":"hailo","error":"Failure in hailort driver ioctl. run 'dmesg | grep hailo' for more information","retry_in_s":2.0}
+[   93.600202] drone-1 python[2671]: {"ts":"2026-12-21T11:21:30.005Z","level":"INFO","logger":"swarm_payload.videoout","event":"encoder-started","sink":"udp","target":"192.168.144.30:5600","size":[1280,720],"fps":15,"bitrate_kbps":2000}
+[   94.083503] drone-1 python[2671]: {"ts":"2026-12-21T11:21:30.489Z","level":"WARNING","logger":"swarm_payload.guidance","event":"guidance-camera-unfit","limit":"low-rate","detail":"0 frames/s processed, the node needs 10"}
+[   94.083795] drone-1 python[2671]: {"ts":"2026-12-21T11:21:30.489Z","level":"WARNING","logger":"swarm_payload.health","event":"degraded","reason":"guidance:low-rate","detail":"0 frames/s processed, the node needs 10"}
+[   94.676170] drone-1 python[2671]: [HailoRT] [error] CHECK failed - Failed to open device file /dev/hailo0 with error 6
+[   94.680064] drone-1 python[2671]: {"ts":"2026-12-21T11:21:31.084Z","level":"ERROR","logger":"swarm_payload.pipeline","event":"detector-open-failed","detector":"hailo","error":"Failure in hailort driver ioctl. run 'dmesg | grep hailo' for more information","retry_in_s":4.0}

@@ -71,3 +71,25 @@ def test_apply_needs_root_and_the_right_machine(tmp_path: Path) -> None:
     assert "expected aarch64" in pi.run("host-setup.sh", STUB_ARCH="x86_64").stderr
     assert "unknown option" in pi.run("host-setup.sh", "--upgrade-everything").stderr
     assert pi.calls("apt-get") == []
+
+
+def test_the_hailo_power_mode_is_reported_and_changed_only_when_asked(tmp_path: Path) -> None:
+    """The D3hot wake that failed on drone 1 on 2026-12-21 (README "AI accelerator recovery"): always reported,
+    never changed by a plain --apply (not proven to prevent the fault), written by --hailo-always-on."""
+    pi = Pi(tmp_path)
+    hailo_device(pi)
+    params = pi.root / "sys/module/hailo_pci/parameters"
+    params.mkdir(parents=True)
+    (params / "no_power_mode").write_text("N\n")
+    conf = pi.root / "etc/modprobe.d/swarm-payload-hailo.conf"
+    looked = pi.run("host-setup.sh", STUB_UID="1000")
+    assert "warn  hailo_pci puts the Hailo-8 in D3hot between uses (no_power_mode=N)" in looked.stdout
+    applied = pi.run("host-setup.sh", "--apply")
+    # A warning, not a problem: with everything else in place the run passes, and nothing was written.
+    assert applied.returncode == 0 and "warn  hailo_pci puts" in applied.stdout and not conf.exists()
+    done = pi.run("host-setup.sh", "--apply", "--hailo-always-on")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "options hailo_pci no_power_mode=Y" in conf.read_text().splitlines()
+    assert "ok    hailo_pci no_power_mode=Y is configured; the running driver has N until the next boot" in done.stdout
+    (params / "no_power_mode").write_text("Y\n")
+    assert "ok    hailo_pci keeps the Hailo-8 in D0 (no_power_mode=Y)" in pi.run("host-setup.sh").stdout
