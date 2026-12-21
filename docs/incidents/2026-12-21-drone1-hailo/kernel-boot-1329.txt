@@ -1,0 +1,157 @@
+# drone 1, boot a71d8b061d6d44a7884ec5e78606e0a5 (13:29 EET 2026-12-21, soft reboot)
+# source: sudo journalctl -k -b <that boot> -o short-monotonic, hailo/PCIe lines. 118-120 s: the manual recovery on the ground
+# (stop swarm-payload; modprobe -r hailo_pci; echo 1 > .../0001:01:00.0/remove; echo 1 > /sys/bus/pci/rescan; modprobe hailo_pci)
+2:[    3.025563] drone-1 kernel: Linux version 6.18.65+rpt-rpi-2712 (serge@raspberrypi.com) (aarch64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP PREEMPT Debian 1:6.18.65-1+rpt1 (2026-11-27)
+71:[    3.026202] drone-1 kernel: Kernel command line: reboot=w coherent_pool=1M 8250.nr_uarts=1 pci=pcie_bus_safe cgroup_disable=memory numa_policy=interleave nvme.max_host_mem_size_mb=32  numa=fake=8 system_heap.max_order=0 iommu_dma_numa_policy=interleave vc_mem.mem_base=0x3fc00000 vc_mem.mem_size=0x40000000  console=ttyAMA10,115200 console=tty1 root=PARTUUID=2199c1f7-02 rootfstype=ext4 fsck.repair=yes rootwait cfg80211.ieee80211_regdom=CY cgroup_enable=memory
+262:[    3.029833] drone-1 kernel: bcm2835-wdt bcm2835-wdt: Broadcom BCM2835 watchdog timer
+285:[    3.030163] drone-1 kernel: brcm-pcie 1000110000.pcie: host bridge /axi/pcie@1000110000 ranges:
+286:[    3.030274] drone-1 kernel: brcm-pcie 1000110000.pcie:      MEM 0x1b80000000..0x1bffffffff -> 0x0080000000
+287:[    3.030382] drone-1 kernel: brcm-pcie 1000110000.pcie:      MEM 0x1800000000..0x1b7fffffff -> 0x0400000000
+288:[    3.030489] drone-1 kernel: brcm-pcie 1000110000.pcie:   IB MEM 0x0000000000..0x0fffffffff -> 0x1000000000
+289:[    3.030592] drone-1 kernel: brcm-pcie 1000110000.pcie:   IB MEM 0x1000131000..0x1000131fff -> 0xfffffff000
+290:[    3.030695] drone-1 kernel: brcm-pcie 1000110000.pcie: PCI host bridge to bus 0001:00
+291:[    3.030808] drone-1 kernel: pci_bus 0001:00: root bus resource [bus 00-ff]
+292:[    3.030912] drone-1 kernel: pci_bus 0001:00: root bus resource [mem 0x1b80000000-0x1bffffffff] (bus address [0x80000000-0xffffffff])
+293:[    3.031013] drone-1 kernel: pci_bus 0001:00: root bus resource [mem 0x1800000000-0x1b7fffffff pref] (bus address [0x400000000-0x77fffffff])
+294:[    3.031190] drone-1 kernel: pci 0001:00:00.0: [14e4:2712] type 01 class 0x060400 PCIe Root Port
+295:[    3.031333] drone-1 kernel: pci 0001:00:00.0: PCI bridge to [bus 00]
+296:[    3.031460] drone-1 kernel: pci 0001:00:00.0:   bridge window [mem 0x00000000-0x000fffff]
+297:[    3.031585] drone-1 kernel: pci 0001:00:00.0:   bridge window [mem 0x00000000-0x000fffff 64bit pref]
+298:[    3.031709] drone-1 kernel: pci 0001:00:00.0: PME# supported from D0 D3hot
+299:[    3.031841] drone-1 kernel: pci 0001:00:00.0: bridge configuration invalid ([bus 00-00]), reconfiguring
+300:[    3.031953] drone-1 kernel: brcm-pcie 1000110000.pcie: clkreq-mode set to safe
+301:[    3.032141] drone-1 kernel: brcm-pcie 1000110000.pcie: link up, 8.0 GT/s PCIe x1 (!SSC)
+302:[    3.032300] drone-1 kernel: pci 0001:01:00.0: [1e60:2864] type 00 class 0x0b4000 PCIe Endpoint
+303:[    3.032434] drone-1 kernel: pci 0001:01:00.0: BAR 0 [mem 0x00000000-0x00003fff 64bit pref]
+304:[    3.032568] drone-1 kernel: pci 0001:01:00.0: BAR 2 [mem 0x00000000-0x00000fff 64bit pref]
+305:[    3.032715] drone-1 kernel: pci 0001:01:00.0: BAR 4 [mem 0x00000000-0x00003fff 64bit pref]
+306:[    3.032842] drone-1 kernel: pci 0001:01:00.0: PME# supported from D3hot
+307:[    3.032970] drone-1 kernel: pci 0001:01:00.0: 7.876 Gb/s available PCIe bandwidth, limited by 8.0 GT/s PCIe x1 link at 0001:00:00.0 (capable of 31.504 Gb/s with 8.0 GT/s PCIe x4 link)
+308:[    3.033120] drone-1 kernel: pci 0001:01:00.0: ASPM: default states L1
+309:[    3.033258] drone-1 kernel: pci_bus 0001:01: busn_res: [bus 01-ff] end is updated to 01
+310:[    3.033417] drone-1 kernel: pci 0001:00:00.0: bridge window [mem 0x1800000000-0x18000fffff 64bit pref]: assigned
+311:[    3.033567] drone-1 kernel: pci 0001:01:00.0: BAR 0 [mem 0x1800000000-0x1800003fff 64bit pref]: assigned
+312:[    3.033695] drone-1 kernel: pci 0001:01:00.0: BAR 4 [mem 0x1800004000-0x1800007fff 64bit pref]: assigned
+313:[    3.033815] drone-1 kernel: pci 0001:01:00.0: BAR 2 [mem 0x1800008000-0x1800008fff 64bit pref]: assigned
+314:[    3.033952] drone-1 kernel: pci 0001:00:00.0: PCI bridge to [bus 01]
+315:[    3.034083] drone-1 kernel: pci 0001:00:00.0:   bridge window [mem 0x1800000000-0x18000fffff 64bit pref]
+316:[    3.034217] drone-1 kernel: pci_bus 0001:00: resource 4 [mem 0x1b80000000-0x1bffffffff]
+317:[    3.034337] drone-1 kernel: pci_bus 0001:00: resource 5 [mem 0x1800000000-0x1b7fffffff pref]
+318:[    3.034456] drone-1 kernel: pci_bus 0001:01: resource 2 [mem 0x1800000000-0x18000fffff 64bit pref]
+319:[    3.034625] drone-1 kernel: pci 0001:00:00.0: Max Payload Size set to  256/ 512 (was  128), Max Read Rq  512
+320:[    3.034793] drone-1 kernel: pci 0001:01:00.0: Max Payload Size set to  256/ 256 (was  128), Max Read Rq  512
+321:[    3.034975] drone-1 kernel: pcieport 0001:00:00.0: enabling device (0000 -> 0002)
+322:[    3.035131] drone-1 kernel: pcieport 0001:00:00.0: PME: Signaling with IRQ 37
+323:[    3.035284] drone-1 kernel: pcieport 0001:00:00.0: AER: enabled with IRQ 37
+337:[    3.037104] drone-1 kernel: pci 0002:00:00.0: PME# supported from D0 D3hot
+346:[    3.038296] drone-1 kernel: pci 0002:01:00.0: PME# supported from D0 D1 D3hot D3cold
+499:[    3.057181] drone-1 systemd[1]: Using hardware watchdog 'Broadcom BCM2835 Watchdog timer', version 0, device /dev/watchdog0
+609:[    3.564097] drone-1 kernel: hailo_pci: loading out-of-tree module taints kernel.
+610:[    3.564185] drone-1 kernel: hailo: Init module. driver version 4.23.0
+611:[    3.564238] drone-1 kernel: hailo 0001:01:00.0: Probing on: 1e60:2864...
+612:[    3.564565] drone-1 kernel: hailo 0001:01:00.0: Probing: Allocate memory for device extension, 9088
+613:[    3.565287] drone-1 kernel: hailo 0001:01:00.0: enabling device (0000 -> 0002)
+614:[    3.565455] drone-1 kernel: hailo 0001:01:00.0: Probing: Device enabled
+615:[    3.565765] drone-1 kernel: hailo 0001:01:00.0: Probing: mapped bar 0 - 000000003cf91485 16384
+616:[    3.565909] drone-1 kernel: hailo 0001:01:00.0: Probing: mapped bar 2 - 000000000c534a96 4096
+617:[    3.566090] drone-1 kernel: hailo 0001:01:00.0: Probing: mapped bar 4 - 000000009d24aa39 16384
+618:[    3.566249] drone-1 kernel: hailo 0001:01:00.0: Probing: Force setting max_desc_page_size to 4096 (recommended value is 16384)
+619:[    3.572385] drone-1 kernel: hailo 0001:01:00.0: Probing: Enabled 64 bit dma
+620:[    3.572879] drone-1 kernel: hailo 0001:01:00.0: Probing: Using userspace allocated vdma buffers
+621:[    3.573033] drone-1 kernel: hailo 0001:01:00.0: Disabling ASPM L0s 
+622:[    3.573170] drone-1 kernel: hailo 0001:01:00.0: Successfully disabled ASPM L0s 
+623:[    3.573334] drone-1 kernel: hailo 0001:01:00.0: Writing file hailo/hailo8_fw.bin
+630:[    3.800035] drone-1 kernel: hailo 0001:01:00.0: File hailo/hailo8_fw.bin written successfully
+631:[    3.800313] drone-1 kernel: hailo 0001:01:00.0: Writing file hailo/hailo8_board_cfg.bin
+632:[    3.800502] drone-1 kernel: hailo 0001:01:00.0: File hailo/hailo8_board_cfg.bin written successfully
+633:[    3.800641] drone-1 kernel: hailo 0001:01:00.0: Writing file hailo/hailo8_fw_cfg.bin
+634:[    3.800770] drone-1 kernel: hailo 0001:01:00.0: File hailo/hailo8_fw_cfg.bin written successfully
+635:[    3.916032] drone-1 kernel: hailo 0001:01:00.0: NNC Firmware loaded successfully
+636:[    3.916352] drone-1 kernel: hailo 0001:01:00.0: FW loaded, took 349 ms
+637:[    3.929687] drone-1 kernel: hailo 0001:01:00.0: Probing: Added board 1e60-2864, /dev/hailo0
+713:[   13.305018] drone-1 kernel: hailo 0001:01:00.0: Refused to change power state from D3hot to D0
+714:[   13.305917] drone-1 kernel: hailo 0001:01:00.0: Device disconnected while opening device
+716:[   14.348027] drone-1 kernel: hailo 0001:01:00.0: Device disconnected while opening device
+718:[   16.400019] drone-1 kernel: hailo 0001:01:00.0: Device disconnected while opening device
+720:[   20.488060] drone-1 kernel: hailo 0001:01:00.0: Device disconnected while opening device
+721:[   28.564027] drone-1 kernel: hailo 0001:01:00.0: Device disconnected while opening device
+722:[   44.640022] drone-1 kernel: hailo 0001:01:00.0: Device disconnected while opening device
+723:[   74.712017] drone-1 kernel: hailo 0001:01:00.0: Device disconnected while opening device
+724:[  104.788027] drone-1 kernel: hailo 0001:01:00.0: Device disconnected while opening device
+725:[  118.168220] drone-1 kernel: hailo: Exit module.
+726:[  118.168381] drone-1 kernel: hailo 0001:01:00.0: Remove: Releasing board
+727:[  118.168758] drone-1 kernel: hailo 0001:01:00.0: Remove: Freed board, /dev/hailo0
+728:[  118.168971] drone-1 kernel: hailo: Hailo PCIe driver unloaded.
+729:[  120.120058] drone-1 kernel: pci 0001:01:00.0: [1e60:2864] type 00 class 0x0b4000 PCIe Endpoint
+730:[  120.120396] drone-1 kernel: pci 0001:01:00.0: BAR 0 [mem 0x00000000-0x00003fff 64bit pref]
+731:[  120.120482] drone-1 kernel: pci 0001:01:00.0: BAR 2 [mem 0x00000000-0x00000fff 64bit pref]
+732:[  120.120551] drone-1 kernel: pci 0001:01:00.0: BAR 4 [mem 0x00000000-0x00003fff 64bit pref]
+733:[  120.120609] drone-1 kernel: pci 0001:01:00.0: PME# supported from D3hot
+734:[  120.132071] drone-1 kernel: pci 0001:01:00.0: 7.876 Gb/s available PCIe bandwidth, limited by 8.0 GT/s PCIe x1 link at 0001:00:00.0 (capable of 31.504 Gb/s with 8.0 GT/s PCIe x4 link)
+735:[  120.132475] drone-1 kernel: pcieport 0001:00:00.0: ASPM: current common clock configuration is inconsistent, reconfiguring
+736:[  120.136124] drone-1 kernel: hailo: Init module. driver version 4.23.0
+737:[  120.139814] drone-1 kernel: pci 0001:01:00.0: ASPM: default states L1
+738:[  120.140229] drone-1 kernel: pci 0001:01:00.0: BAR 0 [mem 0x1800000000-0x1800003fff 64bit pref]: assigned
+739:[  120.140409] drone-1 kernel: pci 0001:01:00.0: BAR 4 [mem 0x1800004000-0x1800007fff 64bit pref]: assigned
+740:[  120.140556] drone-1 kernel: pci 0001:01:00.0: BAR 2 [mem 0x1800008000-0x1800008fff 64bit pref]: assigned
+741:[  120.140689] drone-1 kernel: hailo 0001:01:00.0: Probing on: 1e60:2864...
+742:[  120.140823] drone-1 kernel: hailo 0001:01:00.0: Probing: Allocate memory for device extension, 9088
+743:[  120.140956] drone-1 kernel: hailo 0001:01:00.0: enabling device (0000 -> 0002)
+744:[  120.141085] drone-1 kernel: hailo 0001:01:00.0: Probing: Device enabled
+745:[  120.141216] drone-1 kernel: hailo 0001:01:00.0: Probing: mapped bar 0 - 00000000a5d2bc04 16384
+746:[  120.141346] drone-1 kernel: hailo 0001:01:00.0: Probing: mapped bar 2 - 000000003afa34e0 4096
+747:[  120.141478] drone-1 kernel: hailo 0001:01:00.0: Probing: mapped bar 4 - 00000000d6c3eac2 16384
+748:[  120.141603] drone-1 kernel: hailo 0001:01:00.0: Probing: Force setting max_desc_page_size to 4096 (recommended value is 16384)
+749:[  120.141722] drone-1 kernel: hailo 0001:01:00.0: Probing: Enabled 64 bit dma
+750:[  120.141846] drone-1 kernel: hailo 0001:01:00.0: Probing: Using userspace allocated vdma buffers
+751:[  120.141977] drone-1 kernel: hailo 0001:01:00.0: Disabling ASPM L0s 
+752:[  120.142101] drone-1 kernel: hailo 0001:01:00.0: Successfully disabled ASPM L0s 
+753:[  120.148023] drone-1 kernel: hailo 0001:01:00.0: soft reset finished
+754:[  120.149156] drone-1 kernel: hailo 0001:01:00.0: Soft reset done
+755:[  120.149474] drone-1 kernel: hailo 0001:01:00.0: Writing file hailo/hailo8_fw.bin
+756:[  120.180019] drone-1 kernel: hailo 0001:01:00.0: File hailo/hailo8_fw.bin written successfully
+757:[  120.180318] drone-1 kernel: hailo 0001:01:00.0: Writing file hailo/hailo8_board_cfg.bin
+758:[  120.180493] drone-1 kernel: hailo 0001:01:00.0: File hailo/hailo8_board_cfg.bin written successfully
+759:[  120.180633] drone-1 kernel: hailo 0001:01:00.0: Writing file hailo/hailo8_fw_cfg.bin
+760:[  120.180764] drone-1 kernel: hailo 0001:01:00.0: File hailo/hailo8_fw_cfg.bin written successfully
+761:[  120.296028] drone-1 kernel: hailo 0001:01:00.0: NNC Firmware loaded successfully
+762:[  120.296414] drone-1 kernel: hailo 0001:01:00.0: FW loaded, took 156 ms
+763:[  120.308032] drone-1 kernel: hailo 0001:01:00.0: Probing: Added board 1e60-2864, /dev/hailo0
+1580:[  191.436025] drone-1 kernel: hailo 0001:01:00.0: hailo_nnc_driver_down, timeout waiting for shutdown response (timeout_ms=5)
+2397:[  226.056021] drone-1 kernel: hailo 0001:01:00.0: hailo_nnc_driver_down, timeout waiting for shutdown response (timeout_ms=5)
+
+## after the recovery the payload opened the device: the same find_vma WARNING as at every model load
+[  131.472151] drone-1 kernel: WARNING: CPU: 3 PID: 3361 at include/linux/rwsem.h:80 find_vma+0x6c/0x80
+[  131.472176] drone-1 kernel: Modules linked in: hailo_pci(O) brcmfmac_cyw vc4 snd_soc_hdmi_codec drm_exec drm_display_helper cec drm_dma_helper drm_client_lib snd_soc_core brcmfmac snd_compress snd_pcm_dmaengine brcmutil hci_uart cfg80211 btbcm bluetooth rpi_hevc_dec pisp_be rp1_cfe_downstream imx477 aes_ce_blk v4l2_mem2mem v4l2_cci aes_ce_cipher ghash_ce snd_pcm videobuf2_dma_contig ecdh_generic ov9282 ecc videobuf2_memops snd_timer v4l2_fwnode videobuf2_v4l2 binfmt_misc regmap_i2c v4l2_async cdc_acm gf128mul rfkill raspberrypi_hwmon snd videodev v3d videobuf2_common gpu_sched mc drm_shmem_helper drm_kms_helper pwm_fan raspberrypi_gpiomem rp1_adc sch_fq_codel drm zram lz4_compress drm_panel_orientation_quirks fuse backlight nfnetlink ipv6 i2c_designware_platform i2c_brcmstb gpio_keys rp1_pio rp1_mailbox rp1_fw i2c_designware_core nvmem_rmem [last unloaded: hailo_pci(O)]
+[  131.472239] drone-1 kernel: CPU: 3 UID: 995 PID: 3361 Comm: python Tainted: G           O        6.18.65+rpt-rpi-2712 #1 PREEMPT  Debian 1:6.18.65-1+rpt1 
+[  131.472257] drone-1 kernel: Tainted: [O]=OOT_MODULE
+[  131.472272] drone-1 kernel: Hardware name: Raspberry Pi 5 Model B Rev 1.1 (DT)
+[  131.472291] drone-1 kernel: pstate: 80400009 (Nzcv daif +PAN -UAO -TCO -DIT -SSBS BTYPE=--)
+[  131.472310] drone-1 kernel: pc : find_vma+0x6c/0x80
+[  131.472322] drone-1 kernel: lr : hailo_vdma_buffer_map+0x8c/0x620 [hailo_pci]
+[  131.472338] drone-1 kernel: sp : ffffc000860d3c50
+[  131.472355] drone-1 kernel: x29: ffffc000860d3c60 x28: ffff800381caa8c0 x27: 0000000000000000
+[  131.472375] drone-1 kernel: x26: 0000000000000000 x25: ffff8003809ee980 x24: 00007ffee8eb8410
+[  131.472392] drone-1 kernel: x23: 0000000000153200 x22: 0000000000000000 x21: ffff80000639c0c8
+[  131.472409] drone-1 kernel: x20: 0000000000000000 x19: 00007ffee821c000 x18: 0000000000000000
+[  131.472425] drone-1 kernel: x17: 0000000000000000 x16: ffffd681d2b88628 x15: 00007ffee8eb8410
+[  131.472441] drone-1 kernel: x14: 0000000000000000 x13: 0000000000000000 x12: 0000000000000000
+[  131.472456] drone-1 kernel: x11: 0000000000000000 x10: 00007ffee8eb8410 x9 : ffffd6818e17f9bc
+[  131.472471] drone-1 kernel: x8 : ffff8003809eea00 x7 : 0000000000000000 x6 : 000000000000003f
+[  131.472492] drone-1 kernel: x5 : 0000000000000040 x4 : 0000000000000000 x3 : 0000000000000000
+[  131.472507] drone-1 kernel: x2 : ffff800381caa8c0 x1 : 0000000000000000 x0 : ffff8002008539c0
+[  131.472525] drone-1 kernel: Call trace:
+[  131.472541] drone-1 kernel:  find_vma+0x6c/0x80 (P)
+[  131.472556] drone-1 kernel:  hailo_vdma_buffer_map+0x8c/0x620 [hailo_pci]
+[  131.472568] drone-1 kernel:  hailo_vdma_buffer_map_ioctl+0xdc/0x350 [hailo_pci]
+[  131.472582] drone-1 kernel:  hailo_vdma_ioctl+0xcc/0x260 [hailo_pci]
+[  131.472639] drone-1 kernel:  hailo_pcie_fops_unlockedioctl+0x17c/0x610 [hailo_pci]
+[  131.472652] drone-1 kernel:  __arm64_sys_ioctl+0xb4/0x120
+[  131.472666] drone-1 kernel:  invoke_syscall+0x4c/0x100
+[  131.472679] drone-1 kernel:  el0_svc_common.constprop.0+0xc8/0xf0
+[  131.472694] drone-1 kernel:  do_el0_svc+0x24/0x38
+[  131.472708] drone-1 kernel:  el0_svc+0x38/0x120
+[  131.472721] drone-1 kernel:  el0t_64_sync_handler+0xa0/0xe8
+[  131.472733] drone-1 kernel:  el0t_64_sync+0x198/0x1a0
+[  131.472748] drone-1 kernel: ---[ end trace 0000000000000000 ]---
+[  131.472760] drone-1 kernel: ------------[ cut here ]------------

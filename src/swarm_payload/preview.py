@@ -102,7 +102,7 @@ class Preview:
     # ---- one frame: draw and hand over (videofeed.py, as the service does) --------------------------
 
     def _show(self, frame: Frame, detections: list[Detection], looked: bool, start_ns: int, done_ns: int) -> None:
-        shown = self.feed.show(frame, detections, looked, f"{self._detector_fps:.0f} fps")
+        shown = self.feed.show(frame, detections, looked, f"{self._detector_fps:.0f} fps" if looked else "")
         values = ((start_ns - frame.capture_mono_ns) / 1e6, (done_ns - start_ns) / 1e6 if looked else 0.0,
                   shown.overlay_ms, shown.handoff_ms)
         with self._lock:

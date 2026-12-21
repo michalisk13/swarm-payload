@@ -188,6 +188,11 @@ class Observation:
     # What the ground-distance check needs for this frame (groundgate.py), or why there is none (`ground_why`).
     ground: GroundView | None = None
     ground_why: str = ""
+    # The targets again, each with its similarity to the followed target's template (`Target.similarity`,
+    # `uncompared`), worked out on the first call only (guidance_link.py). The comparison costs milliseconds and is
+    # read only where identity is in question (Session._looked): a frame in which nothing is ambiguous never pays it.
+    # None: nothing to compare with, or the targets already carry their similarities.
+    appearance: Callable[[], tuple[Target, ...]] | None = None
 
     @property
     def effective_sigma_us(self) -> int:
@@ -422,8 +427,14 @@ class Session:
                  relock_gate: float | None = None, relock_window_s: float = RELOCK_WINDOW_DEFAULT_S,
                  attitude_at: Callable[[int], Attitude | None] | None = None,
                  confirm: tuple[int, int] = (3, 5), reacquire_min_similarity: float = REACQUIRE_MIN_SIMILARITY,
-                 size_ratio_max: float = SIZE_RATIO_MAX, bridge_s: float = 1.0) -> None:
+                 size_ratio_max: float = SIZE_RATIO_MAX, bridge_s: float = 1.0, age_warn_ms: float = 0.0) -> None:
         self.hello, self.max_missed = hello, max_missed
+        # A measurement or candidate sent with less than this left before the node's max_frame_age is counted
+        # `sent-near-age-limit` (0: never): the frames that a few more milliseconds of work would have cost.
+        self.age_warn_ms = age_warn_ms
+        self._targets: tuple[Target, ...] = ()  # the frame being processed: its targets ...
+        self._appearance: Callable[[], tuple[Target, ...]] | None = None  # ... and their similarities, on demand
+        self.looked = False  # the frame just processed asked for its similarities (the comparison ran)
         # `gate` is the Euclidean ceiling of the association (frame widths); the filter's own gate is inside it.
         self.motion = replace(motion or Motion(), max_gate=gate)
         self.relock_gate = gate if relock_gate is None else relock_gate
@@ -653,8 +664,12 @@ class Session:
 
     # ---- from the camera -------------------------------------------------------------------------
 
-    def on_frame(self, obs: Observation, now_ns: int) -> list[Message]:
-        """One processed frame: a measurement under a lock, a candidate when one is asked for, or nothing."""
+    def on_frame(self, obs: Observation, now_ns: int, clock: Callable[[], int] | None = None) -> list[Message]:
+        """One processed frame: a measurement under a lock, a candidate when one is asked for, or nothing.
+
+        `clock` (the link's monotonic clock): when the frame's comparison ran in here (`_looked`), after `now_ns` was
+        read, the time is read again before what is sent is judged, so a frame's age is never judged on a time older
+        than the work done for it."""
         if self.fit is None:
             return []
         if obs.capture_mono_ns <= self._last_frame_ns:
@@ -665,10 +680,14 @@ class Session:
             return []
         self._last_frame_ns = obs.capture_mono_ns
         self._ground, self._ground_why = obs.ground, obs.ground_why
+        self._targets, self._appearance = obs.targets, obs.appearance
         self.fit.frame(obs, now_ns)
         self._coast(obs)
         self.taken = None
+        self.looked = False
         target = self._follow(obs, now_ns)
+        if self.looked and clock is not None:
+            now_ns = max(now_ns, clock())
         if self.lock is not None:
             mine = target if self.track is not None and self.track.id == self.lock.track_id else None
             out = self._measurement(self.lock, obs, mine, now_ns)
@@ -769,13 +788,17 @@ class Session:
             d2 = track.distance2(t, max_gate, None if shift is None else shift(t.capture_mono_ns))
             if d2 is None:
                 continue
-            if reacquire and not self._same_object(track, t):
-                continue
-            if reacquire and not self._on_the_ground(track, t, shift):
+            if reacquire:
+                looked = self._looked(t)  # identity must be proved: the comparison is needed
+                if not self._same_object(track, looked) or not self._on_the_ground(track, looked, shift):
+                    continue
+                inside.append((i, d2, looked))
                 continue
             inside.append((i, d2, t))
         if not inside:
             return None
+        if len(inside) > 1:
+            inside = [(i, d2, self._looked(t)) for i, d2, t in inside]  # several to choose from: compared
         if len(inside) > 1 and any(t.similarity is not None for _, _, t in inside):
             self.count("identity-by-appearance")
             # Look and place together: the similarity less DISTANCE_WEIGHT of the way to the gate's edge (d2 over the
@@ -837,6 +860,19 @@ class Session:
     def _ground_count(self, key: str) -> None:
         self.ground_counts[key] = self.ground_counts.get(key, 0) + 1
         self.count(key)
+
+    def _looked(self, t: Target) -> Target:
+        """`t` with its similarity to the template (Observation.appearance), worked out now if it was not yet. Asked
+        only where the similarity decides: a re-acquisition or relock, and a choice between several boxes inside the
+        gate. The comparison's inputs (template, expected place and size) were taken before the frame went in, so the
+        result is the one an up-front comparison would have given."""
+        if self._appearance is None:
+            return t
+        self.looked = True
+        for mine, looked in zip(self._targets, self._appearance(), strict=True):
+            if mine is t:
+                return looked
+        return t
 
     def _same_object(self, track: Track, t: Target) -> bool:
         old = track.size[0]
@@ -975,6 +1011,14 @@ class Session:
             return "out-of-view"  # our calibration sees further than the field of view the node declares
         return None
 
+    def _near_age_limit(self, capture_ns: int, now_ns: int) -> None:
+        """A frame sent (not dropped) with less than `age_warn_ms` of the node's max_frame_age left: a warning that the
+        work between capture and send is close to costing frames (`dropped:stale`), before it does."""
+        assert self.fit is not None
+        if self.age_warn_ms > 0 and ((now_ns - capture_ns) / MS + SEND_MARGIN_MS
+                                     > self.fit.limits.max_frame_age_ms - self.age_warn_ms):
+            self.count("sent-near-age-limit")
+
     def _measurement(self, lock: Lock, obs: Observation, target: Target | None, now_ns: int) -> list[Message]:
         assert self.fit is not None
         capture = target.capture_mono_ns if target is not None else obs.capture_mono_ns
@@ -989,6 +1033,7 @@ class Session:
             self.count(f"dropped:{why}")
             return []
         self._sends.append(now_ns)
+        self._near_age_limit(capture, now_ns)
         self._last_capture_ns = capture
         self.seq += 1
         m: Message = {"type": "measurement", "lock_id": lock.lock_id, "seq": self.seq,
@@ -1017,6 +1062,7 @@ class Session:
             self.count(f"candidate-withheld:{why}")
             return []
         self._candidate_at = (self.track.id, now_ns)
+        self._near_age_limit(target.capture_mono_ns, now_ns)
         if self.acquire is not None:
             self.acquire.answered = True
         return self._out(now_ns, {"type": "candidate", "track_id": self.track.id, "label": target.subject,

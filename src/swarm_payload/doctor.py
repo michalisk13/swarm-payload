@@ -13,6 +13,7 @@ runs it as the service's user). One line per check:
 | camera | rtsp: the camera answers an RTSP DESCRIBE for the configured path (no stream is started) |
 | gimbal | with a `gimbal:` section: the SDK answers, the mode is the wanted one; the attitude as read |
 | hailo | `/dev/hailo0` is there (detector.backend: hailo) |
+| accel | the accelerator's recovery helper is installed, and what its last run found (accelerator.py) |
 | model | the `.hef` exists and its sha256 is the pinned one |
 | node | the node's loopback API answers HTTP (the unauthenticated `/healthz`) |
 | video | off, or on with its target and `ffmpeg` on the PATH |
@@ -41,6 +42,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .accelerator import FAILED, HEALTHY, RECOVERED, STATE_PATH, read_state
 from .config import Config, ConfigError, load
 from .provision import ProvisionError, allowed_addresses
 from .siyi import SiyiClient, SiyiError
@@ -50,6 +52,7 @@ PROBE_TIMEOUT_S = 2.0
 HAILO_DEVICE = Path("/dev/hailo0")
 SYSTEMD_DIR = Path("/etc/systemd/system")
 NETWORK_DROPIN = "swarm-payload.service.d/20-network.conf"
+ACCELERATOR_UNITS = ("swarm-payload-accelerator.service", "swarm-payload-accelerator.path")
 MAX_HEF_BYTES = 512 * 1024 * 1024  # a bound on what is hashed; the model in use is about 5 MB
 
 
@@ -214,6 +217,26 @@ def check_sandbox(cfg: Config, systemd_dir: Path = SYSTEMD_DIR) -> Check:
     return Check("sandbox", OK, f"the unit allows loopback and {', '.join(needed) if needed else 'nothing else'}")
 
 
+def check_accelerator(cfg: Config, systemd_dir: Path = SYSTEMD_DIR, state_path: Path = STATE_PATH) -> Check:
+    if cfg.detector.backend != "hailo":
+        return Check("accel", OFF, f"detector.backend: {cfg.detector.backend}")
+    if not cfg.detector.recovery.enabled:
+        return Check("accel", WARN, "detector.recovery.enabled: false: a lost Hailo stays lost until a reboot")
+    missing = [unit for unit in ACCELERATOR_UNITS if not (systemd_dir / unit).exists()]
+    if missing:
+        return Check("accel", FAIL, f"{', '.join(missing)} not installed: re-run deploy/install.sh")
+    try:
+        state = read_state(state_path)
+    except ValueError as error:
+        return Check("accel", FAIL, f"{state_path}: {error}")
+    if state is None:
+        return Check("accel", WARN, f"{state_path}: the helper has not run in this boot")
+    what = f"{state.state}, {state.attempts} of {state.max_attempts} reload(s) used: {state.detail}"
+    if state.state == FAILED:
+        return Check("accel", FAIL, what)
+    return Check("accel", OK if state.state in (HEALTHY, RECOVERED) else WARN, what)
+
+
 def check_service(cfg: Config, now: Callable[[], float] = time.time) -> Check:
     path = cfg.status.path
     if path is None:
@@ -248,8 +271,8 @@ def run_checks(cfg: Config, *, timeout_s: float = PROBE_TIMEOUT_S, systemd_dir: 
                hailo_device: Path = HAILO_DEVICE) -> list[Check]:
     return [
         check_token(cfg), check_camera(cfg, timeout_s), check_gimbal(cfg), check_hailo(cfg, hailo_device),
-        check_model(cfg), check_node(cfg, timeout_s), check_video(cfg), check_sandbox(cfg, systemd_dir),
-        check_service(cfg),
+        check_accelerator(cfg, systemd_dir), check_model(cfg), check_node(cfg, timeout_s), check_video(cfg),
+        check_sandbox(cfg, systemd_dir), check_service(cfg),
     ]
 
 

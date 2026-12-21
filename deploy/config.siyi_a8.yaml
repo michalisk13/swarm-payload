@@ -93,6 +93,15 @@ detector:
     hef_sha256: c5e4e926766637fd450bada66c36acd0d53603b635019dd0543f4864ac50e662   # models/MODELS.md, best.hef
     max_detections: 100
     # allow_stock_model: false        # true only for a bench test with the stock COCO model, never in flight
+  # The Hailo's automatic recovery (README "AI accelerator recovery"); these are the defaults.
+  # recovery:
+  #   enabled: true                    # the app asks the root helper (swarm-payload-accelerator.service)
+  #   after_open_failures: 3           # failed opens in a row before it asks (the opens at 0, 1 and 3 s)
+  #   max_attempts: 3                  # driver reloads per boot; then "failed: reboot on the ground"
+  #   backoff_s: 30                    # before the 2nd reload, doubling up to backoff_max_s
+  #   backoff_max_s: 300
+  #   step_timeout_s: 20               # one modprobe; longer is taken as stuck in the kernel
+  #   device_wait_s: 10                # for /dev/hailo0 after the driver is loaded again
 
 pipeline:
   queue_size: 4
@@ -154,6 +163,8 @@ gimbal:
   timeout_s: 1                         # per try of one request
   retries: 2
   settle_s: 5                          # the bound on each wait (mode read-back, gimbal still)
+  # confirm_yaw: ignore                # follow's default (not written): a new pitch is confirmed on its pitch alone,
+  #                                      the yaw (which trails a turn) is read and logged; judge: wait for the yaw too
   recheck_s: 30                        # 0: only at start and after a stream reopen
   # The gimbal's own yaw, pitch and roll at each picture's capture time, from its attitude stream (SDK 0x25; README
   # "Gimbal attitude stream"). OFF by default; SIMULATED ONLY: it has never run on the A8. First the bench test

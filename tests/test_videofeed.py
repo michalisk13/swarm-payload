@@ -117,6 +117,21 @@ def test_a_frame_no_detector_looked_at_is_marked_and_carries_no_box() -> None:
     assert shown.kept == 0 and no_detector_bar(sink.images[0]) and not is_red(sink.images[0][150, 100])
 
 
+def test_a_frame_no_detector_looked_at_carries_the_callers_note(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The accelerator's state ("AI ACCEL RECOVERING 1/3") reaches the header while no detector runs
+    (accelerator.py); before 2026-12-21 a note was dropped from such a frame."""
+    from swarm_payload import overlay  # noqa: PLC0415
+
+    headers: list[Any] = []
+    real = overlay.draw
+    monkeypatch.setattr(overlay, "draw", lambda image, kept, header, **kw: headers.append(header) or real(
+        image, kept, header, **kw))
+    rig = Rig(Sink())
+    rig.feed.show(rig.frame(), [], False, "AI ACCEL RECOVERING 1/3")
+    assert headers[0].detector == "none" and headers[0].note == "AI ACCEL RECOVERING 1/3"
+    assert "NO DETECTOR" in overlay.header_text(headers[0], 0)
+
+
 def test_overlay_false_sends_the_cameras_picture_as_it_came() -> None:
     sink = Sink()
     rig = Rig(sink, overlay=False)

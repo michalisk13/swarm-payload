@@ -209,11 +209,37 @@ class MockConfig:
 
 
 @dataclass(frozen=True)
+class RecoveryConfig:
+    """The AI accelerator's recovery (accelerator.py, README "AI accelerator recovery"): the app asks after
+    `after_open_failures` failed opens in a row; the root helper (swarm-payload-accelerator.service) reloads
+    the Hailo driver and re-enumerates the device on the PCIe bus, at most `max_attempts` times per boot, the
+    n-th retry no sooner than backoff_s * 2^(n-1) (capped at backoff_max_s) after the one before. The helper
+    reads these values from the same file; the app reads only `enabled` and `after_open_failures`.
+
+    Where the defaults come from (drone 1, 2026-12-21): every reopen failed once the device was lost (19 of
+    19 and 8 of 8 in the two boots), so waiting longer buys nothing; 3 failures are the app's opens at 0, 1
+    and 3 s (pipeline.Retry), which tells a lost device from one slow first open. One reload with a PCIe
+    re-enumeration brought the device back at the first try; 3 attempts and 30 s (the app's own reopen
+    cap) bound a device that keeps falling off. The step and device timeouts are bounds far above what was
+    measured in that recovery's kernel log (the unload took 0.8 ms, the load to /dev/hailo0 0.17 s), so that
+    only a step hung in the kernel reaches them; they were not tuned."""
+
+    enabled: bool = True
+    after_open_failures: int = 3
+    max_attempts: int = 3
+    backoff_s: float = 30.0
+    backoff_max_s: float = 300.0
+    step_timeout_s: float = 20.0  # one modprobe; a step still running then is taken as hung in the kernel
+    device_wait_s: float = 10.0  # for /dev/hailo0 after the driver is loaded again
+
+
+@dataclass(frozen=True)
 class DetectorConfig:
     backend: Literal["hailo", "mock"] = "mock"
     hailo: HailoConfig = field(default_factory=HailoConfig)
     mock: MockConfig = field(default_factory=MockConfig)
     failure_streak: int = 5  # consecutive failures that make the detector degraded and reopen it
+    recovery: RecoveryConfig = field(default_factory=RecoveryConfig)
 
 
 @dataclass(frozen=True)
@@ -324,6 +350,7 @@ class VideoOutConfig:
 
 GIMBAL_MODES = ("lock", "follow", "fpv")  # siyi.GIMBAL_MODE_FUNCTION (tests/test_config.py keeps them equal)
 GIMBAL_ANGLE_CHECKS = ("off", "warn", "enforce")
+GIMBAL_CONFIRM_YAW = ("judge", "ignore")
 # How far camera.mount.pitch_deg may be from gimbal.pitch_deg in fpv: the mount is the calibrated angle
 # (plan W6), the gimbal's the nominal one, so they differ by the calibration's correction, not by more.
 GIMBAL_MOUNT_MARGIN_DEG = 5.0
@@ -412,6 +439,12 @@ class GimbalConfig:
     # log, and pointed again a bounded number of times; enforce: pointed again and not vouched for until right.
     angle_check: Literal["off", "warn", "enforce"] = "warn"
     angle_tolerance_deg: float = 5.0
+    # Whether a pointing (start, re-point, a new pitch of gimbal.tilt.dynamic) waits for the YAW's read-back too.
+    # judge: pitch and yaw within tolerance_deg (lock). ignore (follow only, and follow's default when the file does
+    # not state it): the pitch alone; the yaw is read, kept in the status and logged, not judged. In follow the
+    # yaw trails the drone's turn by seconds, which held every pitch step while the drone turned (flight r000275,
+    # 2026-12-21). The pitch is never vouched for before it reads back, either way.
+    confirm_yaw: Literal["judge", "ignore"] = "judge"
     tilt: GimbalTiltConfig = field(default_factory=GimbalTiltConfig)
     attitude_stream: GimbalAttitudeStreamConfig = field(default_factory=GimbalAttitudeStreamConfig)
 
@@ -518,6 +551,12 @@ class GuidanceConfig:
     template_alpha: float = 0.3
     bridge_s: float = 1.0
     bridge_min_similarity: float = 0.6
+    # The share of the frame's period that the template comparisons of one frame may take together (guidance_link.py
+    # `_compare`; the nearest box is always compared). Was the constant COMPARE_BUDGET_FRAC (0.3) until 2026-12-21.
+    compare_budget_frac: float = 0.3
+    # A measurement or candidate sent with less than this many ms left before the node's max_frame_age is counted
+    # `guidance:sent-near-age-limit` (0: off). A warning only: the limit and what is sent do not change.
+    frame_age_warn_ms: float = 20.0
     ground_gate: GroundGateConfig = field(default_factory=GroundGateConfig)
 
 
@@ -821,8 +860,26 @@ def _detector(s: _Section) -> DetectorConfig:
     mock = MockConfig(m.text("label", "target"), m.num("confidence", 0.9, 0.0, 1.0),
                       m.num("every_n", 1, 1, 1000, integer=True))
     m.done()
-    out = DetectorConfig(cast(Any, backend), hailo, mock, s.num("failure_streak", 5, 1, 1000, integer=True))
+    out = DetectorConfig(cast(Any, backend), hailo, mock, s.num("failure_streak", 5, 1, 1000, integer=True),
+                         _recovery(s.section("recovery")))
     s.done()
+    return out
+
+
+def _recovery(s: _Section) -> RecoveryConfig:
+    d = RecoveryConfig()
+    out = RecoveryConfig(
+        s.flag("enabled", d.enabled),
+        s.num("after_open_failures", d.after_open_failures, 1, 100, integer=True),
+        s.num("max_attempts", d.max_attempts, 1, 10, integer=True),
+        float(s.num("backoff_s", d.backoff_s, 1.0, 3600.0)),
+        float(s.num("backoff_max_s", d.backoff_max_s, 1.0, 86400.0)),
+        float(s.num("step_timeout_s", d.step_timeout_s, 1.0, 120.0)),
+        float(s.num("device_wait_s", d.device_wait_s, 0.5, 120.0)),
+    )
+    s.done()
+    if out.backoff_max_s < out.backoff_s:
+        raise ConfigError(f"{s.where}.backoff_max_s: must not be below backoff_s ({out.backoff_s:g})")
     return out
 
 
@@ -1002,10 +1059,17 @@ def _gimbal(s: _Section, camera: CameraConfig) -> GimbalConfig:
         recheck_s=recheck,
         angle_check=cast(Any, s.text("angle_check", GimbalConfig.angle_check, GIMBAL_ANGLE_CHECKS)),
         angle_tolerance_deg=float(s.num("angle_tolerance_deg", GimbalConfig.angle_tolerance_deg, 2.0, 20.0)),
+        # Not stated: resolved below from the mode (ignore in follow, judge otherwise).
+        confirm_yaw=cast(Any, s.text("confirm_yaw", "", GIMBAL_CONFIRM_YAW)),
         tilt=_gimbal_tilt(s.section("tilt")),
         attitude_stream=_gimbal_attitude_stream(s.section("attitude_stream")),
     )
     s.done()
+    if not out.confirm_yaw:
+        out = replace(out, confirm_yaw="ignore" if out.mode == "follow" else "judge")
+    elif out.confirm_yaw == "ignore" and out.mode != "follow":
+        # In lock the yaw is held against the earth and is part of where the camera looks; in fpv nothing is judged.
+        raise ConfigError(f"{s.where}.confirm_yaw: ignore needs mode follow, not {out.mode}")
     tilt, stated = out.tilt, (s.data.get("tilt") or {}).get("dynamic")
     problem = ""
     if out.mode != "follow":
@@ -1164,6 +1228,8 @@ def _guidance(s: _Section, reports: ReportsConfig) -> GuidanceConfig:
         template_alpha=float(s.num("template_alpha", GuidanceConfig.template_alpha, 0.01, 1.0)),
         bridge_s=float(s.num("bridge_s", GuidanceConfig.bridge_s, 0.0, 5.0)),
         bridge_min_similarity=float(s.num("bridge_min_similarity", GuidanceConfig.bridge_min_similarity, 0.0, 1.0)),
+        compare_budget_frac=float(s.num("compare_budget_frac", GuidanceConfig.compare_budget_frac, 0.0, 1.0)),
+        frame_age_warn_ms=float(s.num("frame_age_warn_ms", GuidanceConfig.frame_age_warn_ms, 0.0, 100.0)),
         confirm_hits=s.num("confirm_hits", GuidanceConfig.confirm_hits, 1, 10, integer=True),
         confirm_window=s.num("confirm_window", GuidanceConfig.confirm_window, 1, 20, integer=True),
         ground_gate=_ground_gate(s.section("ground_gate")),

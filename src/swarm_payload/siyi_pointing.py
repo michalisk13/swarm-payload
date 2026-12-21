@@ -26,6 +26,10 @@ from .siyi import Attitude, SiyiClient, SiyiError
 STILL_RATE_DPS = 2.0  # below this on yaw and pitch, for STILL_READS reads in a row, the gimbal has stopped
 STILL_READS = 3
 POLL_S = 0.2
+# confirm_yaw ignore: a pitch reading taken while the pitch turns faster than this does not confirm (the gimbal is
+# still on its way: the reading is not the pitch the frames will have). The same bound as gimbal.ANGLE_MAX_RATE_DPS,
+# which never tripped in the 44 in-flight re-checks of r000275 (2026-12-21, counter gimbal-pitch-unjudged absent).
+PITCH_MOVING_DPS = 10.0
 
 Clock = Callable[[], float]
 Sleep = Callable[[float], None]
@@ -55,6 +59,7 @@ class Pointing:
     attitude: Attitude  # the last read-back
     pitch_judged: bool  # False in fpv: the reading is against the horizon, the command against the airframe
     settled: bool  # the gimbal was seen still (STILL_READS reads in a row) before the last read-back
+    yaw_judged: bool = True  # False: the yaw was read back and returned, not judged (fpv, or confirm_yaw: ignore)
 
 
 def expected_pitch_deg(camera_pitch_deg: float, roll_deg: float, pitch_deg: float) -> float:
@@ -78,9 +83,20 @@ def wait_still(client: SiyiClient, deadline: float, clock: Clock, sleep: Sleep) 
 
 
 def set_pitch(client: SiyiClient, yaw_deg: float, pitch_deg: float, *, tolerance_deg: float, settle_s: float,
-              clock: Clock, sleep: Sleep, report: Report = _quiet) -> Attitude:
+              clock: Clock, sleep: Sleep, report: Report = _quiet, judge_yaw: bool = True) -> Attitude:
     """Command absolute yaw and pitch and judge the read-back (lock and follow: against the horizon).
-    Raises GimbalNotConfirmed when it is not within the tolerance inside `settle_s`."""
+    Raises GimbalNotConfirmed when it is not within the tolerance inside `settle_s`.
+
+    `judge_yaw` False (`gimbal.confirm_yaw: ignore`, follow only): the pitch alone must read back within the
+    tolerance; the yaw is still read and returned, not judged. In follow the gimbal's yaw follows the airframe's
+    heading with a lag (drone 1, flight r000275 of 2026-12-21: turning about 28 deg/s, the yaw took about 5 s to come
+    within 2 deg after a 1.1 deg pitch step), so judging it held a pitch step for as long as the drone turned. The
+    pitch, which the node turns every bearing with, is still never vouched for before it reads back.
+
+    Without the yaw's wait a reading could come too early, so under `judge_yaw` False the first one is taken POLL_S
+    after the command and one with the pitch turning faster than PITCH_MOVING_DPS does not count: the reading
+    returned is what every frame until the next re-check states, and a reading taken as the command lands still shows
+    the old pitch, which for a step smaller than the tolerance (r000275: 1.1 deg against 2) would pass at once."""
     # Validated here so a refused angle reads nothing and sends nothing.
     siyi.encode_set_angles(yaw_deg, pitch_deg)
     report(f"before  {attitude_line(client.attitude())}")
@@ -88,25 +104,31 @@ def set_pitch(client: SiyiClient, yaw_deg: float, pitch_deg: float, *, tolerance
     report(f"sent    yaw {yaw_deg:+.1f} pitch {pitch_deg:+.1f} deg "
            f"(camera replied yaw {reply.yaw_deg:+.1f} pitch {reply.pitch_deg:+.1f} roll {reply.roll_deg:+.1f})")
     deadline = clock() + settle_s
+    if not judge_yaw:
+        sleep(POLL_S)
     while True:
         after = client.attitude()
-        reached = (abs(after.pitch_deg - pitch_deg) <= tolerance_deg
-                   and abs(after.yaw_deg - yaw_deg) <= tolerance_deg)
+        reached = abs(after.pitch_deg - pitch_deg) <= tolerance_deg and (
+            abs(after.yaw_deg - yaw_deg) <= tolerance_deg if judge_yaw
+            else abs(after.pitch_rate_dps) <= PITCH_MOVING_DPS)
         if reached or clock() >= deadline:
             break
         sleep(POLL_S)
     report(f"after   {attitude_line(after)}")
     if not reached:
+        wanted = f"yaw {yaw_deg:+.1f} pitch {pitch_deg:+.1f}" if judge_yaw else f"pitch {pitch_deg:+.1f}"
         raise GimbalNotConfirmed(
-            f"gimbal not within {tolerance_deg:g} deg of yaw {yaw_deg:+.1f} pitch {pitch_deg:+.1f} "
+            f"gimbal not within {tolerance_deg:g} deg of {wanted} "
             f"after {settle_s:g} s (at yaw {after.yaw_deg:+.1f} pitch {after.pitch_deg:+.1f})")
-    report(f"ok      within {tolerance_deg:g} deg of the requested angles")
+    report(f"ok      within {tolerance_deg:g} deg of the requested "
+           + ("angles" if judge_yaw else f"pitch (yaw read {after.yaw_deg:+.1f}, not judged)"))
     return after
 
 
 def point(client: SiyiClient, mode: str, pitch_deg: float | None, *, tolerance_deg: float, settle_s: float,
-          clock: Clock, sleep: Sleep, report: Report = _quiet) -> Pointing:
+          clock: Clock, sleep: Sleep, report: Report = _quiet, judge_yaw: bool = True) -> Pointing:
     """Select `mode`, confirm it, then (with `pitch_deg`) point the gimbal at yaw 0 and that pitch.
+    `judge_yaw`: whether the yaw's read-back must be within the tolerance too (`set_pitch`; lock and follow).
 
     Already in the mode: nothing is sent for it. Raises SiyiValueError before anything is read or sent for
     a mode or angle that is not valid, GimbalNotConfirmed when a read-back differs after `settle_s`, and
@@ -134,11 +156,11 @@ def point(client: SiyiClient, mode: str, pitch_deg: float | None, *, tolerance_d
     if pitch_deg is None:
         after = client.attitude()
         report(f"after   {attitude_line(after)}")
-        return Pointing(mode, changed, None, after, pitch_judged=False, settled=settled)
+        return Pointing(mode, changed, None, after, pitch_judged=False, settled=settled, yaw_judged=False)
     if mode != "fpv":
         after = set_pitch(client, 0.0, pitch_deg, tolerance_deg=tolerance_deg, settle_s=settle_s, clock=clock,
-                          sleep=sleep, report=report)
-        return Pointing(mode, changed, pitch_deg, after, pitch_judged=True, settled=True)
+                          sleep=sleep, report=report, judge_yaw=judge_yaw)
+        return Pointing(mode, changed, pitch_deg, after, pitch_judged=True, settled=True, yaw_judged=judge_yaw)
     # FPV holds the camera against the airframe, while the attitude the camera reports is against the
     # horizon (measured: -40 commanded, -44.5 read with the drone 4 degrees nose-down on its gear, and the
     # reading follows the drone when it is tilted by hand). The read-back therefore cannot confirm the
@@ -151,4 +173,4 @@ def point(client: SiyiClient, mode: str, pitch_deg: float | None, *, tolerance_d
     report(f"after   {attitude_line(after)}")
     report("note    in fpv the reading is against the horizon: it equals the commanded angle only with the "
            "drone level")
-    return Pointing(mode, changed, pitch_deg, after, pitch_judged=False, settled=settled)
+    return Pointing(mode, changed, pitch_deg, after, pitch_judged=False, settled=settled, yaw_judged=False)

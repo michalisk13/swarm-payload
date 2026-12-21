@@ -40,7 +40,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from . import __version__
@@ -62,6 +62,7 @@ from .guidance import (
     Observation,
     Session,
     SessionEnd,
+    Target,
     known,
     observe,
 )
@@ -102,15 +103,59 @@ def _no_constant(name: str) -> Any:
 
 
 COMPARE_CAP = 6  # boxes compared with the template in one frame
-# ... and the time they may take together, as a share of the frame's period (30 % is 12 ms at 25 fps; a stranger costs
-# 3 to 6 ms median and 8 to 16 ms at p95 on the laptop, README), so the budget follows the camera's rate; the rest are
-# `uncompared`.
-COMPARE_BUDGET_FRAC = 0.3
+# ... and the time they may take together is `guidance.compare_budget_frac` of the frame's period (0.3: 12 ms at 25 fps;
+# a stranger costs 3 to 6 ms median and 8 to 16 ms at p95 on the laptop, README); the rest are `uncompared`.
+# The stages of a frame's work, each timed into `guidance_stage_<name>_ms` (the status's `metrics`): `prepare` is the
+# small steps between the detections' angles and the session (marking a template find, the gimbal's stamp, the ground
+# view, the attitude); `compare` is timed only in the frames that ran it, `session` without it.
+STAGES = ("grey", "motion", "bridge", "observe", "prepare", "compare", "session", "send", "learn")
+
+
+class _Reference(Protocol):
+    """What the appearance code reads of the session: Session itself, or `_Before`."""
+
+    def reference_ids(self) -> list[str]: ...
+
+    def reference_subject(self) -> str | None: ...
+
+    def exclude_box(self, frame_width_px: int) -> tuple[float, float, float, float] | None: ...
+
+    def reference_size_px(self, frame_width_px: int) -> tuple[float, float] | None: ...
+
+
+class _Before:
+    """What `_compare` reads of the session, as it was before the frame went in. The comparison runs inside
+    `Session.on_frame` (only when identity is in question), by when the frame has moved the tracks; its template,
+    order and scale must be those an up-front comparison had."""
+
+    def __init__(self, session: Session, frame_width_px: int) -> None:
+        self._ids = session.reference_ids()
+        self._subject = session.reference_subject()
+        self._exclude = session.exclude_box(frame_width_px)
+        self._size = session.reference_size_px(frame_width_px)
+
+    def reference_ids(self) -> list[str]:
+        return self._ids
+
+    def reference_subject(self) -> str | None:
+        return self._subject
+
+    def exclude_box(self, _frame_width_px: int) -> tuple[float, float, float, float] | None:
+        return self._exclude
+
+    def reference_size_px(self, _frame_width_px: int) -> tuple[float, float] | None:
+        return self._size
 
 
 class GuidanceLink:
     """`show` is the detector tap's callback (videofeed.DetectorTap), `step` the app's worker loop; `close` runs
     on the worker's thread, `status` on the supervisor's."""
+
+    # Set by the app with the detection log (DetectionLog.raw, never blocks): one `gh` line per picture while a lock or
+    # an acquire is in force, what became of it and where its time went (detectionlog.py). None: nothing traced.
+    trace: Callable[[dict[str, Any]], None] | None
+    _tracing: bool
+    _traced: dict[str, Any] | None
 
     def __init__(self, cfg: Config, tokens: TokenSource, context: NodeContext, health: Health, metrics: Metrics,
                  now_ns: Callable[[], int], guard: GimbalGuard | None = None, *,
@@ -185,9 +230,23 @@ class GuidanceLink:
         # Set by the app with gimbal.attitude_stream in use (gimbal_stream.AttitudeStream.camera_attitude): the
         # gimbal's attitude at a capture, None when no sample is near it. None here: never stated.
         self.camera_attitude: Callable[[int], CameraAttitude | None] | None = None
+        # Set by the app with the detection log (DetectionLog.raw, never blocks): one `gh` line per picture while a
+        # lock or an acquire is in force, what became of it and where its time went. None: nothing traced.
+        # `_tracing`: a lock or an acquire is in force (worker writes, detector thread reads); `_traced`: the line of
+        # the frame being worked on (worker thread).
+        self.trace, self._tracing, self._traced = None, False, None
 
     def _count(self, name: str) -> None:
         self.health.count(f"guidance:{name}")
+        traced = self._traced
+        if traced is not None and name.startswith(("dropped:", "candidate-withheld:")):
+            traced.setdefault("drop", []).append(name.split(":", 1)[1])
+
+    def _trace_dropped(self, frame: Frame, why: str) -> None:
+        """On the detector's thread: a picture that never reached the worker (TRACE_LINE in detectionlog.py)."""
+        if self.trace is not None and self._tracing:
+            self.trace({"t": "gh", "mono_ns": self.now_ns(), "seq": frame.seq, "c": frame.capture_mono_ns,
+                        "drop": [why]})
 
     def _note(self, event: str, fields: dict[str, Any]) -> None:
         if self._notes.take():
@@ -207,15 +266,18 @@ class GuidanceLink:
             # node then sees silence (the contract's "the stream died": holds at stale_after, releases with
             # stale-stream), never `visible: false` ("looked and saw nothing"). The track coasts meanwhile.
             self._count(f"dropped:camera-blind:{blind}")
+            self._trace_dropped(frame, f"camera-blind:{blind}")
             return
         if self.guard is not None and not self.guard.confirmed_at(frame.capture_mono_ns):
             self._count("dropped:gimbal-unconfirmed")  # its angles are not those of the mount the node applies
+            self._trace_dropped(frame, "gimbal-unconfirmed")
             return
         kept = reported(self.cfg, frame, detections)
         with self._lock:
-            superseded, self._slot = self._slot is not None, (frame, kept, done_ns)
-        if superseded:
+            old, self._slot = self._slot, (frame, kept, done_ns)
+        if old is not None:
             self._count("dropped:superseded")
+            self._trace_dropped(old[0], "superseded")
         with contextlib.suppress(OSError):  # already awake (the pipe is full), or closing
             self._wake_w.send(b"\0")
 
@@ -272,7 +334,8 @@ class GuidanceLink:
                                lost_after_s=g.lost_after_s, relock_gate=g.relock_gate,
                                relock_window_s=g.relock_window_s, confirm=(g.confirm_hits, g.confirm_window),
                                reacquire_min_similarity=g.reacquire_min_similarity,
-                               size_ratio_max=g.size_ratio_max, bridge_s=g.bridge_s)
+                               size_ratio_max=g.size_ratio_max, bridge_s=g.bridge_s,
+                               age_warn_ms=g.frame_age_warn_ms)
         if g.ground_gate.enabled:
             self.session.ground_cfg = g.ground_gate
         try:
@@ -327,6 +390,10 @@ class GuidanceLink:
         """One frame's work, owned here: whatever it raises costs this frame and no more. The connection's own ends
         (SessionEnd, WsClosed, WsError) are not a frame's fault and go on to `step`."""
         self._stage = "start"
+        self._tracing = self.trace is not None and (session.lock is not None or session.acquire is not None)
+        if self._tracing:
+            self._traced = {"t": "gh", "mono_ns": self.now_ns(), "seq": frame.seq, "c": frame.capture_mono_ns,
+                            "ms": {}}
         try:
             self._frame(conn, session, frame, kept, done_ns)
         except (SessionEnd, WsClosed, WsError):
@@ -334,6 +401,10 @@ class GuidanceLink:
         except Exception as error:  # the per-frame code is OpenCV, numpy and arithmetic on what a camera sent
             self._frame_failed(session, frame, error)
             return
+        finally:
+            traced, self._traced = self._traced, None
+            if traced is not None and self.trace is not None:
+                self.trace(traced)
         if self._frame_errors and self.health.has(FRAME_ERROR):
             self._clean_frames += 1
             if self._clean_frames >= FIT_WINDOW:  # the window the camera's fit is judged over (guidance.py)
@@ -364,21 +435,29 @@ class GuidanceLink:
                             f"so far, see the log): each was dropped, not sent")
 
     def _frame(self, conn: WsConnection, session: Session, frame: Frame, kept: list[Detection], done_ns: int) -> None:
+        """The frame's work up to its send, then what can wait (`learn`). Each stage is timed into
+        `guidance_stage_<stage>_ms`, the whole hand-off into `guidance_handoff_ms`: a frame older than the node's
+        max_frame_age when it is ready is dropped (`dropped:stale`), so these are what decide it."""
         camera = self.context.get()[0]
         if camera is None:  # the declaration went away or no longer agrees with the mount that is fitted
             self._count("dropped:no-camera-model")
             return
+        began = lap = time.perf_counter()
+        self._waited((self.now_ns() - done_ns) / MS)
         self._stage = "grey"
         grey, bridged = self._grey(frame), None
+        lap = self._lap(lap, "grey")
         # The camera's motion since the previous frame the session took is measured first, because the template is
         # looked for where the target is *now* (the track's place moved through it), not where it was. A frame
         # dropped below was nevertheless the one it was measured from, so the chain restarts there.
         self._stage = "motion"
         ego = self._measure_ego(frame, session)
+        lap = self._lap(lap, "motion")
         self._stage = "bridge"
         if grey is not None:
             kept, bridged = self._bridge(session, frame, grey, kept, ego)
         self._bridge_run_note(session, bridged is not None, frame.capture_mono_ns)
+        lap = self._lap(lap, "bridge")
         self._stage = "observe"
         try:
             obs = observe(frame, kept, camera, self.cfg.reports.subjects, self.cfg.camera.capture_sigma_us)
@@ -386,11 +465,58 @@ class GuidanceLink:
             self._count("dropped:unmappable")
             self._forget_ego()
             return
+        lap = self._lap(lap, "observe")
         # `obs.frame_width_px` is the frame's own width from here on (`observe` sets it, motion measure or not): every
         # pixel quantity below is in this frame's pixels.
         self._stage = "compare"
+        compared: list[float] = []  # the comparison's own time, when the session asked for it
         if grey is not None:
-            obs = self._compare(obs, session, grey, bridged, self._bgr(frame))
+            obs = self._deferred_compare(obs, session, grey, bridged, self._bgr(frame), compared)
+        stamped = self._stamped(obs, frame, ego)
+        if stamped is None:
+            return
+        obs = stamped
+        lap = self._lap(lap, "prepare")
+        now = self.now_ns()
+        self._stage = "session"
+        messages = session.on_frame(obs, now, self.now_ns)
+        lap = self._lap(lap, "session", minus_ms=self._compared(obs, compared))
+        self._stage = "send"
+        sent = self._send(conn, messages)
+        lap = self._lap(lap, "send")
+        self.metrics.observe("guidance_handoff_ms", (lap - began) * 1000.0)
+        if self._traced is not None:
+            self._traced["handoff_ms"] = round((lap - began) * 1000.0, 1)
+        # From here the frame is through: what it had to say was sent. The template's update waits for the send.
+        self._stage = "learn"
+        if grey is not None:
+            self._learn(session, grey, self._bgr(frame))
+            self._lap(lap, "learn")
+        if sent:
+            self.metrics.observe("guidance_detected_to_sent_ms", (now - done_ns) / MS)
+            self.metrics.observe("guidance_capture_to_sent_ms", (now - obs.capture_mono_ns) / MS)
+
+    def _waited(self, ms: float) -> None:
+        """Detected to taken by this worker."""
+        self.metrics.observe("guidance_wait_ms", ms)
+        if self._traced is not None:
+            self._traced["wait_ms"] = round(ms, 1)
+
+    def _compared(self, obs: Observation, spent: list[float]) -> float:
+        """After the session's step: the comparison's time (ms, 0 when it did not run), which ran inside that step and
+        is timed as its own stage, not the session's."""
+        if spent:
+            self.metrics.observe("guidance_stage_compare_ms", spent[0])
+            if self._traced is not None:
+                self._traced["ms"]["compare"] = round(spent[0], 1)
+            return spent[0]
+        if obs.appearance is not None:
+            self._count("appearance-unneeded")  # nothing ambiguous in this frame: no comparison was spent
+        return 0.0
+
+    def _stamped(self, obs: Observation, frame: Frame, ego: Any) -> Observation | None:
+        """The gimbal's pitch for the frame, the camera's motion, the ground view and the attitude; None: the frame is
+        dropped (the gimbal moved since it was captured)."""
         self._stage = "stamp"
         pitch: float | None = None
         if self.stamp is not None:
@@ -398,7 +524,7 @@ class GuidanceLink:
             if not publish:  # the gimbal moved since the frame: its angles belong to no pitch we can state
                 self._count("dropped:gimbal-pitch-unknown")
                 self._forget_ego()
-                return
+                return None
             if pitch is not None:
                 obs = replace(obs, camera_pitch_deg=pitch)
         if ego is not None:
@@ -408,17 +534,43 @@ class GuidanceLink:
             obs = self._ground(obs, pitch)
         if self.camera_attitude is not None and self.context.camera_attitude_ok:
             obs = replace(obs, camera_attitude=self.camera_attitude(frame.capture_mono_ns))
-        now = self.now_ns()
-        self._stage = "session"
-        messages = session.on_frame(obs, now)
-        self._stage = "send"
-        sent = self._send(conn, messages)
-        self._stage = "learn"  # from here the frame is through: what it had to say was sent
-        if grey is not None:
-            self._learn(session, grey, self._bgr(frame))
-        if sent:
-            self.metrics.observe("guidance_detected_to_sent_ms", (now - done_ns) / MS)
-            self.metrics.observe("guidance_capture_to_sent_ms", (now - obs.capture_mono_ns) / MS)
+        return obs
+
+    def _lap(self, since: float, stage: str, minus_ms: float = 0.0) -> float:
+        """The time since `since` into stage's histogram (one of STAGES); returns now (perf_counter, monotonic)."""
+        now = time.perf_counter()
+        ms = (now - since) * 1000.0 - minus_ms
+        self.metrics.observe(f"guidance_stage_{stage}_ms", ms)
+        if self._traced is not None:
+            self._traced["ms"][stage] = round(ms, 1)
+        return now
+
+    def _deferred_compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None, bgr: Any,
+                          spent: list[float]) -> Observation:
+        """The bridged box marked now (`visual`, which the session filters on), and the comparison with the template
+        left to the session: `Observation.appearance` runs `_compare` on the session's first question, with what the
+        session was before this frame (`_Before`), once. In a frame where nothing is ambiguous (one box of the
+        colour inside the followed track's gate, no re-acquisition) it never runs: it was the largest share of a
+        locked frame's hand-off (flight r000275, 2026-12-21: 25 to 31 ms mean with two red boxes, 14 before the lock).
+        Its time goes into `spent` (ms); its errors are counted as stage `compare` (`_take`)."""
+        if bridged is not None:
+            box = (bridged.x_min, bridged.y_min, bridged.x_max, bridged.y_max)
+            obs = replace(obs, targets=tuple(replace(t, visual=t.box_px == box) for t in obs.targets))
+        before = _Before(session, obs.frame_width_px)
+        if self._reference(before) is None or not self._order(obs, before):
+            return obs  # nothing to compare with, or no box of the followed colour: similarity None, as before
+        memo: list[tuple[Target, ...]] = []
+
+        def appearance() -> tuple[Target, ...]:
+            if not memo:
+                stage, self._stage = self._stage, "compare"
+                started = time.perf_counter()
+                memo.append(self._compare(obs, before, grey, bridged, bgr).targets)
+                spent.append((time.perf_counter() - started) * 1000.0)
+                self._stage = stage
+            return memo[0]
+
+        return replace(obs, appearance=appearance)
 
     def _ground(self, obs: Observation, stamped_pitch: float | None) -> Observation:
         """The frame's ground view (groundgate.py): the node's height above home near the capture, and the camera's
@@ -454,7 +606,7 @@ class GuidanceLink:
             self._count("appearance-unavailable")
             return None
 
-    def _reference(self, session: Session) -> Any:
+    def _reference(self, session: _Reference) -> Any:
         for track_id in session.reference_ids():
             if track_id in self._bank:
                 return self._bank[track_id]
@@ -503,7 +655,7 @@ class GuidanceLink:
             self._note("guidance-bridge-end", {"frames": run[1], "lasted_ms": round((capture_ns - run[0]) / 1e6, 1)})
 
     @staticmethod
-    def _order(obs: Observation, session: Session) -> list[int]:
+    def _order(obs: Observation, session: _Reference) -> list[int]:
         """The indices of the boxes that can be the followed target (its own subject: another colour is never taken
         for it, so it is never compared), the nearest to where it is expected first. Both sides of the distance are
         in the frame's pixels: `Target.box_px`, and the expected box at the frame's own width (`frame_width_px`)."""
@@ -520,13 +672,13 @@ class GuidanceLink:
 
         return sorted(boxed, key=far_px)
 
-    def _compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None,
+    def _compare(self, obs: Observation, session: _Reference, grey: Any, bridged: Detection | None,
                  bgr: Any = None) -> Observation:
         """Each box's similarity to the template of the target being followed (or of the one lost).
 
         A comparison costs milliseconds (the turned and scaled search), so a frame compares at most COMPARE_CAP boxes
-        of the followed subject, nearest the expected place first, and for no longer than COMPARE_BUDGET_FRAC of the
-        frame's period. A box that was not compared is marked `uncompared`: where identity must be proved (a
+        of the followed subject, nearest the expected place first, and for no longer than `guidance.compare_budget_frac`
+        of the frame's period. A box that was not compared is marked `uncompared`: where identity must be proved (a
         re-acquisition) it is NOT proven and is never taken (guidance.Session._same_object), it can be on a later
         frame; it is not the same as a box with no template to compare with, which the gate alone decides."""
         ref = self._reference(session)
@@ -535,7 +687,7 @@ class GuidanceLink:
         late: set[int] = set()
         if ref is not None:
             started = time.perf_counter()  # a local deadline: monotonic
-            budget_s = COMPARE_BUDGET_FRAC / max(1.0, float(self.cfg.camera.fps))
+            budget_s = self.cfg.guidance.compare_budget_frac / max(1.0, float(self.cfg.camera.fps))
             for n, i in enumerate(self._order(obs, session)):
                 # The nearest box is always compared (the budget is for the others): it is the one that decides.
                 if n >= COMPARE_CAP or (n > 0 and time.perf_counter() - started > budget_s):
@@ -629,6 +781,11 @@ class GuidanceLink:
             conn.send_text(text)
             self._count(f"sent:{kind}")
             sent = True
+            traced = self._traced
+            if traced is not None and kind in ("measurement", "candidate"):
+                at = self.now_ns()
+                traced.update(sent=kind, sent_mono_ns=at,
+                              age_ms=round((at - message["captured_at"]["mono_ns"]) / MS, 1))
         return sent
 
     # ---- ends and failures -------------------------------------------------------------------------

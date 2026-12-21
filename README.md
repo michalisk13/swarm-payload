@@ -65,6 +65,7 @@ flowchart LR
 | `publisher.py` | pose check at the capture time, pacing, retries (same `Idempotency-Key` and body), refusal handling |
 | `watcher.py` | mission subjects, the declared camera and its mount check, the event stream (resumed after every end) |
 | `pipeline.py` | camera and detector stages: each owns, reopens (with backoff) and releases its device; a stalled camera is reopened; failures degrade, never crash |
+| `accelerator.py` | the Hailo-8's recovery: the app's request and the readiness it shows, and the root helper (`python -m swarm_payload.accelerator`, swarm-payload-accelerator.service) that reloads the driver around a PCIe remove and rescan, bounded ("AI accelerator recovery") |
 | `filters.py` | which detections count, and why not: the one rule of the detector stage, the overlay and the guidance stream ("Which detections are reported") |
 | `replay.py` | `python -m swarm_payload.replay`: detection logs of a flight through the report filters of a configuration, offline |
 | `metrics.py` | per-stage latency histograms (fixed buckets) in the status file |
@@ -561,7 +562,7 @@ not yet run on the Pi.**
 `/run/swarm-payload/status.json` (rewritten every `interval_s`, only above the `min_free_mb` floor):
 `ready`, `reasons` (`starting:*`, `camera`, `camera-stalled`, `detector`, `node-unreachable`,
 `node:<code>`, `not-permitted:<code>`, `camera-mount-mismatch`, `gimbal`, `guidance:<code>`, `camera-blind`,
-`hung:<worker>`, ...), counters, queue depth, `stream` (blind frames and spells, gaps, the longest of each: "Camera
+`hung:<worker>`, `accelerator:recovering`, `accelerator:failed` ([AI accelerator recovery](#ai-accelerator-recovery)), ...), counters, queue depth, `stream` (blind frames and spells, gaps, the longest of each: "Camera
 blind"), and with those parts configured `gimbal` (its state, the mode, the pitch wanted and read) and
 `video_out` (the encoder's counters). Video out is never a readiness reason. systemd gets `READY=1`, a `STATUS=` line, and `WATCHDOG=1` only while the camera, detector and
 publisher workers make progress (a call stuck in a driver gets the service restarted).
@@ -570,6 +571,88 @@ publisher workers make progress (a call stuck in a driver gets the service resta
 never collide with its previous life's), re-reads the picture and cameras, and opens a fresh event
 stream; sightings in flight are lost, and the next frames replace them. A node restart is seen as
 `stream.reset`; the app re-reads everything and carries on.
+
+### AI accelerator recovery
+
+**The fault** (drone 1, 2026-12-21, kernel 6.18.65+rpt-rpi-2712, `hailo_pci` 4.23.0; the kernel and payload logs
+are in [docs/incidents/2026-12-21-drone1-hailo/](docs/incidents/2026-12-21-drone1-hailo/)). Twice in two boots
+the Hailo-8 stopped answering when its driver woke it from low power, and every open after that failed with
+`ENXIO` (`Device disconnected while opening device` in the kernel log, `detector-open-failed` "Failure in hailort
+driver ioctl" in the app's, every 30 s) until something reset the device: no detections and no standoff for a
+whole flight. Power was fine (`get_throttled` 0x0).
+
+- Boot of 13:29: at the app's first open, `Refused to change power state from D3hot to D0`, then disconnected.
+- Boot of 13:20: the app worked from 13 s, logged nothing more after 22.3 s and was killed by systemd's watchdog
+  at 84.7 s; the driver's shutdown message to the device then timed out (`hailo_nnc_driver_down, timeout waiting
+  for shutdown response`) and every open of the restarted app failed. Why the app stopped at 22.3 s is **not
+  known** (nothing logged; a call stuck in the driver is a candidate, not shown).
+- The driver (hailort-drivers 4.23.0, `linux/pcie/src/fops.c`, `pcie.c`) puts the device in D3hot after loading
+  and whenever its last user closes it, and wakes it to D0 at the next open, unless `no_power_mode` is set; on
+  drone 1 it is not (`/sys/module/hailo_pci/parameters/no_power_mode` = N). Both failures are at that wake.
+- `WARNING ... find_vma+0x6c/0x80`, `lr : hailo_vdma_buffer_map+0x8c/0x620 [hailo_pci]`: the 4.23.0 driver calls
+  `find_vma()` without the mm lock, which this kernel asserts. It is a warning, not an oops, and it appears at
+  **every** model load (24 times), on the healthy boots too (13:36, and after the recovery at 13:29): it is not
+  what lost the device. hailort-drivers v4.24.0 takes the lock (`linux/vdma/memory.c`); moving to it means moving
+  the pinned HailoRT with it (backlog C14).
+- A reboot cleared it. So did, on the ground at 13:31, with the app stopped: `modprobe -r hailo_pci`, `echo 1 >
+  /sys/bus/pci/devices/0001:01:00.0/remove`, `echo 1 > /sys/bus/pci/rescan`, `modprobe hailo_pci` (unload in 0.8
+  ms, `/dev/hailo0` 0.17 s after the rescan; the app then logged `hailo-open` and `recovered starting:detector`).
+
+**What runs now.** The app stays unprivileged; a small root helper does the reload:
+
+1. The detector stage counts failed opens in a row. From `detector.recovery.after_open_failures` (3: the opens at
+   0, 1 and 3 s) it rewrites `/run/swarm-payload/accelerator-recover.request` (its own runtime directory).
+   It has no handle on the device while its open fails.
+2. `swarm-payload-accelerator.path` sees the file change and starts `swarm-payload-accelerator.service`, a
+   oneshot (`python -m swarm_payload.accelerator`), which also runs **at every boot before the app** (the boot
+   check). The helper never reads the request: it opens and closes `/dev/hailo0` itself, and
+   - when that works, does nothing (`healthy`, or `recovered` after a reload);
+   - when the driver is held by anyone (`/sys/module/hailo_pci/refcnt` not 0), does nothing (`busy`): a driver is
+     never pulled from under a process;
+   - else, at most `max_attempts` (3) times per boot, spaced by `backoff_s` (30 s) doubling to `backoff_max_s`:
+     `modprobe -r hailo_pci`, PCIe remove of every device of vendor 0x1e60, rescan of the PCIe port above it (only
+     that port's buses: never domain 0002 with the RP1's Ethernet, USB and cameras; the whole bus only when the
+     device is no longer on it), `modprobe hailo_pci`, wait for `/dev/hailo0` (`device_wait_s`), open it again.
+   - A `modprobe` still running after `step_timeout_s` is taken as stuck in the kernel (the module cannot be
+     unloaded): `failed` at once. After the last attempt: `failed`. Either way the state says "reboot the Pi on the
+     ground, disarmed (the swarm node restarts with it)", and the helper does nothing more in this boot.
+   - If the reload gave `/dev/hailo0` a new device number, it restarts the payload (its unit allows the device by
+     the number it had at start).
+3. The helper writes `/run/swarm-payload-accelerator/state.json` (`state`, `attempts`, `max_attempts`, `detail`,
+   monotonic times). While its own open fails, the app reads it each second: readiness `accelerator:recovering`
+   or `accelerator:failed` with the detail, the video header `AI ACCEL RECOVERING 1/3` or `AI ACCEL FAILED -
+   REBOOT ON GROUND` beside `NO DETECTOR`, and when the helper reports the device back the app opens it at once
+   instead of waiting out its backoff. Log events: the app's `accelerator-recovery-requested`,
+   `detector-reopen-after-recovery`, `detector-opened-after-failures`; the helper's `accelerator-healthy`,
+   `accelerator-lost`, `accelerator-busy`, `accelerator-recovery-start`, `accelerator-pci-removed`,
+   `accelerator-recovered`, `accelerator-recovery-failed`, `accelerator-recovery-waiting`,
+   `accelerator-recovery-hung`, `accelerator-recovery-exhausted` (`journalctl -u swarm-payload-accelerator`).
+4. `sudo deploy/install.sh status` (the doctor's `accel` line) shows the last state.
+
+**No automatic reboot, on purpose.** The Pi also runs the swarm node, its VIO and the radio; a reboot takes all of
+them down for about a minute, and the helper has no trusted, authenticated source for "disarmed and on the
+ground" (the node's API gives the app a token with the `app` scope, and the helper would need its own). The
+operator decides from `accelerator:failed`. A reboot step could be added to the helper's sequence later, behind
+the node's armed state, without changing the state file or the app.
+
+**Not on the C2 yet.** The app's readiness reaches the status file, systemd's `STATUS=` and the video (drone 1's
+HM30 link); API v2 has no way for an app to report its own health to the node, so the C2's own panels do not show
+it (backlog C14, an API gap for swarm-orchestrator).
+
+**What is proven and what is not.** Proven on drone 1: the fault, and that this reload sequence (with
+`/sys/bus/pci/rescan`, by hand) brings the device back once. Not proven: the helper and its units on a Pi (tests
+with a fake machine and a scratch sysfs only), the port-scoped rescan, a second recovery in one boot, a recovery
+while armed, the device-number change. On the bench (props off, the app running): `sudo sh -c 'echo
+0001:01:00.0 > /sys/bus/pci/drivers/hailo/unbind'` takes the device from the driver; the app's opens then fail
+and after three of them the helper should log `accelerator-recovery-start` and `accelerator-recovered`, and the
+app `detector-opened-after-failures`. (Check the driver's directory name with `ls /sys/bus/pci/drivers/` first; an
+unbind is not the D3hot fault, only a way to make the open fail.)
+
+**Prevention, not on by default.** `deploy/host-setup.sh` reports the driver's power mode, and `sudo
+deploy/host-setup.sh --apply --hailo-always-on` writes `options hailo_pci no_power_mode=Y` (Hailo's own
+`/etc/modprobe.d/hailo_pci.conf` says to set it where the platform does not support the D3 transition): the
+device then stays in D0 and the wake that failed never happens. It takes effect at the next boot. It is not
+proven to prevent the fault and costs some idle power (not measured): the owner's decision (backlog C14).
 
 ## Running on a Pi
 
@@ -583,7 +666,9 @@ instead: it is the same installer with the camera's options.
    the script's header and `--help`). It creates
    the `swarm-payload` user (groups `video`, and the Hailo device's group if needed; never `dialout`),
    `/opt/swarm-payload/venv` with hash-pinned dependencies, `/etc/swarm-payload/config.yaml` from the
-   example (never overwritten), and the systemd unit.
+   example (never overwritten), the systemd unit, and the AI accelerator's check and recovery
+   (`swarm-payload-accelerator.service` and `.path`, enabled with the service: [AI accelerator
+   recovery](#ai-accelerator-recovery)).
 3. Token: on the node, as the node's user, `python -m swarm.api.clients --file <security.api_clients_file>
    add --id payload --scope app` (the file the node's config names, e.g.
    `/opt/swarm-orchestrator/secrets/api-clients.yaml`; `--file` is required), then restart the node (it
@@ -613,7 +698,8 @@ instead: it is the same installer with the camera's options.
 The unit: `CPUQuota=180%`, `MemoryMax=768M`, `Nice=5`, no core pinning (CPU budget, below);
 `ProtectSystem=strict`, `NoNewPrivileges`, loopback-only networking plus the installer's drop-in for the
 addresses the configuration names, `DevicePolicy=closed` with only V4L2/media/DMA-heap devices and
-`/dev/hailo0`.
+`/dev/hailo0`. The accelerator's helper unit runs as root for its few steps only, with `CAP_SYS_MODULE` as its
+one capability, no network, and the syscall filter `@system-service @module`.
 
 ## Running as a service with the SIYI A8 mini
 
@@ -627,7 +713,9 @@ The commands, in order: [docs/camera-guide.md](docs/camera-guide.md) section 5.3
 
 - `host-setup.sh` looks after the host packages: `python3-hailort` exactly 4.23.0-1 (installed when missing,
   never replaced when another version is there, every installed Hailo package held), the Raspberry Pi OS
-  Python packages, `ffmpeg` only with `--video`, and it reports `/dev/hailo0` and whether OpenCV has FFmpeg.
+  Python packages, `ffmpeg` only with `--video`, and it reports `/dev/hailo0`, whether OpenCV has FFmpeg, and the
+  Hailo driver's power mode (changed only with `--apply --hailo-always-on`: [AI accelerator
+  recovery](#ai-accelerator-recovery)).
   `--apply` needs the package archive reachable and refreshes the package lists first (old lists made apt
   refuse a package on drone 1 on 2026-12-16).
 - `install.sh` points `node.url` at this drone's node: the port is `api.port` of the one
@@ -715,11 +803,12 @@ unit, and the node's `/healthz` does not list it under `app_processes`.
 | Check | Passes when |
 |---|---|
 | `hailort`, `hold` | `python3-hailort` is 4.23.0-1, and held |
-| `unit` | the unit is installed; says whether it is enabled and active |
+| `unit` | the unit, and the accelerator helper's two units, are installed; says whether they are enabled (and the service active) |
 | `config`, `token` | the configuration loads; the token file is there and private (its content is not read) |
 | `camera` | the camera answers an RTSP `DESCRIBE` for the configured path (no stream is started) |
 | `gimbal` | the SDK answers and the mode is the configured one; prints the attitude as read |
 | `hailo`, `model` | `/dev/hailo0` is there; the `.hef` has the pinned sha256 |
+| `accel` | the accelerator helper's units are installed and its last run found the device opening (`warn` before it ran, or while it recovers; `FAIL` when it gave up: reboot on the ground) |
 | `node` | the node's loopback API answers HTTP (its token check is the service's own) |
 | `video` | `off`, or on with its target and `ffmpeg` installed |
 | `sandbox` | the unit's network drop-in allows exactly the addresses the configuration names |
@@ -730,7 +819,8 @@ Before the first start `gimbal` fails if the camera is in another mode (the serv
 
 ### 4. Run
 
-`sudo deploy/install.sh --start` enables the service at boot and (re)starts it; it is refused while the check
+`sudo deploy/install.sh --start` enables the service at boot and (re)starts it, with the AI accelerator's check at
+boot and its recovery on the app's request ([AI accelerator recovery](#ai-accelerator-recovery)); it is refused while the check
 fails ([docs/camera-guide.md](docs/camera-guide.md) section 5.15). The log is `journalctl -u swarm-payload -f`
 (JSON lines); the status is `/run/swarm-payload/status.json`.
 
@@ -754,6 +844,17 @@ attitude stream on a socket of its own and commands nothing:
   the mode does not read back within `settle_s`, the gimbal is still moving after `settle_s`, or, in lock and
   follow, the pitch does not read back within `tolerance_deg`. The attempt is repeated after 1, 2, 4 ... 30 s
   for as long as the service runs; the camera coming up later needs no restart.
+- **The yaw's read-back** (`gimbal.confirm_yaw`, 2026-12-21): in `lock` (`judge`, the only choice there) the yaw must
+  read back within `tolerance_deg` of 0 too. In `follow` the default is `ignore`: the pitch alone confirms, the yaw is
+  read, kept in the status (`yaw_read_deg`, `yaw_judged: false`) and logged (`gimbal-confirmed`), not judged. Why: in
+  follow the yaw trails the drone's turn, and on flight r000275 (drone 1, 2026-12-21) a 1.1 degree pitch step asked
+  during a turn of about 28 deg/s waited about 5 s for the yaw, the target stream silent under the lock all that time.
+  Without the yaw's wait the pitch's reading is taken no sooner than 0.2 s (`POLL_S`) after the command and not
+  while the pitch turns faster than 10 deg/s (`PITCH_MOVING_DPS`): that reading is what every frame states until the
+  next re-check, and one taken as the command lands would still show the old pitch (a step under the tolerance
+  would pass at once). `confirm_yaw: judge` in follow brings the old behaviour back. Not measured: the A8's pitch
+  response time (a gimbal that starts moving more than 0.2 s after the command would be confirmed on its old
+  reading, within `tolerance_deg`). `retarget_confirm_s` in the status is how long the last new pitch's hold lasted.
 - **In fpv the angle cannot be confirmed by reading it back**: the command is against the airframe, the
   camera's reading against the horizon (the drone on its gear read -44.5 for -40). The status then says
   `pitch_judged: false` and carries `pitch_read_deg` as it came. What is confirmed in fpv is the mode, that
@@ -1020,6 +1121,7 @@ four-thread decoder; the shipped 132 ms was measured later, with GStreamer, [Cam
 | Sightings accepted by the real node (token, camera declaration, mission grant) | status counters `accepted`, no `not-permitted:*` or `camera-*` reason |
 | The doctor's RTSP `DESCRIBE` against the A8 (LIVE555), and that it does not disturb a running stream | `sudo deploy/install.sh status` while the service runs |
 | `python3-hailort=4.23.0-1` installable from the Pi's archive by `host-setup.sh --apply` | on a Pi without it |
+| The AI accelerator's recovery helper and its units on a Pi (2026-12-21; only the hand-made sequence is proven) | [AI accelerator recovery](#ai-accelerator-recovery): the bench unbind, `journalctl -u swarm-payload-accelerator` |
 | The shipped `latency_ms: 132` (measured with the light on a monitor, whose own 10..40 ms is estimated) | `python -m swarm_payload.latency --screen` (section "Camera delay") |
 | Bearings with the mount as it was on 2026-12-15 (fpv, nominal -40; since 2026-12-18 follow at -35 with drone 1's measured `pitch_offset_deg`), the lens on drones other than 1 (not calibrated) | [docs/camera-guide.md](docs/camera-guide.md) sections 5.5 and 5.8, then a shadow flight |
 
@@ -1246,8 +1348,16 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   hue is compared the same way, untested). **Cost** (laptop, 2 cpus, loaded; not measured on the Pi 5): a matching box returns after the direct try
   (0.1 ms), a turned one 5 to 8 ms, a stranger **3 to 6 ms median, 8 to 16 ms p95**, against 0.13 ms without `expected`.
   It is bounded per frame: only boxes of the **followed colour**, the nearest to the expected place first, at most
-  **6 of them** and **30 % of the frame's period** together (`COMPARE_CAP`, `COMPARE_BUDGET_FRAC`, 12 ms at 25 fps; the
-  nearest is always compared). A box left over is **not proven**: it is marked `uncompared`, counted
+  **6 of them** and **30 % of the frame's period** together (`COMPARE_CAP`, `guidance.compare_budget_frac` 0.3, 12 ms
+  at 25 fps; the nearest is always compared). **Only when identity is in question** (2026-12-21): the comparison
+  runs when the session asks for a similarity, on a re-acquisition or relock, or when more than one box of the
+  colour is inside the followed track's gate; a frame with one box in the gate (a second red box far away
+  included) sends without it (counter `appearance-unneeded`). Its inputs (the template, the expected place and
+  size) are taken before the frame goes in, so the result is the one an up-front comparison gave, and when it ran
+  the frame's age is judged again after it (`tests/test_guidance_deferred_compare.py`: the same messages, field by
+  field). Flight r000275 (2026-12-21): the hand-off grew from 14 to 25..31 ms mean under the lock with two red boxes
+  per frame, and frames reached the 200 ms age limit (`dropped:stale`); what share the comparison had there is not
+  known (no stage timing then): see "Hand-off timing". A box left over is **not proven**: it is marked `uncompared`, counted
   `appearance-skipped`, and never taken on a re-acquisition (`identity-refused:uncompared`; it can be on a later frame);
   this is not the same as a box with no template at all (no OpenCV), which the gate alone decides.
   **"Nearest" is in the frame's pixels (fix of 2026-12-20).** Until then the expected place was asked for at a frame
@@ -1528,6 +1638,16 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   A fault that repeats on every frame is still a silent stream; readiness and the log say which stage.
 - **Never late.** One slot holds the newest frame; a frame too old at send time, or one the socket does not take
   at once, is dropped and counted, not queued. Detection never waits for the stream.
+- **Hand-off timing** (2026-12-21). The status's `metrics` time each frame's work in the worker:
+  `guidance_wait_ms` (detected to taken by the worker), `guidance_handoff_ms` (taken to sent), and per stage
+  `guidance_stage_<stage>_ms` for `grey`, `motion` (the camera-motion measure), `bridge` (the template find over a
+  missed detection), `observe`, `prepare` (gimbal stamp, ground view, attitude), `compare` (only the frames that ran
+  it), `session`, `send`, and `learn` (the template's update, after the send). A measurement or candidate sent with
+  less than `guidance.frame_age_warn_ms` (20) left before the node's `max_frame_age` is counted
+  `guidance:sent-near-age-limit`: the frames a few more milliseconds would have cost. The limit is unchanged.
+  Per picture, while a lock or an acquire is in force, the detection log has a `gh` line: sent (with its age at
+  send) or the reason it was dropped (`gimbal-unconfirmed`, `stale`, ...), and the same stage times
+  (detectionlog.py's docstring lists the fields).
 - **Limits** (frame age, capture sigma, rates) are taken from the node's `welcome`, with `task_limits.target_servo`
   over the general ones if the node sends it (proposed for stream 1.2, not released). When the camera does not
   meet them, readiness carries `guidance:frame-age`, `guidance:capture-sigma` or `guidance:low-rate` with the

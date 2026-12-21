@@ -671,8 +671,10 @@ def test_the_ground_gate_without_a_motion_measure_that_can_run_is_a_readiness_re
         link.close()
 
 
-def _compare_rig(subjects: list[str], sleep_s: float = 0.0) -> tuple[Any, Any, Any, list[str], list[Any]]:
-    """A link's `_compare` over boxes of the given subjects (detector order), the followed one at x 1000."""
+def _compare_rig(subjects: list[str], sleep_s: float = 0.0,
+                 budget_frac: float = 0.3) -> tuple[Any, Any, Any, list[str], list[Any]]:
+    """A link's `_compare` over boxes of the given subjects (detector order), the followed one at x 1000, with
+    `guidance.compare_budget_frac` at `budget_frac`."""
     import swarm_payload.guidance_link as gl  # noqa: PLC0415
 
     seen: list[Any] = []
@@ -691,7 +693,8 @@ def _compare_rig(subjects: list[str], sleep_s: float = 0.0) -> tuple[Any, Any, A
     session = SimpleNamespace(reference_size_px=lambda w: (50.0, 50.0), reference_subject=lambda: "red",
                               exclude_box=lambda w: (1000.0, 10.0, 1050.0, 60.0))
     me = SimpleNamespace(_reference=lambda s: Ref(), _count=counts.append, _order=gl.GuidanceLink._order,
-                         cfg=SimpleNamespace(camera=SimpleNamespace(width=1280, fps=25.0)))
+                         cfg=SimpleNamespace(camera=SimpleNamespace(width=1280, fps=25.0),
+                                             guidance=SimpleNamespace(compare_budget_frac=budget_frac)))
     return gl, me, (obs, session), counts, seen
 
 
@@ -699,9 +702,10 @@ def test_the_followed_colour_is_compared_nearest_first_and_a_box_left_over_is_ma
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Round 5: the budget ran in detector order and boxes of other colours spent it, so the box nearest the target
     went uncompared (and was then taken, as 'no similarity' passed the appearance check)."""
-    gl, me, (obs, session), counts, seen = _compare_rig(["blue", "blue", "red", "red", "red", "red"], sleep_s=0.004)
+    # Budget 0: spent as soon as one box has been compared (>= 0).
+    gl, me, (obs, session), counts, seen = _compare_rig(["blue", "blue", "red", "red", "red", "red"], sleep_s=0.004,
+                                                        budget_frac=0.0)
     monkeypatch.setattr(gl, "replace", lambda o, **kw: SimpleNamespace(**{**o.__dict__, **kw}))
-    monkeypatch.setattr(gl, "COMPARE_BUDGET_FRAC", 0.0)  # spent as soon as one box has been compared (>= 0)
     monkeypatch.setattr(gl, "COMPARE_CAP", 6)
     out = gl.GuidanceLink._compare(me, obs, session, None, None)
     nearest = out.targets[-1]
@@ -750,11 +754,15 @@ def _inject(rig: Rig, session: Any, stage: str, boom: Exception) -> None:
     elif stage == "send":
         real = session.on_frame
 
-        def unencodable(obs: Any, now_ns: int) -> list[dict[str, Any]]:
+        def unencodable(obs: Any, now_ns: int, clock: Any = None) -> list[dict[str, Any]]:
             session.on_frame = real
-            return [{**m, "angle_x_rad": float("nan")} for m in real(obs, now_ns)]  # json refuses NaN
+            return [{**m, "angle_x_rad": float("nan")} for m in real(obs, now_ns, clock)]  # json refuses NaN
 
         session.on_frame = unencodable
+    elif stage == "compare":
+        # The comparison itself runs only when the session asks (one pad under a fresh lock: never); its preparation,
+        # in the same stage, runs on every frame. The comparison's own failure: test_a_deferred_comparison_...
+        _raise_once(rig.link, "_deferred_compare", boom)
     else:
         _raise_once(rig.link, f"_{stage}", boom)
 
@@ -931,9 +939,7 @@ def test_with_a_second_box_of_its_colour_in_the_picture_the_target_pad_is_still_
     Fails before the fix: the far box was compared as "the nearest", the target pad was left `uncompared` and refused
     (`identity-refused:uncompared`), and the lock got `visible: false` with its own target pad in full view."""
     pytest.importorskip("cv2")
-    import swarm_payload.guidance_link as gl  # noqa: PLC0415
-
-    monkeypatch.setattr(gl, "COMPARE_BUDGET_FRAC", 0.0)
+    rig.link.cfg = replace(rig.cfg, guidance=replace(rig.cfg.guidance, compare_budget_frac=0.0))
     conn = open_stream(server, rig)
     play(conn, acquire())
     wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
@@ -957,9 +963,113 @@ def test_with_a_second_box_of_its_colour_in_the_picture_the_target_pad_is_still_
 
 
 def test_a_cap_marks_the_boxes_beyond_it_not_proven(monkeypatch: pytest.MonkeyPatch) -> None:
-    gl, me, (obs, session), _, seen = _compare_rig(["red"] * 12)
+    gl, me, (obs, session), _, seen = _compare_rig(["red"] * 12, budget_frac=1.0)  # 40 ms: only the cap binds
     monkeypatch.setattr(gl, "replace", lambda o, **kw: SimpleNamespace(**{**o.__dict__, **kw}))
-    monkeypatch.setattr(gl, "COMPARE_BUDGET_FRAC", 10.0)
     out = gl.GuidanceLink._compare(me, obs, session, None, None)
     assert len(seen) == gl.COMPARE_CAP and sum(t.uncompared for t in out.targets) == 12 - gl.COMPARE_CAP
     assert out.targets[-1].similarity == 0.2  # the nearest one is among those compared
+
+
+def test_a_locked_frame_with_a_far_second_box_sends_without_a_comparison_and_times_every_stage(
+        server: FakeWsServer, rig: Rig) -> None:
+    """Flight r000275 (2026-12-21): under the lock two red boxes per frame, the hand-off 25..31 ms mean (14 before).
+    Now a frame in which nothing is ambiguous (the second box far outside the gate) is sent without the comparison,
+    with the same measurement, and the status's metrics say where each frame's time went."""
+    pytest.importorskip("cv2")
+    conn = open_stream(server, rig)
+    play(conn, acquire())
+    wait_for(lambda: rig.link.session is not None and rig.link.session.last_request_id == "req-1")
+    for _ in range(3):
+        rig.show(pad(x=900, y=500), image=_two_target_pads((900, 500), None))
+    track = str(conn.next(kind="candidate")["track_id"])
+    play(conn, granted(track, "L1"))
+    wait_for(lambda: rig.link.session is not None and rig.link.session.lock is not None)
+    calls: list[int] = []
+    real = rig.link._compare
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    rig.link._compare = counted  # type: ignore[method-assign]
+    for i in range(4):
+        before = len(conn.messages("measurement"))
+        rig.show(pad(x=900 + i, y=500), pad(x=300, y=200, confidence=0.95),
+                 image=_two_target_pads((900 + i, 500), (300, 200)))
+        wait_for(lambda b=before: len(conn.messages("measurement")) == b + 1)  # type: ignore[misc]
+        m = conn.messages("measurement")[-1]
+        assert m["visible"] and m["track_id"] == track
+        assert abs(m["angle_x_rad"] - math.atan((900 + i - 640) / 640)) < 0.01  # the target pad, not the other box
+    assert calls == [] and rig.counter("appearance-unneeded") >= 4
+    metrics = rig.metrics.snapshot()
+    stages = {f"guidance_stage_{s}_ms" for s in ("grey", "motion", "bridge", "observe", "prepare", "session", "send",
+                                                 "learn")}
+    assert stages | {"guidance_handoff_ms", "guidance_wait_ms"} <= set(metrics)
+    assert "guidance_stage_compare_ms" not in metrics  # never ran
+    assert metrics["guidance_handoff_ms"]["n"] >= 4
+
+
+def test_a_deferred_comparison_runs_once_and_a_failure_in_it_is_the_compare_stages(rig: Rig) -> None:
+    """The comparison runs on the session's first question and is kept for the rest of the frame; when it raises
+    (inside the session's step) the frame's error is counted against `compare`, as when it ran up front."""
+    pytest.importorskip("cv2")
+    from swarm_payload.guidance import observe  # noqa: PLC0415
+
+    link = rig.link
+    obs = observe(frame(), [pad(x=900, y=500), pad(x=300, y=200)], CameraModel.from_api(CAMERA),
+                  rig.cfg.reports.subjects)
+    session = SimpleNamespace(reference_ids=lambda: ["trk-1"], reference_subject=lambda: "red",
+                              exclude_box=lambda w: (860.0, 460.0, 940.0, 540.0),
+                              reference_size_px=lambda w: (80.0, 80.0))
+
+    class Ref:
+        def similarity(self, grey: Any, box: Any, expected: Any, **_: Any) -> float:
+            return 0.8
+
+    link._bank = {"trk-1": Ref()}
+    spent: list[float] = []
+    out = link._deferred_compare(obs, session, object(), None, None, spent)  # type: ignore[arg-type]
+    assert out.appearance is not None and spent == []  # nothing compared yet
+    first = out.appearance()
+    assert out.appearance() is first and len(spent) == 1  # once per frame
+    assert [t.similarity for t in first] == [0.8, 0.8]
+    link._stage = "session"
+    out = link._deferred_compare(obs, session, object(), None, None, [])  # type: ignore[arg-type]
+    _raise_once(link, "_compare", RuntimeError("injected"))
+    link._stage = "session"
+    assert out.appearance is not None
+    with pytest.raises(RuntimeError):
+        out.appearance()
+    assert link._stage == "compare"
+
+
+def test_each_picture_under_a_lock_leaves_a_hand_off_line_for_the_detection_log(server: FakeWsServer) -> None:
+    """`gh` lines (detectionlog.py): what became of each picture under a lock and where its time went, so a hold can
+    be told apart afterwards (gimbal gate, stale, sent)."""
+    lines: list[dict[str, Any]] = []
+    rig = Rig(server)
+    rig.link.trace = lines.append
+    rig.run()
+    try:
+        conn = open_stream(server, rig)
+        rig.show(pad())  # no lock, no acquire: nothing traced
+        time.sleep(0.1)
+        assert lines == []
+        lock(conn, rig)
+        rig.show(pad())
+        wait_for(lambda: any(line.get("sent") == "measurement" for line in lines))
+        sent = next(line for line in lines if line.get("sent") == "measurement")
+        assert sent["t"] == "gh" and sent["seq"] == rig.seq and 0 <= sent["age_ms"] < 100
+        assert sent["sent_mono_ns"] >= sent["c"] and sent["handoff_ms"] >= 0 and sent["wait_ms"] >= 0
+        assert {"grey", "motion", "bridge", "observe", "prepare", "session", "send"} <= set(sent["ms"])
+        rig.guard.ok = False
+        rig.show(pad())
+        wait_for(lambda: lines[-1].get("drop") == ["gimbal-unconfirmed"])
+        assert lines[-1]["seq"] == rig.seq and "ms" not in lines[-1]
+        rig.guard.ok = True
+        time.sleep(0.2)  # so that the older picture is still captured after the last one
+        rig.show(pad(), age_ms=150.0)  # the contract fakes' limit is 100 ms
+        wait_for(lambda: lines[-1].get("seq") == rig.seq and "drop" in lines[-1])
+        assert lines[-1]["drop"] == ["stale"] and "sent" not in lines[-1]
+    finally:
+        rig.end()
