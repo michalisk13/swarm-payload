@@ -218,6 +218,8 @@ class App:
         """Every report's ray goes to the detection log, with the gimbal's last read-back, for the audit; with the
         gimbal's attitude stream running also its attitude at the report's capture time (`gimbal_at`, as `g` of a
         picture's line: the SDK's own values), whether or not anything uses it."""
+        if self.guidance is not None:
+            self.guidance.trace = detection_log.raw  # `gh`: each picture's hand-off under a lock or an acquire
         stream = self.gimbal_stream
         if stream is None:
             self.publisher.audit = detection_log.record

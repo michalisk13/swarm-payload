@@ -19,6 +19,16 @@ that variable (tests, benches, the preview) nothing is written. Lines:
   subject, the capture time, the box and its centre in pixels, `angle_x_rad`/`angle_y_rad` (right and down from
   the optical axis, undistorted), the camera pitch stated with it (null: the node's declared tilt applies) and
   the gimbal's last read-back attitude with the configured pitch;
+- `gh` (guidance hand-off, guidance_link.py; one per picture while the target stream has a lock or an acquire in
+  force): `seq` and `c` (capture, ns) of the picture; `sent` (measurement | candidate), `sent_mono_ns` and `age_ms`
+  (capture to send, against the node's max_frame_age) when it was sent; `drop`, the reasons it was not (or a part was
+  not): `gimbal-unconfirmed`, `camera-blind:<why>` and `superseded` (a newer picture took its place before the worker
+  got to it) come from the detector's thread with no timings; `stale`, `rate-limited`, `out-of-order`,
+  `out-of-view`, `socket-busy`, `gimbal-pitch-unknown`, `unmappable`, `frame-error`, `no-camera-model` from the
+  worker. `wait_ms` (detected to taken by the worker), `handoff_ms` (taken to sent) and `ms`, each stage's time
+  (`grey`, `motion` = the camera-motion measure, `bridge`, `observe`, `prepare` = gimbal stamp and ground view,
+  `compare` only when it ran, `session`, `send`, `learn` after the send). About 250 bytes, 6 kB/s at 25 pictures a
+  second, only under a lock or an acquire. TRACE_LINE: it goes through this writer's bounded queue like every line;
 - `status` (every 10 s): the service's status, with wall and monotonic time together to line the clocks up (the wall
   clock is wrong until GPS time arrives).
 

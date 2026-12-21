@@ -1041,3 +1041,35 @@ def test_a_deferred_comparison_runs_once_and_a_failure_in_it_is_the_compare_stag
     with pytest.raises(RuntimeError):
         out.appearance()
     assert link._stage == "compare"
+
+
+def test_each_picture_under_a_lock_leaves_a_hand_off_line_for_the_detection_log(server: FakeWsServer) -> None:
+    """`gh` lines (detectionlog.py): what became of each picture under a lock and where its time went, so a hold can
+    be told apart afterwards (gimbal gate, stale, sent)."""
+    lines: list[dict[str, Any]] = []
+    rig = Rig(server)
+    rig.link.trace = lines.append
+    rig.run()
+    try:
+        conn = open_stream(server, rig)
+        rig.show(pad())  # no lock, no acquire: nothing traced
+        time.sleep(0.1)
+        assert lines == []
+        lock(conn, rig)
+        rig.show(pad())
+        wait_for(lambda: any(line.get("sent") == "measurement" for line in lines))
+        sent = next(line for line in lines if line.get("sent") == "measurement")
+        assert sent["t"] == "gh" and sent["seq"] == rig.seq and 0 <= sent["age_ms"] < 100
+        assert sent["sent_mono_ns"] >= sent["c"] and sent["handoff_ms"] >= 0 and sent["wait_ms"] >= 0
+        assert {"grey", "motion", "bridge", "observe", "prepare", "session", "send"} <= set(sent["ms"])
+        rig.guard.ok = False
+        rig.show(pad())
+        wait_for(lambda: lines[-1].get("drop") == ["gimbal-unconfirmed"])
+        assert lines[-1]["seq"] == rig.seq and "ms" not in lines[-1]
+        rig.guard.ok = True
+        time.sleep(0.2)  # so that the older picture is still captured after the last one
+        rig.show(pad(), age_ms=150.0)  # the contract fakes' limit is 100 ms
+        wait_for(lambda: lines[-1].get("seq") == rig.seq and "drop" in lines[-1])
+        assert lines[-1]["drop"] == ["stale"] and "sent" not in lines[-1]
+    finally:
+        rig.end()

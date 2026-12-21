@@ -151,6 +151,12 @@ class GuidanceLink:
     """`show` is the detector tap's callback (videofeed.DetectorTap), `step` the app's worker loop; `close` runs
     on the worker's thread, `status` on the supervisor's."""
 
+    # Set by the app with the detection log (DetectionLog.raw, never blocks): one `gh` line per picture while a lock or
+    # an acquire is in force, what became of it and where its time went (detectionlog.py). None: nothing traced.
+    trace: Callable[[dict[str, Any]], None] | None
+    _tracing: bool
+    _traced: dict[str, Any] | None
+
     def __init__(self, cfg: Config, tokens: TokenSource, context: NodeContext, health: Health, metrics: Metrics,
                  now_ns: Callable[[], int], guard: GimbalGuard | None = None, *,
                  connect: Connect = WsConnection.open, hello: Hello | None = None, propose: bool = False) -> None:
@@ -224,9 +230,23 @@ class GuidanceLink:
         # Set by the app with gimbal.attitude_stream in use (gimbal_stream.AttitudeStream.camera_attitude): the
         # gimbal's attitude at a capture, None when no sample is near it. None here: never stated.
         self.camera_attitude: Callable[[int], CameraAttitude | None] | None = None
+        # Set by the app with the detection log (DetectionLog.raw, never blocks): one `gh` line per picture while a
+        # lock or an acquire is in force, what became of it and where its time went. None: nothing traced.
+        # `_tracing`: a lock or an acquire is in force (worker writes, detector thread reads); `_traced`: the line of
+        # the frame being worked on (worker thread).
+        self.trace, self._tracing, self._traced = None, False, None
 
     def _count(self, name: str) -> None:
         self.health.count(f"guidance:{name}")
+        traced = self._traced
+        if traced is not None and name.startswith(("dropped:", "candidate-withheld:")):
+            traced.setdefault("drop", []).append(name.split(":", 1)[1])
+
+    def _trace_dropped(self, frame: Frame, why: str) -> None:
+        """On the detector's thread: a picture that never reached the worker (TRACE_LINE in detectionlog.py)."""
+        if self.trace is not None and self._tracing:
+            self.trace({"t": "gh", "mono_ns": self.now_ns(), "seq": frame.seq, "c": frame.capture_mono_ns,
+                        "drop": [why]})
 
     def _note(self, event: str, fields: dict[str, Any]) -> None:
         if self._notes.take():
@@ -246,15 +266,18 @@ class GuidanceLink:
             # node then sees silence (the contract's "the stream died": holds at stale_after, releases with
             # stale-stream), never `visible: false` ("looked and saw nothing"). The track coasts meanwhile.
             self._count(f"dropped:camera-blind:{blind}")
+            self._trace_dropped(frame, f"camera-blind:{blind}")
             return
         if self.guard is not None and not self.guard.confirmed_at(frame.capture_mono_ns):
             self._count("dropped:gimbal-unconfirmed")  # its angles are not those of the mount the node applies
+            self._trace_dropped(frame, "gimbal-unconfirmed")
             return
         kept = reported(self.cfg, frame, detections)
         with self._lock:
-            superseded, self._slot = self._slot is not None, (frame, kept, done_ns)
-        if superseded:
+            old, self._slot = self._slot, (frame, kept, done_ns)
+        if old is not None:
             self._count("dropped:superseded")
+            self._trace_dropped(old[0], "superseded")
         with contextlib.suppress(OSError):  # already awake (the pipe is full), or closing
             self._wake_w.send(b"\0")
 
@@ -367,6 +390,10 @@ class GuidanceLink:
         """One frame's work, owned here: whatever it raises costs this frame and no more. The connection's own ends
         (SessionEnd, WsClosed, WsError) are not a frame's fault and go on to `step`."""
         self._stage = "start"
+        self._tracing = self.trace is not None and (session.lock is not None or session.acquire is not None)
+        if self._tracing:
+            self._traced = {"t": "gh", "mono_ns": self.now_ns(), "seq": frame.seq, "c": frame.capture_mono_ns,
+                            "ms": {}}
         try:
             self._frame(conn, session, frame, kept, done_ns)
         except (SessionEnd, WsClosed, WsError):
@@ -374,6 +401,10 @@ class GuidanceLink:
         except Exception as error:  # the per-frame code is OpenCV, numpy and arithmetic on what a camera sent
             self._frame_failed(session, frame, error)
             return
+        finally:
+            traced, self._traced = self._traced, None
+            if traced is not None and self.trace is not None:
+                self.trace(traced)
         if self._frame_errors and self.health.has(FRAME_ERROR):
             self._clean_frames += 1
             if self._clean_frames >= FIT_WINDOW:  # the window the camera's fit is judged over (guidance.py)
@@ -412,7 +443,7 @@ class GuidanceLink:
             self._count("dropped:no-camera-model")
             return
         began = lap = time.perf_counter()
-        self.metrics.observe("guidance_wait_ms", (self.now_ns() - done_ns) / MS)  # detected -> taken by this worker
+        self._waited((self.now_ns() - done_ns) / MS)
         self._stage = "grey"
         grey, bridged = self._grey(frame), None
         lap = self._lap(lap, "grey")
@@ -454,6 +485,8 @@ class GuidanceLink:
         sent = self._send(conn, messages)
         lap = self._lap(lap, "send")
         self.metrics.observe("guidance_handoff_ms", (lap - began) * 1000.0)
+        if self._traced is not None:
+            self._traced["handoff_ms"] = round((lap - began) * 1000.0, 1)
         # From here the frame is through: what it had to say was sent. The template's update waits for the send.
         self._stage = "learn"
         if grey is not None:
@@ -463,11 +496,19 @@ class GuidanceLink:
             self.metrics.observe("guidance_detected_to_sent_ms", (now - done_ns) / MS)
             self.metrics.observe("guidance_capture_to_sent_ms", (now - obs.capture_mono_ns) / MS)
 
+    def _waited(self, ms: float) -> None:
+        """Detected to taken by this worker."""
+        self.metrics.observe("guidance_wait_ms", ms)
+        if self._traced is not None:
+            self._traced["wait_ms"] = round(ms, 1)
+
     def _compared(self, obs: Observation, spent: list[float]) -> float:
         """After the session's step: the comparison's time (ms, 0 when it did not run), which ran inside that step and
         is timed as its own stage, not the session's."""
         if spent:
             self.metrics.observe("guidance_stage_compare_ms", spent[0])
+            if self._traced is not None:
+                self._traced["ms"]["compare"] = round(spent[0], 1)
             return spent[0]
         if obs.appearance is not None:
             self._count("appearance-unneeded")  # nothing ambiguous in this frame: no comparison was spent
@@ -498,7 +539,10 @@ class GuidanceLink:
     def _lap(self, since: float, stage: str, minus_ms: float = 0.0) -> float:
         """The time since `since` into stage's histogram (one of STAGES); returns now (perf_counter, monotonic)."""
         now = time.perf_counter()
-        self.metrics.observe(f"guidance_stage_{stage}_ms", (now - since) * 1000.0 - minus_ms)
+        ms = (now - since) * 1000.0 - minus_ms
+        self.metrics.observe(f"guidance_stage_{stage}_ms", ms)
+        if self._traced is not None:
+            self._traced["ms"][stage] = round(ms, 1)
         return now
 
     def _deferred_compare(self, obs: Observation, session: Session, grey: Any, bridged: Detection | None, bgr: Any,
@@ -737,6 +781,11 @@ class GuidanceLink:
             conn.send_text(text)
             self._count(f"sent:{kind}")
             sent = True
+            traced = self._traced
+            if traced is not None and kind in ("measurement", "candidate"):
+                at = self.now_ns()
+                traced.update(sent=kind, sent_mono_ns=at,
+                              age_ms=round((at - message["captured_at"]["mono_ns"]) / MS, 1))
         return sent
 
     # ---- ends and failures -------------------------------------------------------------------------

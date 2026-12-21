@@ -1554,6 +1554,9 @@ mission subject (the values of `reports.subjects`), which is what the node asks 
   it), `session`, `send`, and `learn` (the template's update, after the send). A measurement or candidate sent with
   less than `guidance.frame_age_warn_ms` (20) left before the node's `max_frame_age` is counted
   `guidance:sent-near-age-limit`: the frames a few more milliseconds would have cost. The limit is unchanged.
+  Per picture, while a lock or an acquire is in force, the detection log has a `gh` line: sent (with its age at
+  send) or the reason it was dropped (`gimbal-unconfirmed`, `stale`, ...), and the same stage times
+  (detectionlog.py's docstring lists the fields).
 - **Limits** (frame age, capture sigma, rates) are taken from the node's `welcome`, with `task_limits.target_servo`
   over the general ones if the node sends it (proposed for stream 1.2, not released). When the camera does not
   meet them, readiness carries `guidance:frame-age`, `guidance:capture-sigma` or `guidance:low-rate` with the
