@@ -182,6 +182,7 @@ class DetectorStage:
         self.recovery = recovery
         self.open_failures = 0
         self.note = ""
+        self._open_error = ""  # the last failed open's error, for the readiness detail
         self._polled_ns: int | None = None
         # Reset only by a successful detect: a backend that opens but fails deterministically on every
         # frame is reopened after 1, 2, 4 ... 30 s, never every failure_streak frames (a reopen storm).
@@ -246,24 +247,35 @@ class DetectorStage:
 
     def _open_failed(self, error: Exception) -> None:
         self.open_failures += 1
+        self._open_error = f"{type(error).__name__}: {error}"
         self.health.count("detector-open-failed")
-        self.health.degrade("detector", f"open: {type(error).__name__}: {error}")
+        self._degrade_open()
         wait = self.retry.failed()
         log(LOG, logging.ERROR, "detector-open-failed", detector=self.detector.name, error=str(error),
             retry_in_s=wait, open_failures=self.open_failures)
-        if self.recovery is not None and self.open_failures >= self.cfg.detector.recovery.after_open_failures:
-            self.recovery.request(self.open_failures, f"{type(error).__name__}: {error}")
+        if (self.recovery is not None and self.open_failures >= self.cfg.detector.recovery.after_open_failures
+                and self.recovery.wants(error)):
+            self.recovery.request(self.open_failures, self._open_error)
             self._polled_ns = None  # show the helper's answer at the next step
+
+    def _degrade_open(self) -> None:
+        if self.recovery is not None and self.recovery.settled:
+            # The helper opened the device itself after our request: not an accelerator fault to wait on.
+            self.health.degrade("detector", f"detector open failing; accelerator healthy: {self._open_error}")
+        else:
+            self.health.degrade("detector", f"open: {self._open_error}")
 
     def _watch_recovery(self) -> None:
         """While the detector is closed after failed opens: show the helper's state, and open again at once
-        when the helper says the device opens (instead of waiting out a backoff of up to 30 s)."""
+        when the helper reloaded the device since our request (instead of waiting out a backoff of up to 30 s).
+        A device that opens for the helper without a reload is not waited on (accelerator.RecoveryClient)."""
         assert self.recovery is not None
         now = self.now_ns()
         if self._polled_ns is not None and now - self._polled_ns < RECOVERY_POLL_S * NS:
             return
         self._polled_ns = now
         state = self.recovery.state()
+        answer = self.recovery.answer(state)  # clears the request once answered
         requested = self.recovery.requested_mono is not None
         shown = accelerator.reasons(state, requested)
         for code in ACCELERATOR_REASONS:
@@ -272,9 +284,12 @@ class DetectorStage:
             else:
                 self.health.recover(code)
         self.note = accelerator.video_note(state, requested)
-        if self.recovery.answered(state) and self.retry.remaining_s() > 0:
+        if answer == accelerator.REOPEN and self.retry.remaining_s() > 0:
             log(LOG, logging.INFO, "detector-reopen-after-recovery", accelerator=state.state if state else None)
             self.retry.reset()
+        elif answer == accelerator.SETTLED:
+            # The backoff stays: an open that fails while the device opens for the helper will fail again.
+            self._degrade_open()
 
     def _opened(self) -> None:
         if self.open_failures and self.recovery is not None:
@@ -283,7 +298,7 @@ class DetectorStage:
         self.open_failures = 0
         self.note = ""
         if self.recovery is not None:
-            self.recovery.requested_mono = None
+            self.recovery.reset()
         for code in ACCELERATOR_REASONS:
             self.health.recover(code)
 

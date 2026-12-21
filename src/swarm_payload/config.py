@@ -214,7 +214,8 @@ class RecoveryConfig:
     `after_open_failures` failed opens in a row; the root helper (swarm-payload-accelerator.service) reloads
     the Hailo driver and re-enumerates the device on the PCIe bus, at most `max_attempts` times per boot, the
     n-th retry no sooner than backoff_s * 2^(n-1) (capped at backoff_max_s) after the one before. The helper
-    reads these values from the same file; the app reads only `enabled` and `after_open_failures`.
+    reads these values from the same file; the app reads only `enabled` and `after_open_failures`. A driver held
+    by another process is never reloaded; held through `max_busy` looks in a row, the helper says `failed`.
 
     Where the defaults come from (drone 1, 2026-12-21): every reopen failed once the device was lost (19 of
     19 and 8 of 8 in the two boots), so waiting longer buys nothing; 3 failures are the app's opens at 0, 1
@@ -231,6 +232,13 @@ class RecoveryConfig:
     backoff_max_s: float = 300.0
     step_timeout_s: float = 20.0  # one modprobe; a step still running then is taken as hung in the kernel
     device_wait_s: float = 10.0  # for /dev/hailo0 after the driver is loaded again
+    # Looks in a row that find the driver held before the helper says `failed` (a reboot). Each look is one
+    # app request, and the app asks at each failed open, its opens 1 s apart doubling to 30 s: from the 3rd
+    # failed open the looks come 4, 8, 16 and 30 s apart, so 5 looks are a holder that stayed at least 58 s,
+    # twice the helper's first reload backoff (backoff_s 30 s) and twice the app's reopen cap (30 s). A
+    # passing holder (hailortcli, the doctor's check) holds for seconds (assumed, not measured); a smaller
+    # value would fail on one, a larger one only delays the operator's reboot while the drone is blind.
+    max_busy: int = 5
 
 
 @dataclass(frozen=True)
@@ -876,6 +884,7 @@ def _recovery(s: _Section) -> RecoveryConfig:
         float(s.num("backoff_max_s", d.backoff_max_s, 1.0, 86400.0)),
         float(s.num("step_timeout_s", d.step_timeout_s, 1.0, 120.0)),
         float(s.num("device_wait_s", d.device_wait_s, 0.5, 120.0)),
+        s.num("max_busy", d.max_busy, 1, 100, integer=True),
     )
     s.done()
     if out.backoff_max_s < out.backoff_s:

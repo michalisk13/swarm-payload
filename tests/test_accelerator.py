@@ -57,6 +57,7 @@ class FakeMachine:
         self.major_after_reload = 510
         self.present = True
         self.appears_on_wait = False
+        self.holder_list: list[str] | None = []
 
     def probe(self) -> str | None:
         self.actions.append("probe")
@@ -66,6 +67,9 @@ class FakeMachine:
 
     def holders(self) -> int | None:
         return self.holders_n
+
+    def holder_names(self) -> list[str] | None:
+        return self.holder_list
 
     def device_number(self) -> int | None:
         return os.makedev(self.major, 0) if self.present else None
@@ -432,7 +436,7 @@ def test_the_recovery_settings_are_validated() -> None:
     custom = make_config(detector={"recovery": {"after_open_failures": 5, "max_attempts": 2, "backoff_s": 10}})
     assert custom.detector.recovery.after_open_failures == 5 and custom.detector.recovery.backoff_s == 10.0
     for bad in ({"max_attempts": 0}, {"after_open_failures": 0}, {"backoff_s": 60, "backoff_max_s": 30},
-                {"reboot": True}):
+                {"max_busy": 0}, {"reboot": True}):
         with pytest.raises(ConfigError):
             make_config(detector={"recovery": bad})
 
@@ -457,3 +461,244 @@ def test_only_the_real_accelerator_gets_a_recovery_client() -> None:
     assert recovery_client(make_config(), health) is None  # the mock detector
     assert isinstance(recovery_client(make_config(detector=hailo), health), RecoveryClient)
     assert recovery_client(make_config(detector={**hailo, "recovery": {"enabled": False}}), health) is None
+
+
+# --- a long failure streak, the app and the helper together (review of release/2026-12-22) ----------------
+#
+# The path unit is replaced by a direct call: every request the app writes runs the helper at once, on the same
+# clock. That is the worst case for the request rate (the real unit adds a start-up delay), so the counts below
+# are upper bounds for the same streak. The helper's unit allows StartLimitBurst=30 starts per 300 s
+# (deploy/swarm-payload-accelerator.service); past that systemd refuses to start it for the rest of the boot.
+START_LIMIT_BURST, START_LIMIT_INTERVAL_S = 30, 300.0
+
+
+class OpenFails(MockDetector):
+    """A detector whose open raises `error` while `failing()` says so; every open's time is kept."""
+
+    def __init__(self, error: Exception, failing: object, clock: FakeClock) -> None:
+        super().__init__(make_config().detector, lambda f: [])
+        self.error, self.failing, self.clock = error, failing, clock
+        self.opens: list[float] = []
+
+    def open(self) -> None:
+        self.opens.append(self.clock.seconds())
+        if self.failing():  # type: ignore[operator]
+            raise self.error
+        super().open()
+
+
+class Streak:
+    """The detector stage, its recovery client and the helper on a fake machine, one clock for all."""
+
+    def __init__(self, tmp_path: Path, error: Exception, machine: FakeMachine,
+                 failing: object = None) -> None:
+        self.clock, self.machine = FakeClock(), machine
+        self.cfg = make_config(detector={"backend": "mock", "recovery": {"after_open_failures": 3}})
+        self.health = Health(self.clock.seconds)
+        self.state_path = tmp_path / "state.json"
+        self.client = RecoveryClient(self.cfg.detector.recovery, self.health.count, tmp_path / "req", self.state_path,
+                                     self.clock.seconds)
+        self.det = OpenFails(error, failing or (lambda: True), self.clock)
+        self.st = DetectorStage(self.det, self.cfg, FrameQueue(4), None, self.health,  # type: ignore[arg-type]
+                                threading.Event(), self.clock, recovery=self.client)
+        self.st.stop.wait = self._wait  # type: ignore[method-assign]
+        self.helper_runs: list[float] = []
+        asked = self.client.request
+
+        def request(open_failures: int, error: str) -> bool:
+            written = asked(open_failures, error)
+            if written:  # the path unit starts the helper
+                self.helper_runs.append(self.clock.seconds())
+                if len(self.helper_runs) > 200:  # far past any bound below: stop a request loop early
+                    raise AssertionError(f"request loop: {self.worst_window()} helper starts in "
+                                         f"{START_LIMIT_INTERVAL_S:g} s")
+                Recoverer(self.cfg.detector.recovery, machine, self.state_path, self.clock.seconds).run()
+            return written
+
+        self.client.request = request  # type: ignore[method-assign]
+
+    def _wait(self, timeout: float | None = None) -> bool:
+        self.clock.advance(timeout or 0)
+        return False
+
+    def run_for(self, seconds: float) -> None:
+        end = self.clock.seconds() + seconds
+        while self.clock.seconds() < end and not self.st.is_open:
+            before = self.clock.ns
+            self.st.step()
+            if self.clock.ns == before:
+                self.clock.advance(0.01)  # an open that failed at once: the next step waits its backoff
+
+    def worst_window(self) -> int:
+        """The most helper starts within any START_LIMIT_INTERVAL_S."""
+        runs = self.helper_runs
+        return max((sum(1 for t in runs if s <= t < s + START_LIMIT_INTERVAL_S) for s in runs), default=0)
+
+    def gaps(self) -> list[float]:
+        return [round(b - a, 2) for a, b in zip(self.det.opens, self.det.opens[1:], strict=False)]
+
+
+def test_a_bad_model_file_never_asks_for_a_reload_and_keeps_its_backoff(tmp_path: Path) -> None:
+    """A model that cannot load is not the accelerator's fault: no request, no helper, the 30 s reopen cap."""
+    from swarm_payload.hailo import ModelFileError  # noqa: PLC0415
+
+    run = Streak(tmp_path, ModelFileError("/opt/m/best.hef has sha256 ab12, not the pinned cd34"),
+                 FakeMachine(lost=False))
+    run.run_for(3600.0)
+    assert run.helper_runs == [] and not (tmp_path / "req").exists()
+    assert run.health.counters["accelerator:requested"] == 0
+    assert run.gaps()[-5:] == [30.0] * 5 and len(run.det.opens) < 130  # 1, 2, 4 ... 30 s: never a storm
+    reasons = run.health.snapshot()["reasons"]
+    assert "ModelFileError" in reasons["detector"] and "pinned" in reasons["detector"]
+    assert "accelerator:recovering" not in reasons and "accelerator:failed" not in reasons
+    assert run.st.note == ""
+
+
+def test_an_open_failure_the_helper_finds_healthy_asks_once_and_says_so(tmp_path: Path) -> None:
+    """The reviewer's loop: an open that fails for a reason the helper cannot see (HailoRT, the unit's
+    DeviceAllow=) while /dev/hailo0 opens for root. One request per streak, the backoff kept, a clear reason."""
+    error = RuntimeError("HailoRTException: Failure in hailort driver ioctl (EPERM)")
+    run = Streak(tmp_path, error, FakeMachine(lost=False))
+    run.run_for(3600.0)
+    assert len(run.helper_runs) == 1 and run.health.counters["accelerator:requested"] == 1
+    assert run.worst_window() <= START_LIMIT_BURST
+    assert run.gaps()[-5:] == [30.0] * 5 and len(run.det.opens) < 130
+    assert min(run.gaps()[3:]) >= 4.0  # no reopen at once on a `healthy` answer
+    reasons = run.health.snapshot()["reasons"]
+    assert reasons["detector"].startswith("detector open failing; accelerator healthy: ")
+    assert "EPERM" in reasons["detector"]
+    assert "accelerator:recovering" not in reasons and "accelerator:failed" not in reasons
+    assert run.st.note == ""
+
+
+def test_the_real_fault_still_asks_at_the_third_failed_open_and_reopens_at_once_when_recovered(
+        tmp_path: Path) -> None:
+    """r000288 (drone 1, 2026-12-21): ENXIO at every open until the driver is reloaded."""
+    machine = FakeMachine(lost=True, comes_back=True)
+    run = Streak(tmp_path, RuntimeError("HailoRTDriverOperationFailedException: Failure in hailort driver ioctl"),
+                 machine, failing=lambda: machine.lost)
+    run.run_for(60.0)
+    assert run.st.is_open and len(run.det.opens) == 4
+    assert run.helper_runs == [pytest.approx(run.det.opens[2])]  # at the 3rd failed open
+    assert run.det.opens[3] - run.det.opens[2] <= accelerator_poll_s() + 0.05  # not after the 4 s backoff
+    assert read_state(run.state_path).state == RECOVERED  # type: ignore[union-attr]
+
+
+def test_a_device_that_never_comes_back_stays_under_the_start_limit_and_ends_failed(tmp_path: Path) -> None:
+    machine = FakeMachine(lost=True, comes_back=False)
+    run = Streak(tmp_path, RuntimeError("HailoRTDriverOperationFailedException: Failure in hailort driver ioctl"),
+                 machine)
+    run.run_for(3600.0)
+    assert run.worst_window() <= START_LIMIT_BURST
+    assert machine.actions.count("unload") == 3  # the bound: 3 reloads per boot
+    assert run.health.has("accelerator:failed") and run.st.note == "AI ACCEL FAILED - REBOOT ON GROUND"
+    assert run.gaps()[-5:] == [30.0] * 5
+    # Reloads at the 3rd failed open, then after 30 and 60 s (WAITING in between); nothing asked once `failed`.
+    assert run.helper_runs[-1] - run.helper_runs[0] < 300 and len(run.helper_runs) < 15
+
+
+def test_a_recovered_answer_without_a_new_reload_is_not_a_reason_to_reopen_at_once(tmp_path: Path) -> None:
+    """The helper keeps saying `recovered` after one reload worked. An open that fails later for another reason
+    must not read that as a fresh reload (which would loop like `healthy` did)."""
+    write_state(tmp_path / "state.json", RecoveryState(RECOVERED, 1, 3, "reloaded at attempt 1", 10.0))
+    run = Streak(tmp_path, RuntimeError("HailoRTException: something else"), FakeMachine(lost=False))
+    run.run_for(600.0)
+    assert len(run.helper_runs) == 1 and min(run.gaps()[3:]) >= 4.0
+    assert run.health.snapshot()["reasons"]["detector"].startswith("detector open failing; accelerator healthy")
+
+
+def test_a_new_streak_asks_again(tmp_path: Path) -> None:
+    """Settling on `healthy` lasts for one streak of failed opens only: after an open works, a new fault asks."""
+    machine = FakeMachine(lost=False)
+    broken = [True]
+    run = Streak(tmp_path, RuntimeError("HailoRTException: x"), machine, failing=lambda: broken[0])
+    run.run_for(120.0)
+    assert len(run.helper_runs) == 1
+    broken[0] = False
+    run.run_for(60.0)
+    assert run.st.is_open and not run.health.has("accelerator:recovering")
+    run.st.close()
+    broken[0] = True
+    run.st.retry.failed()
+    run.run_for(120.0)
+    assert len(run.helper_runs) == 2
+
+
+def accelerator_poll_s() -> float:
+    from swarm_payload.pipeline import RECOVERY_POLL_S  # noqa: PLC0415
+
+    return RECOVERY_POLL_S
+
+
+# --- a driver held for good (BUSY never escalated before) --------------------------------------------------
+
+
+def test_a_driver_held_through_max_busy_looks_ends_failed_and_names_the_holder(tmp_path: Path) -> None:
+    machine, clock = FakeMachine(holders=1), Seconds()
+    machine.holder_list = ["4242 (hailortcli)"]
+    limit = RecoveryConfig().max_busy
+    for n in range(1, limit):
+        state = helper(tmp_path, machine, clock).run()
+        assert state.state == "busy" and state.busy == n and "4242 (hailortcli)" in state.detail
+        clock.t += 10.0
+    state = helper(tmp_path, machine, clock).run()
+    assert state.state == FAILED and "4242 (hailortcli)" in state.detail and accelerator.REBOOT_ADVICE in state.detail
+    assert "unload" not in machine.actions and state.attempts == 0  # still never pulled from under it
+
+
+def test_a_busy_spell_that_ends_starts_the_count_again(tmp_path: Path) -> None:
+    machine, clock = FakeMachine(holders=1), Seconds()
+    for _ in range(RecoveryConfig().max_busy - 1):
+        helper(tmp_path, machine, clock).run()
+    machine.holders_n = 0
+    machine.lost = False
+    assert helper(tmp_path, machine, clock).run().state == "healthy"
+    machine.holders_n, machine.lost = 1, True
+    state = helper(tmp_path, machine, clock).run()
+    assert state.state == "busy" and state.busy == 1
+
+
+def test_an_unknown_holder_is_said_to_be_unknown(tmp_path: Path) -> None:
+    machine, clock = FakeMachine(holders=1), Seconds()
+    machine.holder_list = None
+    state = helper(tmp_path, machine, clock, max_busy=1).run()
+    assert state.state == FAILED and "holder unknown" in state.detail
+
+
+def test_a_version_1_state_without_the_busy_count_still_parses() -> None:
+    raw = json.dumps({"version": 1, "state": "busy", "attempts": 0, "max_attempts": 3, "detail": "x",
+                      "updated_mono": 1.0, "next_attempt_mono": None}).encode()
+    assert RecoveryState.parse(raw).busy == 0
+
+
+def test_linux_system_names_the_processes_holding_the_device(tmp_path: Path) -> None:
+    fd = tmp_path / "proc/4242/fd"
+    fd.mkdir(parents=True)
+    (fd / "7").symlink_to("/dev/hailo0")
+    (fd / "8").symlink_to("/dev/null")
+    (tmp_path / "proc/4242/comm").write_text("python3\n")
+    other = tmp_path / "proc/77/fd"
+    other.mkdir(parents=True)
+    (other / "1").symlink_to("/dev/null")
+    (tmp_path / "proc/self").mkdir()
+    system = accelerator.LinuxSystem(tmp_path)
+    assert system.holder_names() == ["4242 (python3)"]
+    other.chmod(0)  # another user's process, as the helper sees it without CAP_SYS_PTRACE
+    try:
+        if not os.access(other, os.R_OK):  # not when the tests run as root
+            assert system.holder_names() == ["4242 (python3)"]
+            (fd / "7").unlink()
+            assert system.holder_names() is None  # nothing found, and one process could not be read
+    finally:
+        other.chmod(0o755)
+
+
+def test_which_open_errors_may_ask_for_a_reload() -> None:
+    from swarm_payload.hailo import ModelFileError  # noqa: PLC0415
+
+    assert accelerator.device_suspect(RuntimeError("HailoRTDriverOperationFailedException: driver ioctl"))
+    assert accelerator.device_suspect(OSError(6, "No such device or address", "/dev/hailo0"))
+    assert accelerator.device_suspect(FileNotFoundError(2, "No such file or directory", "/dev/hailo0"))
+    assert not accelerator.device_suspect(FileNotFoundError("HEF not found: /opt/m/best.hef"))
+    assert not accelerator.device_suspect(ModelFileError("the HEF has 3 classes but the labels are 4"))
+    assert not accelerator.device_suspect(ImportError("No module named 'hailo_platform'"))

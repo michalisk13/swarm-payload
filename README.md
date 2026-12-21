@@ -601,14 +601,23 @@ whole flight. Power was fine (`get_throttled` 0x0).
 **What runs now.** The app stays unprivileged; a small root helper does the reload:
 
 1. The detector stage counts failed opens in a row. From `detector.recovery.after_open_failures` (3: the opens at
-   0, 1 and 3 s) it rewrites `/run/swarm-payload/accelerator-recover.request` (its own runtime directory).
-   It has no handle on the device while its open fails.
+   0, 1 and 3 s) it rewrites `/run/swarm-payload/accelerator-recover.request` (its own runtime directory), at
+   each failed open (spaced by its backoff, 1 s doubling to 30 s) until the helper answers. It has no handle on
+   the device while its open fails. It never asks for a failure that is not the device's: a model file that does
+   not load (`ModelFileError` and other configuration `ValueError`s), a HEF that is not there, a HailoRT that is
+   not installed; these stay `detector` "open: ..." with the normal backoff. Every other error asks (HailoRT's
+   own exceptions too: the real fault came as `HailoRTDriverOperationFailedException` "Failure in hailort driver
+   ioctl", ENXIO underneath).
 2. `swarm-payload-accelerator.path` sees the file change and starts `swarm-payload-accelerator.service`, a
    oneshot (`python -m swarm_payload.accelerator`), which also runs **at every boot before the app** (the boot
    check). The helper never reads the request: it opens and closes `/dev/hailo0` itself, and
    - when that works, does nothing (`healthy`, or `recovered` after a reload);
    - when the driver is held by anyone (`/sys/module/hailo_pci/refcnt` not 0), does nothing (`busy`): a driver is
-     never pulled from under a process;
+     never pulled from under a process. The detail names the holders (`pid (command)`) when the helper can read
+     them; its unit keeps only `CAP_SYS_MODULE`, so another user's process (the payload's, for one) shows as
+     "holder unknown". Held through `max_busy` (5) looks in a row: `failed` with the reboot advice. Each look is
+     one app request, 4, 8, 16 and 30 s apart, so 5 looks are a holder that stayed at least 58 s (a passing
+     `hailortcli` holds for seconds: assumed, not measured);
    - else, at most `max_attempts` (3) times per boot, spaced by `backoff_s` (30 s) doubling to `backoff_max_s`:
      `modprobe -r hailo_pci`, PCIe remove of every device of vendor 0x1e60, rescan of the PCIe port above it (only
      that port's buses: never domain 0002 with the RP1's Ethernet, USB and cameras; the whole bus only when the
@@ -619,12 +628,22 @@ whole flight. Power was fine (`get_throttled` 0x0).
    - If the reload gave `/dev/hailo0` a new device number, it restarts the payload (its unit allows the device by
      the number it had at start).
 3. The helper writes `/run/swarm-payload-accelerator/state.json` (`state`, `attempts`, `max_attempts`, `detail`,
-   monotonic times). While its own open fails, the app reads it each second: readiness `accelerator:recovering`
-   or `accelerator:failed` with the detail, the video header `AI ACCEL RECOVERING 1/3` or `AI ACCEL FAILED -
-   REBOOT ON GROUND` beside `NO DETECTOR`, and when the helper reports the device back the app opens it at once
-   instead of waiting out its backoff. Log events: the app's `accelerator-recovery-requested`,
+   monotonic times, `busy`). While its own open fails, the app reads it each second: readiness
+   `accelerator:recovering` or `accelerator:failed` with the detail, the video header `AI ACCEL RECOVERING 1/3` or
+   `AI ACCEL FAILED - REBOOT ON GROUND` beside `NO DETECTOR`. What the app does with the helper's answer to its
+   request:
+   - `recovered` from a reload made since the request: it opens at once instead of waiting out its backoff;
+   - `healthy` (or `recovered` repeating an earlier reload): the device opens for the helper, so the app's open
+     fails for another reason (a HailoRT or sandbox refusal, say). It stops asking until an open works again,
+     keeps its backoff, and readiness says `detector` "detector open failing; accelerator healthy: <error>"
+     (counter `accelerator:healthy-open-failing`). Before 2026-12-22 that answer reopened at once and asked again,
+     a loop every 1-3 s that started the root helper each time until systemd's start limit (30 per 300 s)
+     refused it for the rest of the boot;
+   - `waiting`, `busy`, `recovering`: the request stands and the next failed open asks again (at most every 30 s).
+   Log events: the app's `accelerator-recovery-requested`, `accelerator-healthy-open-failing`,
    `detector-reopen-after-recovery`, `detector-opened-after-failures`; the helper's `accelerator-healthy`,
-   `accelerator-lost`, `accelerator-busy`, `accelerator-recovery-start`, `accelerator-pci-removed`,
+   `accelerator-lost`, `accelerator-busy`, `accelerator-busy-exhausted`, `accelerator-recovery-start`,
+   `accelerator-pci-removed`,
    `accelerator-recovered`, `accelerator-recovery-failed`, `accelerator-recovery-waiting`,
    `accelerator-recovery-hung`, `accelerator-recovery-exhausted` (`journalctl -u swarm-payload-accelerator`).
 4. `sudo deploy/install.sh status` (the doctor's `accel` line) shows the last state.
@@ -646,7 +665,12 @@ while armed, the device-number change. On the bench (props off, the app running)
 0001:01:00.0 > /sys/bus/pci/drivers/hailo/unbind'` takes the device from the driver; the app's opens then fail
 and after three of them the helper should log `accelerator-recovery-start` and `accelerator-recovered`, and the
 app `detector-opened-after-failures`. (Check the driver's directory name with `ls /sys/bus/pci/drivers/` first; an
-unbind is not the D3hot fault, only a way to make the open fail.)
+unbind is not the D3hot fault, only a way to make the open fail.) Expected timing, from the code, not measured: the
+detector's failure streak closes it, its opens fail about 1, 3 and 7 s later and the third asks; the helper waits
+up to `device_wait_s` (10 s) for `/dev/hailo0`, then reloads; the app opens within a second of `recovered`. Pass:
+`detector-opened-after-failures` within 30 s of the unbind, one `accelerator-recovery-start` (attempt 1) and no
+further helper run in the next 5 minutes, `state.json` `recovered` with `attempts` 1, and no `detector` or
+`accelerator:*` reason left in the readiness.
 
 **Prevention, not on by default.** `deploy/host-setup.sh` reports the driver's power mode, and `sudo
 deploy/host-setup.sh --apply --hailo-always-on` writes `options hailo_pci no_power_mode=Y` (Hailo's own

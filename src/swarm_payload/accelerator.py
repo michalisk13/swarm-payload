@@ -12,6 +12,13 @@ The split keeps the app unprivileged (AGENTS.md: the service runs with only the 
   `detector.recovery.after_open_failures` on it touches the request file in its own runtime directory, and it
   shows the helper's state as readiness reasons (`accelerator:recovering`, `accelerator:failed`) and on the
   video. It holds no handle on the device while its open fails, so the driver can be unloaded under it.
+  It asks only for an open that could be the device's fault (`device_suspect`: not a model file, a missing
+  HEF or a missing library), and once per streak of failed opens the helper may answer that the device opens
+  for it (`healthy`): the app then stops asking until an open works again and says "detector open failing;
+  accelerator healthy". It opens again at once only on `recovered` from a reload made after its request.
+  Without these rules a fault the helper cannot fix (a bad model, a HailoRT or sandbox refusal) became a loop:
+  ask, `healthy`, reopen at once, fail, ask, every 1-3 s, a root helper started each time until systemd's
+  start limit (30 per 300 s) switched recovery off for the rest of the boot (review of 2026-12-22).
 - **The helper** (`python -m swarm_payload.accelerator`, run as root by swarm-payload-accelerator.service:
   at boot before the app, and whenever swarm-payload-accelerator.path sees the request file modified)
   opens and closes /dev/hailo0 itself. When that works it does nothing more. When it fails and nothing
@@ -59,6 +66,7 @@ PAYLOAD_UNIT = "swarm-payload.service"
 MAX_STATE_BYTES = 4096
 MAX_REQUEST_BYTES = 512
 MAX_DETAIL_CHARS = 240
+MAX_HOLDERS = 4  # processes named in a `busy` or `failed` detail
 
 HEALTHY, RECOVERING, RECOVERED, WAITING, BUSY, FAILED, DISABLED = (
     "healthy", "recovering", "recovered", "waiting", "busy", "failed", "disabled")
@@ -76,6 +84,7 @@ class RecoveryState:
     detail: str
     updated_mono: float
     next_attempt_mono: float | None = None  # WAITING: no reload before this instant
+    busy: int = 0  # BUSY: the looks in a row that found the driver held (absent in older files: 0)
 
     def to_json(self) -> bytes:
         return json.dumps({"version": STATE_VERSION, **asdict(self)}, sort_keys=True).encode()
@@ -98,8 +107,11 @@ class RecoveryState:
             raise ValueError("bad updated_mono")
         if nxt is not None and (not isinstance(nxt, int | float) or isinstance(nxt, bool)):
             raise ValueError("bad next_attempt_mono")
+        busy = data.get("busy", 0)
+        if not isinstance(busy, int) or isinstance(busy, bool) or not 0 <= busy <= 1000:
+            raise ValueError("bad busy count")
         return RecoveryState(state, attempts, top, detail[:MAX_DETAIL_CHARS], float(updated),
-                             None if nxt is None else float(nxt))
+                             None if nxt is None else float(nxt), busy)
 
 
 def read_state(path: Path) -> RecoveryState | None:
@@ -132,17 +144,52 @@ def short(text: str) -> str:
 
 # --- the app's side ----------------------------------------------------------------------------------------
 
+# What the helper's answer means for the app's next open (RecoveryClient.answer).
+REOPEN, SETTLED = "reopen", "settled"
+
+
+def device_suspect(error: BaseException) -> bool:
+    """Whether a failed open could be the accelerator's fault, so that a driver reload could help.
+
+    False only for what is known not to be: the model's own files (hailo.ModelFileError and the configuration's
+    other ValueErrors), a HEF that is not there (hailo.HailoDetector.open raises FileNotFoundError), and a
+    HailoRT that is not installed (ImportError). Everything else counts as suspect, HailoRT's own exceptions
+    included: the real fault (drone 1, 2026-12-21) reached the app as HailoRTDriverOperationFailedException
+    "Failure in hailort driver ioctl" (ENXIO in HailoRT's own log), and a HailoRT exception's class does not
+    say for certain whether the device or the model is at fault. A suspect open that the helper finds healthy
+    costs one request per streak (RecoveryClient.answer)."""
+    if isinstance(error, FileNotFoundError):
+        return str(DEVICE) in str(error)  # the device node gone (the driver lost it) is the device's fault
+    return not isinstance(error, ValueError | ImportError)
+
 
 class RecoveryClient:
     """Used on the detector's thread only. Never raises: a fault here is logged and counted, and detection
-    carries on as before (degraded, reopening with backoff)."""
+    carries on as before (degraded, reopening with backoff).
+
+    One streak of failed opens runs from the first failure to the next open that works (`reset`). Within it:
+    a request is written at every suspect failure from `after_open_failures` on (the app's backoff, 1 s doubling
+    to 30 s, spaces them, so a helper that waits or finds the driver held is asked again at most every 30 s),
+    until the helper answers after the request that the device opens for it. A `healthy` answer (or a
+    `recovered` one with no reload since the request) ends the asking for the streak (`settled`); a `recovered`
+    answer from a reload made since the request lets the app open at once."""
 
     def __init__(self, cfg: RecoveryConfig, count: Callable[[str], None], request_path: Path = REQUEST_PATH,
                  state_path: Path = STATE_PATH, now_s: Callable[[], float] = time.monotonic) -> None:
         self.cfg, self.count, self.now_s = cfg, count, now_s
         self.request_path, self.state_path = request_path, state_path
         self.requested_mono: float | None = None
+        self._attempts_at_request = 0  # the helper's reload count when we asked: a higher one is a new reload
+        self.settled = False  # this streak: the helper found the device opening after our request
         self._bad_state_logged = False
+
+    def wants(self, error: BaseException) -> bool:
+        """Whether this failed open should ask the helper (the threshold is the caller's)."""
+        return not self.settled and device_suspect(error)
+
+    def reset(self) -> None:
+        """An open worked: the streak is over."""
+        self.requested_mono, self.settled, self._attempts_at_request = None, False, 0
 
     def request(self, open_failures: int, error: str) -> bool:
         """Ask the helper to look at the device. False when not asked (it already said a reboot is needed,
@@ -150,6 +197,7 @@ class RecoveryClient:
         current = self.state()
         if current is not None and current.state == FAILED:
             return False  # nothing more the helper can do in this boot; asking again only wakes it
+        self._attempts_at_request = current.attempts if current is not None else 0
         body = json.dumps({"open_failures": open_failures, "error": short(error), "mono": round(self.now_s(), 3)})
         try:
             # Rewritten (not just created) each time: the path unit triggers on the close after a write.
@@ -177,10 +225,24 @@ class RecoveryClient:
                 log(LOG, logging.WARNING, "accelerator-state-unreadable", path=str(self.state_path), error=str(error))
             return None
 
-    def answered(self, state: RecoveryState | None) -> bool:
-        """The helper has run since our last request and the device opened for it: reopen now."""
-        return (state is not None and self.requested_mono is not None and state.state in (HEALTHY, RECOVERED)
-                and state.updated_mono >= self.requested_mono)
+    def answer(self, state: RecoveryState | None) -> str | None:
+        """What the helper's answer to our last request means: REOPEN (it reloaded the device since we asked
+        and the device opens: open now, not after the backoff), SETTLED (the device opens for it without a
+        reload: the open fails for another reason, so stop asking in this streak and keep the backoff), or
+        None (no answer yet, or one that leaves the request standing: waiting, busy, recovering, failed).
+        Each answer is acted on once: the request is then cleared."""
+        if (state is None or self.requested_mono is None or state.updated_mono < self.requested_mono
+                or state.state not in (HEALTHY, RECOVERED)):
+            return None
+        self.requested_mono = None
+        if state.state == RECOVERED and state.attempts > self._attempts_at_request:
+            return REOPEN
+        # `healthy`, or `recovered` that only repeats an earlier reload's outcome (the helper keeps that word
+        # while the device keeps opening): reopening at once would fail again and ask again, a loop.
+        self.settled = True
+        self.count("accelerator:healthy-open-failing")
+        log(LOG, logging.WARNING, "accelerator-healthy-open-failing", accelerator=state.state, detail=state.detail)
+        return SETTLED
 
 
 def reasons(state: RecoveryState | None, requested: bool) -> dict[str, str]:
@@ -218,6 +280,11 @@ class System(Protocol):
 
     def holders(self) -> int | None:
         """Open handles on the driver (the module's reference count); None when the driver is not loaded."""
+        ...
+
+    def holder_names(self) -> list[str] | None:
+        """The processes with the device open, as "pid (command)"; None when none was found and some
+        process could not be read."""
         ...
 
     def device_number(self) -> int | None: ...
@@ -271,6 +338,26 @@ class LinuxSystem:
             return None
         except (OSError, ValueError):
             return -1  # unknown: treated as held, nothing is unloaded
+
+    def holder_names(self) -> list[str] | None:
+        # The helper's unit keeps CAP_SYS_MODULE only, so another user's /proc/<pid>/fd (the payload's, for one)
+        # is not readable to it (EACCES): then the holder is reported unknown rather than guessed.
+        found, hidden = [], False
+        for entry in sorted((self.root / "proc").glob("[0-9]*"), key=lambda p: int(p.name)):
+            try:
+                links = [os.readlink(fd) for fd in (entry / "fd").iterdir()]
+            except OSError:
+                hidden = True
+                continue
+            if str(DEVICE) in links:
+                try:
+                    command = (entry / "comm").read_text().strip()
+                except OSError:
+                    command = "?"
+                found.append(f"{entry.name} ({command})")
+                if len(found) >= MAX_HOLDERS:
+                    break
+        return found if found or not hidden else None
 
     def device_number(self) -> int | None:
         try:
@@ -353,8 +440,9 @@ class Recoverer:
             log(LOG, logging.ERROR, "accelerator-state-unreadable", path=str(self.state_path), error=str(error))
             return RecoveryState(WAITING, self.cfg.max_attempts, self.cfg.max_attempts, "state unreadable", 0.0)
 
-    def _save(self, state: str, attempts: int, detail: str, next_attempt: float | None = None) -> RecoveryState:
-        out = RecoveryState(state, attempts, self.cfg.max_attempts, short(detail), self.now_s(), next_attempt)
+    def _save(self, state: str, attempts: int, detail: str, next_attempt: float | None = None,
+              busy: int = 0) -> RecoveryState:
+        out = RecoveryState(state, attempts, self.cfg.max_attempts, short(detail), self.now_s(), next_attempt, busy)
         try:
             write_state(self.state_path, out)
         except OSError as error:
@@ -390,10 +478,24 @@ class Recoverer:
             return self._save(FAILED, attempts, f"{why} after {attempts} reload(s); {REBOOT_ADVICE}")
         holders = self.system.holders()
         if holders is not None and holders != 0:
-            # Never pull the driver from under a process that has the device open: it would lose it mid-call.
-            log(LOG, logging.WARNING, "accelerator-busy", holders=holders, error=why)
-            return self._save(BUSY, attempts, f"{why}; the driver is held ({holders} handle(s)): not reloaded")
+            return self._busy(before, attempts, holders, why)
         return self._reload(attempts + 1, why, unloaded=holders is None)
+
+    def _busy(self, before: RecoveryState | None, attempts: int, holders: int, why: str) -> RecoveryState:
+        """Never pull the driver from under a process that has the device open: it would lose it mid-call. But
+        a holder that stays through `max_busy` looks in a row (each look is one app request, spaced by the
+        app's backoff: see RecoveryConfig) is not a passing tool run: `failed`, with the reboot advice."""
+        busy = (before.busy if before is not None and before.state == BUSY else 0) + 1
+        names = self.system.holder_names()
+        who = short(", ".join(names))[:60] if names else "holder unknown"
+        log(LOG, logging.WARNING, "accelerator-busy", holders=holders, holder=who, busy=busy,
+            max_busy=self.cfg.max_busy, error=why)
+        if busy >= self.cfg.max_busy:
+            log(LOG, logging.ERROR, "accelerator-busy-exhausted", holder=who, busy=busy, error=why)
+            return self._save(FAILED, attempts, f"driver held by {who} through {busy} looks ({why[:50]}); "
+                                                f"{REBOOT_ADVICE}", busy=busy)
+        return self._save(BUSY, attempts, f"{why}; the driver is held ({holders} handle(s), {who}): not "
+                                          f"reloaded, look {busy} of {self.cfg.max_busy}", busy=busy)
 
     def _reload(self, attempt: int, why: str, unloaded: bool) -> RecoveryState:
         cfg = self.cfg
