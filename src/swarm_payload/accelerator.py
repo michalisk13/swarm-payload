@@ -163,6 +163,13 @@ def device_suspect(error: BaseException) -> bool:
     return not isinstance(error, ValueError | ImportError)
 
 
+def error_kind(error: BaseException) -> str:
+    """What tells one open failure from another for `settled`: the class and the errno (when it has one), not
+    the message, which may carry changing numbers and would end `settled` at every failure."""
+    code = getattr(error, "errno", None)
+    return f"{type(error).__name__}:{code}" if isinstance(code, int) else type(error).__name__
+
+
 class RecoveryClient:
     """Used on the detector's thread only. Never raises: a fault here is logged and counted, and detection
     carries on as before (degraded, reopening with backoff).
@@ -171,8 +178,11 @@ class RecoveryClient:
     a request is written at every suspect failure from `after_open_failures` on (the app's backoff, 1 s doubling
     to 30 s, spaces them, so a helper that waits or finds the driver held is asked again at most every 30 s),
     until the helper answers after the request that the device opens for it. A `healthy` answer (or a
-    `recovered` one with no reload since the request) ends the asking for the streak (`settled`); a `recovered`
-    answer from a reload made since the request lets the app open at once."""
+    `recovered` one with no reload since the request) stops the asking (`settled`) for that kind of error
+    (`error_kind`): an error of another kind asks again at once (the device may have dropped since: ENXIO
+    after a "device in use"), and the same kind asks again after `reask_after_s` (300 s: one helper start per
+    5 minutes, far under the unit's 30 per 300 s). A `recovered` answer from a reload made since the request
+    lets the app open at once."""
 
     def __init__(self, cfg: RecoveryConfig, count: Callable[[str], None], request_path: Path = REQUEST_PATH,
                  state_path: Path = STATE_PATH, now_s: Callable[[], float] = time.monotonic) -> None:
@@ -181,11 +191,24 @@ class RecoveryClient:
         self.requested_mono: float | None = None
         self._attempts_at_request = 0  # the helper's reload count when we asked: a higher one is a new reload
         self.settled = False  # this streak: the helper found the device opening after our request
+        self._settled_kind = ""  # the kind of error `settled` holds for, and since when (now_s)
+        self._settled_mono = 0.0
+        self._asked_kind = ""  # the kind of error of the last `wants` that said yes
         self._bad_state_logged = False
 
     def wants(self, error: BaseException) -> bool:
         """Whether this failed open should ask the helper (the threshold is the caller's)."""
-        return not self.settled and device_suspect(error)
+        if not device_suspect(error):
+            return False
+        kind = error_kind(error)
+        if self.settled:
+            if kind == self._settled_kind and self.now_s() - self._settled_mono < self.cfg.reask_after_s:
+                return False
+            self.settled = False
+            log(LOG, logging.WARNING, "accelerator-asking-again", error_kind=kind, settled_on=self._settled_kind,
+                why="another kind of error" if kind != self._settled_kind else "quiet spell over")
+        self._asked_kind = kind
+        return True
 
     def reset(self) -> None:
         """An open worked: the streak is over."""
@@ -197,7 +220,13 @@ class RecoveryClient:
         current = self.state()
         if current is not None and current.state == FAILED:
             return False  # nothing more the helper can do in this boot; asking again only wakes it
-        self._attempts_at_request = current.attempts if current is not None else 0
+        # The reload count before any reload of the helper's that may answer this request. `recovering` is
+        # written with the new attempt's number before that reload runs, so it counts as not yet made. A request
+        # still outstanding keeps the lower count it recorded: the answer may be to it.
+        before = 0 if current is None else current.attempts - (1 if current.state == RECOVERING else 0)
+        if self.requested_mono is not None:
+            before = min(before, self._attempts_at_request)
+        self._attempts_at_request = max(0, before)
         body = json.dumps({"open_failures": open_failures, "error": short(error), "mono": round(self.now_s(), 3)})
         try:
             # Rewritten (not just created) each time: the path unit triggers on the close after a write.
@@ -239,7 +268,7 @@ class RecoveryClient:
             return REOPEN
         # `healthy`, or `recovered` that only repeats an earlier reload's outcome (the helper keeps that word
         # while the device keeps opening): reopening at once would fail again and ask again, a loop.
-        self.settled = True
+        self.settled, self._settled_kind, self._settled_mono = True, self._asked_kind, self.now_s()
         self.count("accelerator:healthy-open-failing")
         log(LOG, logging.WARNING, "accelerator-healthy-open-failing", accelerator=state.state, detail=state.detail)
         return SETTLED

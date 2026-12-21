@@ -8,6 +8,7 @@ driver loaded again. That sequence is what brought the real device back; here it
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import threading
@@ -560,8 +561,10 @@ def test_an_open_failure_the_helper_finds_healthy_asks_once_and_says_so(tmp_path
     error = RuntimeError("HailoRTException: Failure in hailort driver ioctl (EPERM)")
     run = Streak(tmp_path, error, FakeMachine(lost=False))
     run.run_for(3600.0)
-    assert len(run.helper_runs) == 1 and run.health.counters["accelerator:requested"] == 1
-    assert run.worst_window() <= START_LIMIT_BURST
+    # One ask, then one per reask_after_s (300 s) while the same error goes on (second review, 2026-12-22).
+    assert len(run.helper_runs) <= 1 + 3600 / RecoveryConfig().reask_after_s
+    assert run.health.counters["accelerator:requested"] == len(run.helper_runs)
+    assert run.worst_window() <= 2 <= START_LIMIT_BURST
     assert run.gaps()[-5:] == [30.0] * 5 and len(run.det.opens) < 130
     assert min(run.gaps()[3:]) >= 4.0  # no reopen at once on a `healthy` answer
     reasons = run.health.snapshot()["reasons"]
@@ -603,7 +606,7 @@ def test_a_recovered_answer_without_a_new_reload_is_not_a_reason_to_reopen_at_on
     write_state(tmp_path / "state.json", RecoveryState(RECOVERED, 1, 3, "reloaded at attempt 1", 10.0))
     run = Streak(tmp_path, RuntimeError("HailoRTException: something else"), FakeMachine(lost=False))
     run.run_for(600.0)
-    assert len(run.helper_runs) == 1 and min(run.gaps()[3:]) >= 4.0
+    assert len(run.helper_runs) <= 2 and min(run.gaps()[3:]) >= 4.0  # the 2nd: the 300 s re-ask
     assert run.health.snapshot()["reasons"]["detector"].startswith("detector open failing; accelerator healthy")
 
 
@@ -702,3 +705,65 @@ def test_which_open_errors_may_ask_for_a_reload() -> None:
     assert not accelerator.device_suspect(FileNotFoundError("HEF not found: /opt/m/best.hef"))
     assert not accelerator.device_suspect(ModelFileError("the HEF has 3 classes but the labels are 4"))
     assert not accelerator.device_suspect(ImportError("No module named 'hailo_platform'"))
+
+
+# --- second review of fix/hailo-loop-1222 -----------------------------------------------------------------
+
+
+def test_after_a_healthy_answer_a_different_error_asks_again(tmp_path: Path) -> None:
+    """Settled on an error the helper could not see (the device in use by a tool), then the device really drops:
+    the new kind of error must ask, or the drone stays blind until a reboot."""
+    machine = FakeMachine(lost=False, comes_back=True)
+    broken = [True]
+    run = Streak(tmp_path, RuntimeError("HailoRTOutOfPhysicalDevicesException: device in use"), machine,
+                 failing=lambda: broken[0])
+    run.run_for(120.0)
+    assert len(run.helper_runs) == 1 and run.client.settled
+    machine.lost = True  # the device drops: ENXIO at the app's open from now on
+    run.det.error = OSError(errno.ENXIO, "No such device or address", "/dev/hailo0")
+    broken[0] = False  # it opens again as soon as the reload made it come back ...
+
+    def failing() -> bool:
+        return machine.lost
+
+    run.det.failing = failing
+    run.run_for(120.0)
+    assert len(run.helper_runs) == 2 and "unload" in machine.actions  # asked again, and reloaded
+    assert run.st.is_open
+
+
+def test_the_same_error_after_a_healthy_answer_is_asked_about_again_only_after_a_long_quiet_spell(
+        tmp_path: Path) -> None:
+    run = Streak(tmp_path, RuntimeError("HailoRTException: something the helper cannot see"),
+                 FakeMachine(lost=False))
+    run.run_for(3600.0)
+    every = RecoveryConfig().reask_after_s
+    assert every == 300.0
+    assert 2 <= len(run.helper_runs) <= 1 + 3600 / every  # one ask, then one per quiet spell
+    assert run.worst_window() <= 2  # far under the 30 starts per 300 s
+    assert run.gaps()[-5:] == [30.0] * 5  # the backoff is never reset by a `healthy` answer
+
+
+def test_a_request_written_during_a_reload_still_reopens_at_once_on_its_recovered(tmp_path: Path) -> None:
+    """The helper writes `recovering` with the new attempt count before it reloads. A failed open in that window
+    asks again; the `recovered` that follows is that very reload and must reopen at once, not settle."""
+    counts: list[str] = []
+    clock = Seconds()
+    state = tmp_path / "state.json"
+    client = RecoveryClient(RecoveryConfig(), counts.append, tmp_path / "req", state, clock)
+    assert client.request(3, "ENXIO")
+    clock.t += 1.0
+    write_state(state, RecoveryState("recovering", 1, 3, "ENXIO; reloading the driver", clock.t))
+    clock.t += 1.0
+    assert client.request(4, "ENXIO")  # the 4th failed open, mid-reload
+    clock.t += 1.0
+    write_state(state, RecoveryState(RECOVERED, 1, 3, "reloaded at attempt 1", clock.t))
+    assert client.answer(read_state(state)) == accelerator.REOPEN and not client.settled
+    # Also a first request that lands mid-reload (no request outstanding): that reload is still news.
+    fresh = RecoveryClient(RecoveryConfig(), counts.append, tmp_path / "req2", state, clock)
+    write_state(state, RecoveryState("recovering", 2, 3, "ENXIO; reloading the driver", clock.t))
+    clock.t += 1.0
+    assert fresh.request(3, "ENXIO")
+    clock.t += 1.0
+    write_state(state, RecoveryState(RECOVERED, 2, 3, "reloaded at attempt 2", clock.t))
+    assert fresh.answer(read_state(state)) == accelerator.REOPEN

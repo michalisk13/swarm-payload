@@ -239,6 +239,10 @@ class RecoveryConfig:
     # passing holder (hailortcli, the doctor's check) holds for seconds (assumed, not measured); a smaller
     # value would fail on one, a larger one only delays the operator's reboot while the drone is blind.
     max_busy: int = 5
+    # After the helper found the device opening (the app's open fails for another reason), the same kind of
+    # error asks it again only after this long: one helper start per 5 minutes, far under the unit's start
+    # limit (30 per 300 s), while a device that dropped meanwhile is still looked at (another kind asks at once).
+    reask_after_s: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -885,6 +889,7 @@ def _recovery(s: _Section) -> RecoveryConfig:
         float(s.num("step_timeout_s", d.step_timeout_s, 1.0, 120.0)),
         float(s.num("device_wait_s", d.device_wait_s, 0.5, 120.0)),
         s.num("max_busy", d.max_busy, 1, 100, integer=True),
+        float(s.num("reask_after_s", d.reask_after_s, 30.0, 3600.0)),
     )
     s.done()
     if out.backoff_max_s < out.backoff_s:

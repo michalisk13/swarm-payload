@@ -103,6 +103,7 @@ detector:
   #   step_timeout_s: 20               # one modprobe; longer is taken as stuck in the kernel
   #   device_wait_s: 10                # for /dev/hailo0 after the driver is loaded again
   #   max_busy: 5                      # looks finding the driver held (>= 58 s) before "failed"
+  #   reask_after_s: 300               # after "accelerator healthy": the same error asks again this late
 
 pipeline:
   queue_size: 4

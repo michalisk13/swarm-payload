@@ -617,7 +617,9 @@ whole flight. Power was fine (`get_throttled` 0x0).
      them; its unit keeps only `CAP_SYS_MODULE`, so another user's process (the payload's, for one) shows as
      "holder unknown". Held through `max_busy` (5) looks in a row: `failed` with the reboot advice. Each look is
      one app request, 4, 8, 16 and 30 s apart, so 5 looks are a holder that stayed at least 58 s (a passing
-     `hailortcli` holds for seconds: assumed, not measured);
+     `hailortcli` holds for seconds: assumed, not measured). The holder may be the payload itself (a HailoRT
+     handle left open by a failed open, not seen so far): then `sudo systemctl restart swarm-payload` frees it
+     and the next request reloads; otherwise reboot the Pi on the ground, disarmed;
    - else, at most `max_attempts` (3) times per boot, spaced by `backoff_s` (30 s) doubling to `backoff_max_s`:
      `modprobe -r hailo_pci`, PCIe remove of every device of vendor 0x1e60, rescan of the PCIe port above it (only
      that port's buses: never domain 0002 with the RP1's Ethernet, USB and cameras; the whole bus only when the
@@ -634,9 +636,12 @@ whole flight. Power was fine (`get_throttled` 0x0).
    request:
    - `recovered` from a reload made since the request: it opens at once instead of waiting out its backoff;
    - `healthy` (or `recovered` repeating an earlier reload): the device opens for the helper, so the app's open
-     fails for another reason (a HailoRT or sandbox refusal, say). It stops asking until an open works again,
-     keeps its backoff, and readiness says `detector` "detector open failing; accelerator healthy: <error>"
-     (counter `accelerator:healthy-open-failing`). Before 2026-12-22 that answer reopened at once and asked again,
+     fails for another reason (a HailoRT or sandbox refusal, say). It keeps its backoff, readiness says
+     `detector` "detector open failing; accelerator healthy: <error>" (counter
+     `accelerator:healthy-open-failing`), and it stops asking for that kind of error (its class and errno): an
+     error of another kind asks at once (the device may have dropped since, ENXIO after a "device in use"),
+     the same kind again after `reask_after_s` (300 s; log `accelerator-asking-again`). A request written while
+     the helper is mid-reload (`recovering`) still takes that reload's `recovered` as news and opens at once. Before 2026-12-22 that answer reopened at once and asked again,
      a loop every 1-3 s that started the root helper each time until systemd's start limit (30 per 300 s)
      refused it for the rest of the boot;
    - `waiting`, `busy`, `recovering`: the request stands and the next failed open asks again (at most every 30 s).
