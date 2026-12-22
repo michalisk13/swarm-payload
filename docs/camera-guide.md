@@ -675,7 +675,8 @@ before the viewer starts: the laptop is there, nothing listens yet). Origin: see
 **If it fails.** Red `NO VIDEO` card: the stream stopped; check the HM30 air unit has power and `install.sh status`
 line `video`. Then `video_out.udp.receiver` in the status: `not_resolved` = the Pi gets no ARP answer from
 `192.168.144.30` (the HM30 link or the laptop's address); `refused` = the laptop is there but nothing listens on
-the port (start the viewer); `reachable` with no picture = the laptop's firewall or the viewer's port.
+the port (start the viewer); `blocked` = the Pi's own firewall refuses the send (the service installed without
+`--video` for that address); `reachable` with no picture = the laptop's firewall or the viewer's port.
 `send_drops` counts what the Pi could not send, per error. A capture time on the picture far behind the laptop's
 clock means a delay in the link (or a Pi clock not yet set from the GPS).
 

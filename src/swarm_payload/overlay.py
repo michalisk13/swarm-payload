@@ -80,10 +80,12 @@ def header_text(header: Header, detections: int, ignored: int = 0) -> str:
     found = f"AI {detections} det" + (f" +{ignored} ign" if ignored else "")
     parts.append("NO DETECTOR" if header.detector == "none" else found)
     parts += [f"#{header.seq}", age]
-    if header.captured_utc_ns is not None:
-        parts.append(capture_text(header.captured_utc_ns))
     if header.note:
         parts.append(header.note)
+    # Last: the header is cut from its end when it does not fit, and the note (the accelerator's state) must
+    # not go first. The realistic longest header fits whole at 640x480 and up (tests/test_overlay.py).
+    if header.captured_utc_ns is not None:
+        parts.append(capture_text(header.captured_utc_ns))
     return ascii_text("  ".join(parts), MAX_HEADER_CHARS)
 
 

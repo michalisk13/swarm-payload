@@ -110,7 +110,13 @@ def ffmpeg_argv(cfg: VideoOutConfig, in_width: int, in_height: int, path: Path |
         # kernel resolves the station's address (measured 2026-12-22, module docstring), and the encoder
         # must never depend on the network. flush_packets: a frame is written when it is encoded.
         argv[argv.index("-bufsize") + 1] = f"{max(1, k // 4)}k"
-        return [*argv, "-x264-params", "repeat-headers=1", "-f", "mpegts", "-flush_packets", "1", PIPE_OUT]
+        # vbv-init=0.5: x264 starts with the rate buffer half full, so the first key picture fits the sender's
+        # queue. Measured (x264 ultrafast, 1280x720, a noisy picture, 2000 kbit/s, 500 kbit buffer): with the
+        # default 0.9 the first picture was 70-74 kB, over the whole buffer (62.5 kB), and the frames after it
+        # overflowed the queue at every start (drone 1, 2026-12-22: 3 drops, a cut first picture); with 0.5 it
+        # was 28 kB, and later key pictures 28-36 kB either way. The first half second is a little softer.
+        return [*argv, "-x264-params", "repeat-headers=1:vbv-init=0.5", "-f", "mpegts", "-flush_packets", "1",
+                PIPE_OUT]
     target = path if path is not None else cfg.path
     if target is None:
         raise ValueError("the file sink needs video_out.path")
@@ -384,11 +390,19 @@ class VideoOut:
             argv = ffmpeg_argv(self.cfg, self.in_width, self.in_height, path)
             child = self._factory(argv)
             if self.sender is not None:
-                source = child.output()
-                if source is None:
+                try:
+                    source = child.output()
+                    if source is None:
+                        raise ValueError("the udp sink's encoder has no output pipe")
+                    self.sender.attach(source)  # a thread: RuntimeError when none can be started
+                except Exception as error:
+                    # Never leave a child nobody reads or reaps: it is ended here, and the start counts failed.
                     self._reap(child, graceful=False)
-                    raise ValueError("the udp sink's encoder has no output pipe")
-                self.sender.attach(source)
+                    self.sender.detach()
+                    close_stdout = getattr(child, "close_stdout", None)
+                    if close_stdout is not None:
+                        close_stdout()
+                    raise OSError(f"the UDP sender could not start: {type(error).__name__}: {error}") from error
             self._child = child
         except (OSError, ValueError) as error:  # ffmpeg not installed, no space, no such directory
             self.start_failures += 1
@@ -441,9 +455,12 @@ class VideoOut:
         code = self._reap(child, graceful)
         if self.sender is not None:
             # After the reap: the child's end closes its stdout, so the reader sees the end and stops.
-            self.sender.detach(drain=graceful)  # a finished encoder's last frame still goes out whole
+            ended = self.sender.detach(drain=graceful)  # a finished encoder's last frame still goes out whole
             close_stdout = getattr(child, "close_stdout", None)
-            if close_stdout is not None:
+            # Only once the reader has ended: closing a descriptor a live reader still selects on could let it
+            # read a reused descriptor (the next child's pipe). A reader that has not ended closes nothing and
+            # ends at the pipe's end; the descriptor then goes with the child's Popen object.
+            if close_stdout is not None and ended:
                 close_stdout()
         self.last_exit = code if code is not None else self.last_exit
         self.last_stderr = child.stderr_tail()[-STDERR_TAIL_BYTES:]

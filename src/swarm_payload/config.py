@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import itertools
+import math
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1055,6 +1056,12 @@ def _video_out(s: _Section) -> VideoOutConfig:
         udp_sndbuf_bytes=s.num("udp_sndbuf_bytes", 0, 0, 16 * 1024 * 1024, integer=True),
         udp_probe_ms=s.num("udp_probe_ms", 500, 100, 5000, integer=True),
     )
+    # The encoder's rate buffer (a quarter second of bitrate, videoout.ffmpeg_argv) must drain at the paced rate
+    # within the age bound, with MPEG-TS overhead and margin (x 1.3): otherwise every key picture is cut.
+    need_ms = math.ceil(1.3 * 250 / out.udp_pace_factor)
+    if out.udp_queue_ms < need_ms:
+        raise ConfigError(f"{s.where}.udp_queue_ms: at least {need_ms} with udp_pace_factor {out.udp_pace_factor:g} "
+                          "(a key picture must leave within the bound)")
     if 0 < out.udp_sndbuf_bytes < 65536:
         raise ConfigError(f"{s.where}.udp_sndbuf_bytes: 0 (automatic) or at least 65536")
     if out.width % 2 or out.height % 2:

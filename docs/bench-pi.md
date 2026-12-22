@@ -84,6 +84,11 @@ Found and fixed by these runs (each now has a regression test): the encoder's la
 sender's queue at its end (a corrupt last picture); the queue's byte bound at the video rate (62.5 kB) cut key
 pictures with their MPEG-TS overhead (3 drops in 35 s), now what the paced rate sends in `udp_queue_ms`
 (93.75 kB); the `refused` state flapped with a 3 s hold (refusals came up to 3.2 s apart), now 5 s.
+After the independent review (same day, the final code; the laptop by then on the Pi's switch by cable, so the
+"no station" address was `192.168.144.99`): no station 60 s: 0 restarts, `not_resolved`, 119 probes and nothing
+else sent (no video reached the kernel to arrive late), sender thread 0.57 % of a core, encoder 18.1 %; to the
+laptop 30 s: 5889 sent, 5889 received, 0 decode errors, 436 pictures, `queue_drops` 0, first key picture 24.7 kB
+(vbv-init=0.5; 70-74 kB before), longest wait in the sender 98 ms, one 253 ms arrival gap.
 Not run: the HM30 ground unit receiving (the station appearing through ARP, `not_resolved` to `reachable`, is
 covered by the unit tests on a controlled clock only); the Wi-Fi path showed gaps up to 0.96 s once that the
 sender's counters place after the socket (no queue drop, longest wait 162 ms).

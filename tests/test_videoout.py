@@ -149,7 +149,9 @@ def test_the_udp_command_line_writes_mpeg_ts_to_its_stdout_never_to_the_network(
     argv = ffmpeg_argv(video_cfg(sink="udp", udp_target="192.168.144.30:5600"), W, H)
     # The encoder writes a pipe the sender drains (udpsend.py paces and sends): it never waits for the
     # network. Changed 2026-12-22 from ffmpeg's own udp:// output, which blocked while ARP was unresolved.
-    assert argv[-7:] == ["-x264-params", "repeat-headers=1", "-f", "mpegts", "-flush_packets", "1", "pipe:1"]
+    # vbv-init=0.5: the first key picture fits the sender's queue (measured, videoout.ffmpeg_argv).
+    assert argv[-7:] == ["-x264-params", "repeat-headers=1:vbv-init=0.5", "-f", "mpegts", "-flush_packets", "1",
+                         "pipe:1"]
     assert not any("udp://" in a for a in argv) and "192.168.144.30" not in " ".join(argv)
     assert argv[argv.index("-bufsize") + 1] == "500k"  # a quarter second: smaller key pictures
     assert "rtsp" not in argv and "-fs" not in argv
@@ -668,3 +670,69 @@ def test_the_real_ffmpeg_sends_mpeg_ts_over_udp_and_is_not_restarted_with_no_rec
     assert stats["restarts"] == 0 and stats["stalls"] == 0 and stats["written"] >= 35, stats
     assert got and all(len(d) % 188 == 0 and d[0] == 0x47 for d in got)
     assert stats["udp"]["send_drops"].get("ECONNREFUSED", 0) >= 1, stats["udp"]
+
+
+def test_a_sender_that_cannot_start_ends_the_child_and_counts_a_start_failure() -> None:
+    """Review of c6e439d: a reader thread that cannot start (RuntimeError) left the ffmpeg child unreaped, one
+    per retry."""
+    from swarm_payload.udpsend import UdpSender  # noqa: PLC0415
+
+    class NoThread(UdpSender):
+        def attach(self, source: Any) -> None:
+            raise RuntimeError("can't start new thread")
+
+    clock = FakeClock()
+    cfg = video_cfg(sink="udp", udp_target="192.168.144.30:5600")
+    children: list[FakeProcess] = []
+
+    def factory(argv: list[str]) -> FakeProcess:
+        child = FakeProcess(argv, clock)
+        child.ignores_eof = True
+        child.out = TsOutput()
+        children.append(child)
+        return child
+
+    out = VideoOut(cfg, W, H, now_ns=clock, factory=factory, wait=clock.advance, sender=NoThread(cfg))
+    out.submit(image(1))
+    out.step()
+    stats = out.stats()
+    assert stats["start_failures"] == 1 and stats["starts"] == 0 and not stats["running"]
+    assert children[0].exit is not None and "terminate" in children[0].calls  # ended, not left running
+
+
+def test_the_childs_stdout_is_closed_only_after_its_reader_ended() -> None:
+    """Review of c6e439d: closing the descriptor under a reader that has not ended could let it read a reused
+    descriptor."""
+    from swarm_payload.udpsend import UdpSender  # noqa: PLC0415
+
+    class Stuck(UdpSender):
+        ended = False
+
+        def attach(self, source: Any) -> None:
+            return None
+
+        def detach(self, *, drain: bool = False) -> bool:
+            return self.ended
+
+    clock = FakeClock()
+    cfg = video_cfg(sink="udp", udp_target="192.168.144.30:5600")
+    closed: list[int] = []
+
+    def factory(argv: list[str]) -> FakeProcess:
+        child = FakeProcess(argv, clock)
+        child.out = TsOutput()
+        child.close_stdout = lambda: closed.append(1)  # type: ignore[attr-defined]
+        return child
+
+    sender = Stuck(cfg)
+    out = VideoOut(cfg, W, H, now_ns=clock, factory=factory, wait=clock.advance, sender=sender)
+    out.submit(image(1))
+    out.step()
+    out._end_child("stalled", graceful=False)
+    assert closed == []  # the reader is still there: the descriptor is left to it
+    sender.ended = True
+    clock.advance(60)
+    out.submit(image(2))
+    out.step()
+    out._end_child("stalled", graceful=False)
+    assert closed == [1]

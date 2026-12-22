@@ -22,6 +22,7 @@ from conftest import FakeClock, make_config
 from swarm_payload import udpsend
 from swarm_payload.config import ConfigError, VideoOutConfig
 from swarm_payload.udpsend import (
+    ARP_RECHECK_S,
     DATAGRAM_BYTES,
     NEIGH_POLL_S,
     NULL_TS_PACKET,
@@ -85,6 +86,7 @@ class FakeSocket:
         self.script: list[int | None] = []
         self.always: int | None = None
         self.sent: list[tuple[int, bytes]] = []
+        self.tried: list[tuple[int, bytes]] = []  # every send, failed ones too
         self.sndbuf = 0
         self.closed = False
 
@@ -101,6 +103,7 @@ class FakeSocket:
         assert address == ("192.168.144.30", 5600)
 
     def send(self, data: bytes) -> int:
+        self.tried.append((self.clock.ns, data))
         outcome = self.script.pop(0) if self.script else self.always
         if outcome is not None:
             raise OSError(outcome, os.strerror(outcome))
@@ -417,9 +420,14 @@ def test_the_sender_settings_have_their_defaults_and_are_checked() -> None:
     out = cfg()
     assert (out.udp_pace_factor, out.udp_queue_ms, out.udp_burst_datagrams, out.udp_sndbuf_bytes,
             out.udp_probe_ms) == (1.5, 250, 2, 0, 500)
+    assert cfg(udp_pace_factor=1.1, udp_queue_ms=300).udp_queue_ms == 300
+    assert cfg(udp_pace_factor=3.0, udp_queue_ms=110).udp_queue_ms == 110
     for bad, match in (({"udp_pace_factor": 1.0}, "1.1..4"), ({"udp_queue_ms": 20}, "50..2000"),
                        ({"udp_burst_datagrams": 0}, "1..16"), ({"udp_sndbuf_bytes": 1000}, "at least 65536"),
-                       ({"udp_probe_ms": 50}, "100..5000"), ({"udp_queue_ms": 1.5}, "integer")):
+                       ({"udp_probe_ms": 50}, "100..5000"), ({"udp_queue_ms": 1.5}, "integer"),
+                       # a key picture (the quarter-second rate buffer) must drain within the age bound
+                       ({"udp_queue_ms": 200}, "at least 217"),
+                       ({"udp_pace_factor": 1.1}, "at least 296")):
         with pytest.raises(ConfigError, match=match):
             cfg(**bad)
 
@@ -465,3 +473,66 @@ def test_the_reader_thread_ends_at_the_end_of_the_pipe() -> None:
     assert sender.close()
     os.close(read_fd)
     assert threading.active_count() >= 1
+
+
+# ---- review of c6e439d (2026-12-22) -------------------------------------------------------------------
+
+def video_of(items: list[tuple[int, bytes]]) -> list[tuple[int, bytes]]:
+    return [(t, d) for t, d in items if d != NULL_TS_PACKET]
+
+
+def test_a_station_that_goes_away_holds_the_video_within_the_recheck_interval() -> None:
+    """The kernel queues what is sent to a FAILED or INCOMPLETE entry and delivers it late if the station comes
+    back: video stops reaching the kernel within ARP_RECHECK_S of the entry losing its address."""
+    rig = Rig("resolved")
+    rig.run(1.0)
+    gone_ns = rig.clock.ns
+    rig.neigh.state = "unresolved"
+    rig.run(2.0)
+    late = [t for t, _ in video_of(rig.sock.tried) if t > gone_ns]
+    assert rig.sender.receiver == "not_resolved"
+    assert all(t - gone_ns <= ARP_RECHECK_S * 1e9 for t in late), [(t - gone_ns) / 1e6 for t in late]
+
+
+def test_the_first_host_unreachable_holds_the_video_at_once() -> None:
+    rig = Rig("unknown")  # no neighbour table (the sandbox fallback): only the error can say it
+    rig.run(1.0)
+    rig.sock.always = errno.EHOSTUNREACH
+    before = len(rig.sock.tried)
+    rig.run(1.0)
+    failed = video_of(rig.sock.tried[before:])
+    assert len(failed) == 1 and rig.sender.receiver == "not_resolved"  # one datagram, then held
+
+
+def test_with_no_neighbour_table_a_hold_never_lasts() -> None:
+    """`unknown` (the table cannot be read) holds only REFUSED_HOLD_S after an EHOSTUNREACH, then tries again."""
+    rig = Rig("unknown")
+    rig.sock.script = [errno.EHOSTUNREACH]
+    rig.run(1.0)
+    assert rig.sender.receiver == "not_resolved"
+    rig.run(REFUSED_HOLD_S + 0.5)
+    assert rig.sender.receiver == "unknown" and video_of(rig.sock.sent)
+
+
+def test_sends_refused_by_this_hosts_firewall_say_blocked() -> None:
+    """EPERM (the unit's IPAddressDeny without the station's address allowed) is not a missing station."""
+    rig = Rig("unresolved")  # nothing can reach the wire, so ARP never resolves either
+    rig.sock.always = errno.EPERM
+    rig.run(2.0)
+    assert rig.sender.receiver == "blocked" and rig.sender.stats()["send_drops"]["EPERM"] >= 3
+    rig.sock.always = None  # the address allowed
+    rig.neigh.state = "resolved"
+    rig.run(1.0)
+    assert rig.sender.receiver == "reachable" and video_of(rig.sock.sent)
+
+
+def test_a_new_child_starts_with_an_empty_queue() -> None:
+    rig = Rig("unresolved")
+    rig.run(0.2)
+    queued = rig.sender.stats()["queued"]
+    assert queued > 0
+    drops = rig.sender.stats()["queue_drops"]
+    rig.sender.attach(FakeSource(rig.clock))
+    rig.sender.detach()
+    stats = rig.sender.stats()
+    assert stats["queued"] == 0 and stats["queue_drops"] == drops + queued

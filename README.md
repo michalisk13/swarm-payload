@@ -1916,7 +1916,8 @@ A detector that is off, cannot open or fails still gives a picture, marked `NO D
 **The overlay** (`overlay.py`): each detection's box, class and confidence on the frame it was detected in;
 red, blue and yellow target pads in their own colours; detections that are not reported are dimmed, with the
 reason ("Which detections are reported"). The header line carries the frame number, its age when drawn and
-its capture time in UTC on the Pi's clock (`cap 14:02:33.4Z`, since 2026-12-22).
+its capture time in UTC on the Pi's clock (`cap 14:02:33.4Z`, since 2026-12-22; last, after any note, and the
+longest realistic header fits whole from 640x480 up).
 Its bar turns red with `NO DETECTOR` (no detector looked at this frame) or `STALE` (older than 1 s; when no
 new frame comes the last one is sent again each second with its real age and the same capture time). A picture
 frozen after it left the Pi (a dead encoder or link) cannot be marked: there the frame number stops counting. A
@@ -1941,7 +1942,7 @@ video_out:
   max_file_mb: 512               # sink: file: a file stops at this size; at most 8 files a run
   # sink: udp, the sender (udpsend.py); the defaults are the measured HM30 rules
   udp_pace_factor: 1.5           # 1.1..4: datagrams paced at this multiple of bitrate_kbps
-  udp_queue_ms: 250              # 50..2000: at most this much video waits; older is dropped, oldest first
+  udp_queue_ms: 250              # 50..2000, and >= 1.3 x 250 / udp_pace_factor (217 at 1.5): older video is dropped
   udp_burst_datagrams: 2         # 1..16: back to back at most
   udp_sndbuf_bytes: 0            # 0: twice the interface's unres_qlen_bytes (else 1 MiB); or 65536..16 MiB
   udp_probe_ms: 500              # 100..5000: one MPEG-TS null packet this often while the station is not resolved
@@ -1965,15 +1966,20 @@ video_out:
   most `udp_queue_ms` of video (the oldest dropped first, and anything older than that never sent), paces it
   with a token bucket and sends on a non-blocking socket. Send errors (EAGAIN, ENOBUFS, EHOSTUNREACH,
   ENETUNREACH, ECONNREFUSED, EPERM, any other) drop that datagram and are counted per errno. While the kernel
-  has no address for the station (no ARP answer) no video is handed to it; a TS null packet every
-  `udp_probe_ms` keeps the kernel asking, and when the station answers, video (at most `udp_queue_ms` old)
-  leaves at once. Before this, ffmpeg's own `udp://` output blocked while the address was unresolved: with no
+  has no address for the station (no ARP answer; the entry is read again every 20 ms while video is sent, and
+  the first EHOSTUNREACH holds at once) no video is handed to it, so at most 20 ms of video can wait in the
+  kernel and arrive late when a station that went away comes back; a TS null packet every `udp_probe_ms` keeps
+  the kernel asking, and when the station answers, video (at most `udp_queue_ms` old) leaves at once. x264
+  starts with its rate buffer half full (`vbv-init=0.5`): with the default the first key picture was 70-74 kB,
+  more than the encoder's whole buffer, and was cut at every start (measured 2026-12-22; now about 25-28 kB). Before this, ffmpeg's own `udp://` output blocked while the address was unresolved: with no
   ground station the encoder was killed and restarted about every 29 s (`-12`, then `-9` in the log), and a
   station that appeared mid-cycle could get up to ~20 s old video that looked live (measured on drone 1,
   2026-12-22). A restart now means the encoder itself died or hung.
 - **The status** has `video_out.udp`: `receiver` (`reachable`: the next hop's address is known and the port
   has not refused; `not_resolved`: no ARP answer; `refused`: the station answered "port unreachable" within
-  5 s, nothing listens; `unknown`: the neighbour table cannot be read), `sent`, `send_drops` per errno,
+  5 s, nothing listens; `blocked`: sends fail with EPERM, a firewall on this Pi, e.g. the unit without the
+  `--video` address allowed; `unknown`: the neighbour table cannot be read, video is sent and held only 5 s
+  after an EHOSTUNREACH), `sent`, `send_drops` per errno,
   `queue_drops`, `expired_drops`, `probes`, `max_send_age_ms`, `sndbuf_bytes` (what the kernel gave). The log
   has one `video-receiver` line per change of `receiver`, not a warning per cycle. `reachable` is not proof
   that a viewer watches (a host that discards datagrams silently looks the same).

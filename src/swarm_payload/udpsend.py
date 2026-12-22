@@ -18,18 +18,20 @@ live. Here the encoder only writes a pipe that is always drained, so it never wa
 - **Paced.** A token bucket on the monotonic clock: `udp_pace_factor` x the bitrate, at most
   `udp_burst_datagrams` back to back (the HM30 loses bursts; videoout.ffmpeg_argv has the measurement).
 - **Held while the station is not there.** While the kernel has no address for the next hop (/proc/net/arp,
-  or EHOSTUNREACH) no video is handed to the kernel: it would wait in the neighbour queue and arrive late when
-  the station appears. One MPEG-TS null packet (PID 0x1FFF, which every demuxer discards) is sent every
-  `udp_probe_ms` instead, so the kernel keeps asking. When the address resolves, the queue (no older than the
-  bound) is sent at once at the paced rate.
+  read again every ARP_RECHECK_S while sending, or the first EHOSTUNREACH) no video is handed to the kernel:
+  it would wait in the neighbour queue and arrive late when the station appears. One MPEG-TS null packet
+  (PID 0x1FFF, which every demuxer discards) is sent every `udp_probe_ms` instead, so the kernel keeps asking.
+  When the address resolves, the queue (no older than the bound) is sent at once at the paced rate.
 - **Errors are counts.** EAGAIN, ENOBUFS, EHOSTUNREACH, ENETUNREACH, ECONNREFUSED, EPERM (and any other send
   error) drop that datagram and are counted per errno; none ends the sender or restarts the encoder.
 - **Receiver state** (`stats()["receiver"]`): `reachable` (the next hop's address is resolved and the port has
   not refused), `not_resolved` (no ARP answer), `refused` (an ICMP port unreachable came back within
-  REFUSED_HOLD_S: the station is there but nothing listens on the port), `unknown` (the neighbour table cannot
-  be read for this target). One INFO log line per change. `reachable` is not proof that a viewer watches: a
-  station that discards datagrams silently looks the same, and a host whose firewall sends no ICMP never shows
-  `refused`.
+  REFUSED_HOLD_S: the station is there but nothing listens on the port), `blocked` (sends fail with EPERM and
+  none succeeded since: a firewall on this host, e.g. the unit's IPAddressDeny without the address allowed),
+  `unknown` (the neighbour table cannot be read for this target: video is sent, held only for REFUSED_HOLD_S
+  after an EHOSTUNREACH, never for good). One INFO log line per change. `reachable` is not proof that a viewer
+  watches: a station that discards datagrams silently looks the same, and a host whose firewall sends no ICMP
+  never shows `refused`.
 
 Restart behaviour: the socket and counters live as long as video out; each encoder child gets a fresh reader
 (`attach`), and a partial MPEG-TS packet of the old child is discarded. This module opens no listener.
@@ -66,7 +68,12 @@ IDLE_S = 0.05  # the longest wait between looks at the stop flag, the neighbour 
 # A tail of fewer than 7 packets is sent as a short datagram when no more bytes come within this time:
 # ffmpeg (-flush_packets 1) writes a frame in one go, so the tail is the end of the frame.
 LINGER_S = 0.002
-NEIGH_POLL_S = 0.2  # /proc/net/arp and /proc/net/route are read this often (two small procfs reads)
+NEIGH_POLL_S = 0.2  # /proc/net/arp and /proc/net/route are read this often when nothing is sent
+# While video is sent, the entry is read again before a send this long after the last read. When the station
+# goes away the kernel's entry ends FAILED, and the next datagram starts a new INCOMPLETE entry that queues
+# whatever follows; it is delivered (late) if the station answers. Reading the entry every 20 ms bounds that
+# to 20 ms of video (one or two pictures' worth of datagrams), at about 100 small procfs reads a second.
+ARP_RECHECK_S = 0.02
 # A refusal is an ICMP port unreachable from the station, which rate-limits them (Linux: net.ipv4.icmp_ratelimit).
 # Measured on drone 1 to a Linux laptop (2026-12-22): 14 refusals in 20 s, up to 3.2 s apart; with a 3 s hold
 # the state flapped refused/reachable. 5 s: no refusal for that long means the port no longer refuses.
@@ -80,7 +87,7 @@ NEIGH_SYSCTL = "/proc/sys/net/ipv4/neigh/{dev}/unres_qlen_bytes"
 ATF_COM = 0x2  # /proc/net/arp flags: the hardware address is complete (NUD_VALID)
 RTF_UP, RTF_GATEWAY = 0x1, 0x2
 
-Receiver = Literal["reachable", "not_resolved", "refused", "unknown"]
+Receiver = Literal["reachable", "not_resolved", "refused", "blocked", "unknown"]
 Lookup = Literal["resolved", "unresolved", "unknown"]
 
 
@@ -256,8 +263,12 @@ class UdpSender:
         self._dev: str | None = None
         self._lookup: Lookup = "unknown"
         self._next_poll_ns = 0
+        self._last_poll_ns: int | None = None
+        self._hold = False  # no video to the kernel: the next hop has no address
         self._refused_ns: int | None = None
         self._unreachable_ns: int | None = None
+        self._blocked_ns: int | None = None  # the last EPERM
+        self._sent_ns: int | None = None  # the last send that succeeded
         self._next_probe_ns = 0
         self.receiver: Receiver = "unknown"
         self.receiver_changes = 0
@@ -282,6 +293,11 @@ class UdpSender:
         self.detach()
         self._raw.clear()
         self._pending.clear()
+        # The old child's datagrams would reach the viewer before the new stream's first PAT: dropped, counted.
+        with self._lock:
+            self.queue_drops += len(self._queue)
+            self._queue.clear()
+            self._queued_bytes = 0
         self._stop = threading.Event()
         stop = self._stop
         self._thread = threading.Thread(target=self._run, args=(source, stop), name="video-udp", daemon=True)
@@ -411,6 +427,10 @@ class UdpSender:
                 self._send(NULL_TS_PACKET, now)
             return
         while self._queue and self._tokens >= len(self._queue[0][0]):
+            if self._last_poll_ns is None or now - self._last_poll_ns >= ARP_RECHECK_S * NS:
+                self._poll_neighbours(now)  # a FAILED or INCOMPLETE entry holds the video before this send
+                if self._held():
+                    return
             with self._lock:
                 datagram, since = self._queue.popleft()
                 self._queued_bytes -= len(datagram)
@@ -421,7 +441,7 @@ class UdpSender:
                 return
 
     def _held(self) -> bool:
-        return self.receiver == "not_resolved"
+        return self._hold
 
     def _connect(self, now: int) -> DatagramSocket | None:
         if self._sock is not None:
@@ -460,7 +480,9 @@ class UdpSender:
             if error.errno == errno.ECONNREFUSED:
                 self._refused_ns = now
             elif error.errno in (errno.EHOSTUNREACH, errno.EHOSTDOWN):
-                self._unreachable_ns = now
+                self._unreachable_ns = now  # held from this datagram on, before the next poll
+            elif error.errno == errno.EPERM:
+                self._blocked_ns = now
             elif error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS, errno.ENETUNREACH,
                                      errno.EPERM, errno.EMSGSIZE):
                 # Not one of the expected answers of a working socket: start a new one next time.
@@ -471,6 +493,9 @@ class UdpSender:
             return False
         self.sent += 1
         self.sent_bytes += len(datagram)
+        self._sent_ns = now
+        if self._blocked_ns is not None:
+            self._update_receiver(now)
         return True
 
     def _count(self, name: str) -> None:
@@ -481,6 +506,7 @@ class UdpSender:
 
     def _poll_neighbours(self, now: int) -> None:
         self._next_poll_ns = now + int(NEIGH_POLL_S * NS)
+        self._last_poll_ns = now
         was, (self._lookup, dev) = self._lookup, self._neighbours.lookup(self._target)
         if dev is not None:
             self._dev = dev
@@ -495,8 +521,16 @@ class UdpSender:
         hold = int(REFUSED_HOLD_S * NS)
         refused = self._refused_ns is not None and now - self._refused_ns <= hold
         unreachable = self._unreachable_ns is not None and now - self._unreachable_ns <= hold
+        blocked = (self._blocked_ns is not None and now - self._blocked_ns <= hold
+                   and (self._sent_ns is None or self._sent_ns < self._blocked_ns))
+        held = self._lookup == "unresolved" or unreachable
+        if held and not self._hold:
+            self._next_probe_ns = now  # ask for the address at once
+        self._hold = held
         state: Receiver
-        if self._lookup == "unresolved" or unreachable:
+        if blocked:  # this host refuses the send: say so, whatever the neighbour table says
+            state = "blocked"
+        elif held:
             state = "not_resolved"
         elif refused:
             state = "refused"
@@ -507,8 +541,6 @@ class UdpSender:
         if state != self.receiver:
             was, self.receiver = self.receiver, state
             self.receiver_changes += 1
-            if state == "not_resolved":
-                self._next_probe_ns = now  # ask for the address at once
             log(LOG, logging.INFO, "video-receiver", state=state, was=was, target=self.cfg.udp_target,
                 interface=self._dev, sent=self.sent, send_drops=dict(self.send_drops))
 
