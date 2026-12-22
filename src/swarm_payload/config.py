@@ -358,6 +358,24 @@ class VideoOutConfig:
     # as before 2026-12-18.
     show_ignored: bool = True
     max_file_mb: int = 512  # file: the encoder stops a file at this size (and the disk keeps this much free)
+    # udp: the sender in this process (udpsend.py) between the encoder and the network. The encoder writes
+    # MPEG-TS to a pipe and never waits for the network; these shape what leaves.
+    # Datagrams are paced at this multiple of bitrate_kbps, never faster: the HM30 loses bursts (measured
+    # 2026-12-15 on drone 1, see videoout.ffmpeg_argv); 1.5 is the rate that was measured to arrive whole.
+    udp_pace_factor: float = 1.5
+    # Video waits in the sender at most this many milliseconds: an older datagram is dropped, not sent, and the
+    # queue holds at most what the paced rate sends in this time (the oldest dropped first when full). Both are
+    # counted. A quarter of a second, the encoder's rate buffer: a whole key picture fits and leaves in time.
+    udp_queue_ms: int = 250
+    udp_burst_datagrams: int = 2  # back to back at most (the token bucket's depth), the measured HM30 rule
+    # The socket's send buffer asked of the kernel. 0: twice the interface's neighbour queue
+    # (/proc/sys/net/ipv4/neigh/<dev>/unres_qlen_bytes), or 1 MiB when that cannot be read. The kernel caps
+    # it at net.core.wmem_max (an unprivileged service cannot go beyond); the value it took is in the status.
+    udp_sndbuf_bytes: int = 0
+    # While the ground station's address is not resolved (no ARP answer), no video is handed to the kernel
+    # (it would be queued and delivered late when the station appears); one MPEG-TS null packet is sent this
+    # often instead, which keeps the kernel asking for the address and is discarded by any viewer.
+    udp_probe_ms: int = 500
 
 
 GIMBAL_MODES = ("lock", "follow", "fpv")  # siyi.GIMBAL_MODE_FUNCTION (tests/test_config.py keeps them equal)
@@ -1031,7 +1049,14 @@ def _video_out(s: _Section) -> VideoOutConfig:
         overlay=s.flag("overlay", True),
         show_ignored=s.flag("show_ignored", True),
         max_file_mb=s.num("max_file_mb", 512, 1, 4096, integer=True),
+        udp_pace_factor=float(s.num("udp_pace_factor", 1.5, 1.1, 4.0)),
+        udp_queue_ms=s.num("udp_queue_ms", 250, 50, 2000, integer=True),
+        udp_burst_datagrams=s.num("udp_burst_datagrams", 2, 1, 16, integer=True),
+        udp_sndbuf_bytes=s.num("udp_sndbuf_bytes", 0, 0, 16 * 1024 * 1024, integer=True),
+        udp_probe_ms=s.num("udp_probe_ms", 500, 100, 5000, integer=True),
     )
+    if 0 < out.udp_sndbuf_bytes < 65536:
+        raise ConfigError(f"{s.where}.udp_sndbuf_bytes: 0 (automatic) or at least 65536")
     if out.width % 2 or out.height % 2:
         raise ConfigError(f"{s.where}: width and height must be even (H.264 4:2:0)")
     s.done()

@@ -197,3 +197,27 @@ def test_the_tap_shows_each_result_passes_it_on_and_shows_a_failed_frame_as_not_
         tap.detect(frame)
     tap.close()
     assert seen == [(7, 1, True), (7, 0, False)] and (inner.opened, inner.closed) == (1, 1)
+
+
+def test_the_header_carries_the_capture_time_in_utc_and_its_age(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A picture delayed in the link must not look live (2026-12-22): the header shows when the frame was
+    captured on the UTC clock, and a repeated picture keeps that time while its age grows."""
+    from swarm_payload import overlay  # noqa: PLC0415
+
+    headers: list[Any] = []
+    real = overlay.draw
+    monkeypatch.setattr(overlay, "draw", lambda image, kept, header, **kw: headers.append(header) or real(
+        image, kept, header, **kw))
+    rig = Rig(Sink())
+    utc0 = 1_797_948_153_400_000_000  # 2026-12-22 14:02:33.4 UTC
+    rig.feed.wall_ns = lambda: utc0 + (rig.clock.ns - start)
+    start = rig.clock.ns
+    frame = rig.frame()  # captured now
+    rig.clock.advance(0.120)  # drawn 120 ms later
+    rig.feed.show(frame, [RED], True)
+    text = overlay.header_text(headers[0], 1)
+    assert "age 120 ms" in text and "cap 14:02:33.4Z" in text, text
+    rig.clock.advance(2.0)
+    rig.feed.repeat_if_quiet()
+    text = overlay.header_text(headers[1], 1)
+    assert text.startswith("STALE") and "age 2120 ms" in text and "cap 14:02:33.4Z" in text, text

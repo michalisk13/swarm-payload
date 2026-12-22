@@ -54,9 +54,39 @@ log, `bench.json`, and one JSON per stress test. Exit status 0 only if every ste
 | T7 Hailo unload | manual: `sudo rmmod hailo_pci; sleep 10; sudo modprobe hailo_pci` with the service running | 2 min | `detector` degraded, then recovered; the node unaffected | The detector stage's reopen with backoff on real device loss. |
 | T8 soak | `python -m swarm_payload.bench --config ... --duration 3600` (then 24 h) | 1 h / 24 h | camera >= 90 % of the configured fps (30 fps), p95 `capture_to_accepted_less_pose_wait` < 100 ms, CPU within the unit's 180 % quota, SoC < 80 degC, `get_throttled` 0x0, flat RSS (end - start < 16 MB), no VIO drops | Sustained load in the drone's thermal envelope; the firmware throttles from 80 degC. |
 | T9 pose skips | the service against the node with the FC link (`--real-node` on a bench node, never the live swarm) | 10 min | `skipped:pose-unavailable:*` < 5 % of published | The default `pose_wait_ms` (300) covers the node's 5 Hz attitude. |
-| T10-T13 | video, ESP-NOW, HM30 link, encode | - | - | The video process; not this app. |
+| T10-T13 | video, ESP-NOW, HM30 link, encode | - | - | The video process; not this app. Video out's own UDP path: "Video out over UDP" below. |
 | unit + stress | `pytest`, `pytest -m stress` | 1 + 10 min | all pass | The same suites as the laptop, on the Pi's CPU (budgets: app overhead p99 < 2 ms/frame at 30 fps, no per-frame allocation growth, the slow-node and soak invariants). |
 | thermal sources | `pytest -m hardware -k thermal` | 1 s | sysfs temperature within 3 degC of `vcgencmd measure_temp`; `rpi_volt` present | The status file's `thermal` reads real sensors. |
+
+## Video out over UDP (sink `udp`, drone 1)
+
+`tools/udp_sender_bench.py` runs video out's UDP path (VideoOut, the ffmpeg child, `udpsend.UdpSender`) as a
+separate process beside the service: synthetic 1280x720 frames at 15 fps with a noisy patch (x264 reaches its
+2000 kbit/s cap) and the real overlay header. It never touches the service, its configuration or the FC. On the
+ground, `tools/udp_receiver_check.py` listens, writes the stream to a file and measures it (datagrams per second,
+gaps, MPEG-TS alignment, and how late each picture arrived against the steady state, from its PTS: no common
+clock needed); check the file with `ffmpeg -v error -i OUT -f null -`.
+
+```
+# Pi (copy src/ and tools/ to /tmp first; remove them afterwards)
+PYTHONPATH=src nice -n 19 python3 tools/udp_sender_bench.py --target 192.168.144.30:5699 --seconds 60
+# laptop, then on the Pi --target <laptop IP>:<port>
+python3 tools/udp_receiver_check.py --port 5698 --seconds 45 --out /tmp/live.ts
+```
+
+| Run | Pass | Measured on drone 1, 2026-12-22 (Pi 5, the service running beside it, `nice 19`; the laptop over the hotspot's Wi-Fi, not the HM30) |
+|---|---|---|
+| No station (`192.168.144.30`, nothing answers ARP), 70 s | `restarts` 0, no `-12`/`-9`, `receiver` `not_resolved`, drops counted | 0 restarts, 0 stalls, no warning or error logged; one `video-receiver` line (`not_resolved`); 138 probes, no video sent; 6478 `queue_drops` + 7389 `expired_drops` counted; sender thread 0.7 % of a core, encoder 19.8 %. The service's own ffmpeg `udp://` encoder, in the same 10 minutes: 19 `encoder-ended` (stalled, -9, "Cannot allocate memory"), one every ~31 s |
+| To the laptop, 120 s | every datagram aligned, the file decodes, `queue_drops` 0 | 24146 sent, 24143 received (Wi-Fi), 203 datagrams/s, 2.07 Mbit/s, 0 decode errors, 1782 pictures; longest wait in the sender 153 ms; sender thread 2.6 % of a core, encoder 19.6 % |
+| Receiver appears: sending to a closed laptop port for 20 s, then the receiver starts | first datagram at once; nothing old at the start | first datagram 6 ms after the receiver opened its port; the first pictures arrived 22-42 ms *earlier* than the steady state (no backlog); `receiver` `refused` while the port was closed, `reachable` 5 s after the last refusal; 0 restarts |
+
+Found and fixed by these runs (each now has a regression test): the encoder's last frame was left in the
+sender's queue at its end (a corrupt last picture); the queue's byte bound at the video rate (62.5 kB) cut key
+pictures with their MPEG-TS overhead (3 drops in 35 s), now what the paced rate sends in `udp_queue_ms`
+(93.75 kB); the `refused` state flapped with a 3 s hold (refusals came up to 3.2 s apart), now 5 s.
+Not run: the HM30 ground unit receiving (the station appearing through ARP, `not_resolved` to `reachable`, is
+covered by the unit tests on a controlled clock only); the Wi-Fi path showed gaps up to 0.96 s once that the
+sender's counters place after the socket (no queue drop, longest wait 162 ms).
 
 ## Pi targets (T8, T13)
 

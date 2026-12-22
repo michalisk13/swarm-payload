@@ -1,7 +1,9 @@
 """Video out (plan §4, H2-H4): the newest drawn frame handed to an `ffmpeg` child process that encodes
-H.264 and publishes it to the RTSP server on this Pi, or writes a file on the bench.
+H.264 and publishes it to the RTSP server on this Pi, sends it to one ground station over UDP, or writes a
+file on the bench.
 
     pipeline ── submit(image) ──> one slot (overwrite, counted) ──> writer thread ──> ffmpeg stdin (raw B,G,R)
+    sink udp:   ffmpeg stdout (MPEG-TS) ──> udpsend.UdpSender (bounded, paced, non-blocking) ──> ground station
 
 The rule: **video can never slow detection.** `submit` takes a lock for two assignments and returns; it
 never waits for the encoder. Everything slow is on the writer thread and in the child process:
@@ -15,6 +17,11 @@ never waits for the encoder. Everything slow is on the writer thread and in the 
 - **Supervised.** A child that exits, cannot be started or stalls is restarted after 1, 2, 4 ... 30 s
   (the stages' `Retry`); the wait resets once a child has run `STABLE_S`. Restarts, start failures and
   stalls are counted, and the end of the child's stderr is kept (bounded) for the log.
+- **The encoder never waits for the network** (sink `udp`, since 2026-12-22). ffmpeg writes MPEG-TS to its
+  stdout, which `udpsend.UdpSender` always drains; the network's state (no ground station, no address, a
+  closed port) costs datagrams, counted in `stats()["udp"]`, never the encoder. So a stall, and a restart,
+  means the encoder itself is dead or hung. (Before, ffmpeg's own `udp://` output blocked while the kernel
+  waited for the station's address and the encoder was restarted every ~29 s with no ground station.)
 - **Bounded.** One frame in the slot, one in flight; the stderr tail is `STDERR_TAIL_BYTES`; a file is
   capped by ffmpeg's `-fs` at `max_file_mb`, at most `MAX_FILE_SEGMENTS` files are started per run, and
   none is started with less than the cap plus `FREE_FLOOR_MB` free. `close()` returns within
@@ -38,6 +45,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import udpsend
 from .config import VideoOutConfig
 from .logs import log
 from .pipeline import Retry
@@ -58,8 +66,9 @@ JOIN_S = 1.0
 EOF_WAIT_S = 2.0  # after stdin is closed, for ffmpeg to finish the file or say TEARDOWN
 TERM_WAIT_S = 1.0
 KILL_WAIT_S = 1.0
-UDP_DATAGRAM_BYTES = 1316
-CLOSE_BUDGET_S = JOIN_S + EOF_WAIT_S + TERM_WAIT_S + KILL_WAIT_S + 0.5
+UDP_DATAGRAM_BYTES = udpsend.DATAGRAM_BYTES
+PIPE_OUT = "pipe:1"  # the udp sink's output: MPEG-TS on the child's stdout, read by udpsend.UdpSender
+CLOSE_BUDGET_S = JOIN_S + EOF_WAIT_S + TERM_WAIT_S + KILL_WAIT_S + 2 * udpsend.JOIN_S + 0.5
 
 
 def ffmpeg_argv(cfg: VideoOutConfig, in_width: int, in_height: int, path: Path | None = None) -> list[str]:
@@ -91,18 +100,17 @@ def ffmpeg_argv(cfg: VideoOutConfig, in_width: int, in_height: int, path: Path |
         # Measured on the SIYI HM30 (drone 1, 2026-12-15): datagrams sent evenly at 2 and at 4 Mbit/s all
         # arrive; the same 2 Mbit/s sent as 60-datagram bursts (what a key picture is) loses 17.5 %, and a
         # viewer then never decodes a frame. So:
-        # - the sender paces its datagrams at 1.5 x the video bitrate (`bitrate`, with `burst_bits` = two
-        #   datagrams), never a burst;
+        # - the sender (udpsend.py) paces its datagrams at udp_pace_factor (1.5) x the video bitrate, at most
+        #   udp_burst_datagrams (2) back to back, never a burst;
         # - the rate buffer is a quarter of a second, not half: a key picture is smaller and drains at the
         #   paced rate in under 200 ms;
         # - `repeat-headers`: every key picture carries the stream's parameters, so a viewer that starts or
         #   loses packets recovers at the next one (1 s).
-        # 1316 bytes = 7 MPEG-TS packets: one datagram under the Ethernet MTU, never fragmented.
-        # flush_packets: a frame leaves when it is encoded, it does not wait for the muxer's buffer.
+        # The encoder writes MPEG-TS to its stdout, not to a udp:// URL: ffmpeg's UDP output blocks while the
+        # kernel resolves the station's address (measured 2026-12-22, module docstring), and the encoder
+        # must never depend on the network. flush_packets: a frame is written when it is encoded.
         argv[argv.index("-bufsize") + 1] = f"{max(1, k // 4)}k"
-        pace = f"bitrate={k * 1500}&burst_bits={2 * UDP_DATAGRAM_BYTES * 8}"
-        return [*argv, "-x264-params", "repeat-headers=1", "-f", "mpegts", "-flush_packets", "1",
-                f"udp://{cfg.udp_target}?pkt_size={UDP_DATAGRAM_BYTES}&{pace}"]
+        return [*argv, "-x264-params", "repeat-headers=1", "-f", "mpegts", "-flush_packets", "1", PIPE_OUT]
     target = path if path is not None else cfg.path
     if target is None:
         raise ValueError("the file sink needs video_out.path")
@@ -124,6 +132,10 @@ def segment_path(path: Path, index: int) -> Path:
 class EncoderProcess(Protocol):
     """The child process as the writer uses it (tests give a fake)."""
 
+    def output(self) -> udpsend.Source | None:
+        """The child's stdout when its command line writes to `pipe:1` (sink udp), else None."""
+        ...
+
     def write(self, data: memoryview, timeout_s: float) -> int:
         """Write some of `data` within `timeout_s`: the bytes taken, 0 when the pipe stayed full. Raises
         OSError when the pipe is closed (the child died)."""
@@ -143,18 +155,28 @@ class EncoderProcess(Protocol):
 
 
 class FfmpegProcess:
-    """The real child: stdin a non-blocking pipe, stdout discarded, the end of stderr kept."""
+    """The real child: stdin a non-blocking pipe, the end of stderr kept; stdout a pipe for the UDP sender
+    when the command line ends in `pipe:1`, else discarded."""
 
     def __init__(self, argv: list[str]) -> None:
-        self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        piped = argv[-1] == PIPE_OUT
+        self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE if piped else subprocess.DEVNULL,
                                       stderr=subprocess.PIPE, close_fds=True)
         assert self._proc.stdin is not None and self._proc.stderr is not None
         self._stdin: int | None = self._proc.stdin.fileno()
         os.set_blocking(self._stdin, False)
-        with contextlib.suppress(OSError, ImportError, AttributeError):
-            import fcntl  # noqa: PLC0415
+        self._output: udpsend.PipeSource | None = None
+        if piped:
+            assert self._proc.stdout is not None
+            self._output = udpsend.PipeSource(self._proc.stdout.fileno())
+        for fd in (self._stdin, self._output.fd if self._output is not None else None):
+            if fd is None:
+                continue
+            with contextlib.suppress(OSError, ImportError, AttributeError):
+                import fcntl  # noqa: PLC0415
 
-            fcntl.fcntl(self._stdin, fcntl.F_SETPIPE_SZ, PIPE_BYTES)
+                fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, PIPE_BYTES)
         self._tail = bytearray()
         self._tail_lock = threading.Lock()
         # Drained always: a child blocked writing its stderr would look like a hung encoder.
@@ -185,6 +207,9 @@ class FfmpegProcess:
         except BlockingIOError:
             return 0
 
+    def output(self) -> udpsend.Source | None:
+        return self._output
+
     def poll(self) -> int | None:
         return self._proc.poll()
 
@@ -197,6 +222,12 @@ class FfmpegProcess:
         if self._proc.stdin is not None:
             with contextlib.suppress(OSError):
                 self._proc.stdin.close()
+
+    def close_stdout(self) -> None:
+        """After the child is reaped and the sender stopped reading: the read end's descriptor."""
+        if self._proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                self._proc.stdout.close()
 
     def terminate(self) -> None:
         with contextlib.suppress(OSError):
@@ -225,8 +256,13 @@ class VideoOut:
                  now_ns: Callable[[], int] = time.monotonic_ns,
                  factory: Callable[[list[str]], EncoderProcess] = FfmpegProcess,
                  wait: Callable[[float], None] | None = None,
-                 free_mb: Callable[[Path], float] = free_megabytes) -> None:
+                 free_mb: Callable[[Path], float] = free_megabytes,
+                 sender: udpsend.UdpSender | None = None) -> None:
         self.cfg, self.in_width, self.in_height = cfg, in_width, in_height
+        # sink udp: one sender for the life of video out (its socket and counters); each child is attached.
+        if sender is None and cfg.sink == "udp":
+            sender = udpsend.UdpSender(cfg, now_ns=now_ns)
+        self.sender = sender
         self.now_ns, self._factory, self._free_mb = now_ns, factory, free_mb
         self.stop = threading.Event()
         self._wake = threading.Event()
@@ -278,6 +314,8 @@ class VideoOut:
                    start_failures=self.start_failures, stalls=self.stalls, running=self._child is not None,
                    last_exit=self.last_exit, file_limit_reached=self.file_limit_reached,
                    stderr_tail=self.last_stderr[-400:])
+        if self.sender is not None:
+            out["udp"] = self.sender.stats()
         return out
 
     # ---- the writer's side ----------------------------------------------------------------------
@@ -344,7 +382,14 @@ class VideoOut:
                     raise OSError(f"{free:.0f} MB free in {path.parent}, {need} MB needed (the file cap plus "
                                   f"the {FREE_FLOOR_MB} MB floor)")
             argv = ffmpeg_argv(self.cfg, self.in_width, self.in_height, path)
-            self._child = self._factory(argv)
+            child = self._factory(argv)
+            if self.sender is not None:
+                source = child.output()
+                if source is None:
+                    self._reap(child, graceful=False)
+                    raise ValueError("the udp sink's encoder has no output pipe")
+                self.sender.attach(source)
+            self._child = child
         except (OSError, ValueError) as error:  # ffmpeg not installed, no space, no such directory
             self.start_failures += 1
             wait = self._retry.failed()
@@ -394,6 +439,12 @@ class VideoOut:
         if child is None:
             return
         code = self._reap(child, graceful)
+        if self.sender is not None:
+            # After the reap: the child's end closes its stdout, so the reader sees the end and stops.
+            self.sender.detach(drain=graceful)  # a finished encoder's last frame still goes out whole
+            close_stdout = getattr(child, "close_stdout", None)
+            if close_stdout is not None:
+                close_stdout()
         self.last_exit = code if code is not None else self.last_exit
         self.last_stderr = child.stderr_tail()[-STDERR_TAIL_BYTES:]
         if graceful:
@@ -427,4 +478,5 @@ class VideoOut:
         if thread is not None:
             thread.join(JOIN_S)
         self._end_child("closed", graceful=True)
-        return thread is None or not thread.is_alive()
+        sender_ended = self.sender.close() if self.sender is not None else True
+        return (thread is None or not thread.is_alive()) and sender_ended

@@ -4,6 +4,8 @@ runs here, except in the last test when SWARM_PAYLOAD_TEST_FFMPEG=1 and ffmpeg i
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
 import shutil
 import threading
@@ -54,6 +56,7 @@ class FakeProcess:
         self.calls: list[str] = []
         self.ignores_eof = self.ignores_term = False
         self.broken = False
+        self.out: Any = None  # the stdout the udp sender reads (sink udp)
 
     def write(self, data: memoryview, timeout_s: float) -> int:
         if self.broken:
@@ -70,6 +73,9 @@ class FakeProcess:
         whole = len(self.data) // FRAME_BYTES
         assert all(len(set(self.data[i * FRAME_BYTES:(i + 1) * FRAME_BYTES])) == 1 for i in range(whole))
         return [self.data[i * FRAME_BYTES] for i in range(whole)]
+
+    def output(self) -> Any:
+        return self.out
 
     def poll(self) -> int | None:
         return self.exit
@@ -139,11 +145,12 @@ def test_the_rtsp_command_line() -> None:
         "-f", "rtsp", "-rtsp_transport", "tcp", "rtsp://127.0.0.1:8554/ai"]
 
 
-def test_the_udp_command_line_sends_mpeg_ts_to_the_one_ground_station() -> None:
+def test_the_udp_command_line_writes_mpeg_ts_to_its_stdout_never_to_the_network() -> None:
     argv = ffmpeg_argv(video_cfg(sink="udp", udp_target="192.168.144.30:5600"), W, H)
-    # Paced at 1.5 x the 2000 kbit/s video rate, two datagrams at most at once: the HM30 loses bursts.
-    assert argv[-7:] == ["-x264-params", "repeat-headers=1", "-f", "mpegts", "-flush_packets", "1",
-                         "udp://192.168.144.30:5600?pkt_size=1316&bitrate=3000000&burst_bits=21056"]
+    # The encoder writes a pipe the sender drains (udpsend.py paces and sends): it never waits for the
+    # network. Changed 2026-12-22 from ffmpeg's own udp:// output, which blocked while ARP was unresolved.
+    assert argv[-7:] == ["-x264-params", "repeat-headers=1", "-f", "mpegts", "-flush_packets", "1", "pipe:1"]
+    assert not any("udp://" in a for a in argv) and "192.168.144.30" not in " ".join(argv)
     assert argv[argv.index("-bufsize") + 1] == "500k"  # a quarter second: smaller key pictures
     assert "rtsp" not in argv and "-fs" not in argv
     # The other sinks keep the half-second buffer.
@@ -537,3 +544,127 @@ def test_the_real_ffmpeg_writes_a_playable_file(tmp_path: Path, suffix: str) -> 
         cap.release()
     assert 30 <= frames <= 60, frames  # about 3 s at 15 fps, whatever the input rate was
     assert videoout.ENCODER_NICE == 10
+
+
+# ---- sink udp: the encoder and the sender together ------------------------------------------------
+
+class TsOutput:
+    """A child's stdout for the udp sender: the bytes `emit` adds; an empty read sleeps its timeout."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.data = bytearray()
+        self.ended = False
+
+    def emit(self, n_packets: int) -> None:
+        with self.lock:
+            self.data += (b"\x47\x01\x00\x10" + b"\0" * 184) * n_packets
+
+    def read(self, max_bytes: int, timeout_s: float) -> bytes | None:
+        with self.lock:
+            if self.data:
+                out = bytes(self.data[:max_bytes])
+                del self.data[:max_bytes]
+                return out
+            if self.ended:
+                return None
+        time.sleep(min(timeout_s, 0.005))
+        return b""
+
+
+def test_with_send_errors_and_no_station_the_encoder_is_never_restarted() -> None:
+    from test_udpsend import FakeNeighbours  # noqa: PLC0415
+
+    from swarm_payload.udpsend import UdpSender  # noqa: PLC0415
+
+    class ErrSocket:
+        def __init__(self) -> None:
+            self.codes = [errno.EAGAIN, errno.ENOBUFS, errno.EHOSTUNREACH, errno.ECONNREFUSED, None]
+            self.i, self.sent = 0, 0
+
+        def setblocking(self, flag: bool) -> None: ...
+
+        def setsockopt(self, level: int, option: int, value: int) -> None: ...
+
+        def getsockopt(self, level: int, option: int) -> int:
+            return 425984
+
+        def connect(self, address: tuple[str, int]) -> None: ...
+
+        def send(self, data: bytes) -> int:
+            code, self.i = self.codes[self.i % len(self.codes)], self.i + 1
+            if code is not None:
+                raise OSError(code, "x")
+            self.sent += 1
+            return len(data)
+
+        def close(self) -> None: ...
+
+    clock = FakeClock()
+    cfg = video_cfg(sink="udp", udp_target="192.168.144.30:5600")
+    sock, neigh = ErrSocket(), FakeNeighbours("resolved")
+    sender = UdpSender(cfg, make_socket=lambda: sock, neighbours=neigh)
+    outputs: list[TsOutput] = []
+
+    def factory(argv: list[str]) -> FakeProcess:
+        child = FakeProcess(argv, clock)
+        child.out = TsOutput()
+        outputs.append(child.out)
+        return child
+
+    out = VideoOut(cfg, W, H, now_ns=clock, factory=factory, wait=clock.advance, sender=sender)
+    try:
+        for tag in range(60):
+            out.submit(image(tag))
+            out.step()
+            outputs[-1].emit(30)  # the encoder's output for that frame
+            clock.advance(0.1)
+            time.sleep(0.005)
+            if tag == 30:
+                neigh.state = "unresolved"  # the station goes away half-way
+        time.sleep(0.3)
+        stats = out.stats()
+        assert stats["restarts"] == 0 and stats["stalls"] == 0 and stats["starts"] == 1, stats
+        assert stats["written"] == 60 and outputs[0].data == bytearray()  # every byte was read
+        drops = stats["udp"]["send_drops"]
+        assert {"EAGAIN", "ENOBUFS"} <= set(drops) and sock.sent > 0, stats["udp"]
+        assert stats["udp"]["receiver"] == "not_resolved"
+    finally:
+        out.close()
+
+
+@pytest.mark.skipif(os.environ.get("SWARM_PAYLOAD_TEST_FFMPEG") != "1" or shutil.which("ffmpeg") is None,
+                    reason="set SWARM_PAYLOAD_TEST_FFMPEG=1 with ffmpeg on PATH to run the real encoder")
+def test_the_real_ffmpeg_sends_mpeg_ts_over_udp_and_is_not_restarted_with_no_receiver() -> None:
+    import socket  # noqa: PLC0415
+
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.settimeout(0.2)
+    port = receiver.getsockname()[1]
+    width, height = 320, 240
+    cfg = make_config(video_out={"enabled": True, "sink": "udp", "udp_target": f"127.0.0.1:{port}", "width": width,
+                                 "height": height, "fps": 15, "bitrate_kbps": 500}).video_out
+    out = VideoOut(cfg, width, height, factory=FfmpegProcess)
+    out.start()
+    got: list[bytes] = []
+    try:
+        for i in range(40):  # 4 s; the receiver goes away after 2 s
+            frame = np.full((height, width, 3), 40, dtype=np.uint8)
+            frame[:, (i * 8) % width:(i * 8) % width + 16] = (0, 0, 255)
+            out.submit(frame)
+            end = time.monotonic() + 0.1
+            while time.monotonic() < end and i < 20:
+                with contextlib.suppress(TimeoutError):
+                    got.append(receiver.recv(2048))
+            if i == 20:
+                receiver.close()
+            else:
+                time.sleep(max(0.0, end - time.monotonic()))
+    finally:
+        assert out.close()
+        receiver.close()
+    stats = out.stats()
+    assert stats["restarts"] == 0 and stats["stalls"] == 0 and stats["written"] >= 35, stats
+    assert got and all(len(d) % 188 == 0 and d[0] == 0x47 for d in got)
+    assert stats["udp"]["send_drops"].get("ECONNREFUSED", 0) >= 1, stats["udp"]
