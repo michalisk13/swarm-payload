@@ -11,6 +11,8 @@ sees is made the same way in both:
 - `VideoFeed.show()` draws the overlay on the frame the detections were found in and hands the picture to
   the sink (`videoout.VideoOut`: one slot, never waits). `repeat_if_quiet()` sends the last picture again
   with its real age when no new one came, so a viewer sees STALE and not a frozen picture that looks live.
+  The header also carries the frame's capture time in UTC (the monotonic capture stamp moved onto the wall
+  clock when drawn), so a picture delayed after drawing, in the link, cannot look live either.
 
 **Video can never slow or stop detection.** `show()` costs the overlay (a copy and a few rectangles) and one
 slot assignment on the detector's thread; every fault of the overlay or the sink is caught here, counted
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -114,8 +117,9 @@ class VideoFeed:
     """`sink` None: nothing is drawn or sent, the counts and timings are still returned (the preview's
     numbers without video out)."""
 
-    def __init__(self, cfg: Config, sink: FrameSink | None, health: Health, now_ns: Callable[[], int]) -> None:
-        self.cfg, self.sink, self.health, self.now_ns = cfg, sink, health, now_ns
+    def __init__(self, cfg: Config, sink: FrameSink | None, health: Health, now_ns: Callable[[], int],
+                 wall_ns: Callable[[], int] = time.time_ns) -> None:
+        self.cfg, self.sink, self.health, self.now_ns, self.wall_ns = cfg, sink, health, now_ns, wall_ns
         self._lock = threading.Lock()  # the detector's thread and the supervisor's (repeat_if_quiet)
         self._last: tuple[Frame, list[Detection], list[Ignored], bool] | None = None
         self._last_shown_ns = 0
@@ -159,8 +163,11 @@ class VideoFeed:
             try:
                 image = self._image(frame)
                 if self.cfg.video_out.overlay:
+                    # The capture instant on the UTC clock: now minus the frame's monotonic age. Both clocks
+                    # are read here, so a wall-clock step moves only this label, never the age.
+                    captured_utc = self.wall_ns() - (t0 - frame.capture_mono_ns)
                     header = overlay.Header(frame.seq, (t0 - frame.capture_mono_ns) / 1e6,
-                                            "live" if looked else "none", STALE_AFTER_MS, note)
+                                            "live" if looked else "none", STALE_AFTER_MS, note, captured_utc)
                     image = overlay.draw(image, kept, header, ignored=ignored)
             except Exception as error:  # OpenCV missing, or a frame that is not an image: no picture, counted
                 image = None

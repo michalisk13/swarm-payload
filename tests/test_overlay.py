@@ -127,6 +127,23 @@ def test_the_header_says_live_stale_or_no_detector() -> None:
     assert not Header(1, 499.0).alert and Header(1, 501.0).alert and Header(1, 10.0, "none").alert
     assert len(header_text(Header(1, 1.0, note="n" * 500), 0)) == MAX_HEADER_CHARS
     assert ascii_text("réd\x00", 10) == "r?d?"
+    # The capture time on the UTC clock, to a tenth of a second (2026-12-22: delayed video must not look live).
+    assert header_text(Header(12, 34.4, captured_utc_ns=1_797_948_153_469_000_000), 2) == \
+        "AI 2 det  #12  age 34 ms  cap 14:02:33.4Z"
+    assert header_text(Header(12, 34.4, note="15 fps", captured_utc_ns=1_797_948_153_469_000_000), 2) == \
+        "AI 2 det  #12  age 34 ms  15 fps  cap 14:02:33.4Z"
+
+
+@pytest.mark.parametrize(("width", "height"), [(640, 480), (1280, 720)])
+def test_the_longest_realistic_header_fits_whole(width: int, height: int) -> None:
+    """Nothing is cut, neither the accelerator's note nor the capture time (review of c6e439d)."""
+    import cv2  # noqa: PLC0415
+
+    text = header_text(Header(123456, 12345.0, "none", note="AI ACCEL RECOVERING 1/3",
+                              captured_utc_ns=1_797_948_153_469_000_000), 0)
+    scale, thickness = max(0.35, height / 720 * 0.6), max(1, round(height / 360))
+    assert text.endswith("AI ACCEL RECOVERING 1/3  cap 14:02:33.4Z")
+    assert cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][0] <= width - 4
 
 
 def test_the_header_bar_is_dark_when_live_and_red_when_stale_or_without_a_detector() -> None:

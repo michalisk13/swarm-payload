@@ -9,12 +9,16 @@ set. Nothing here decides anything and nothing drawn is fed back into detection.
 The header is what keeps a picture from being taken for live when it is not: it carries the frame's
 sequence number and age, and its bar turns red with "NO DETECTOR" (no detector ran on this frame) or
 "STALE" (the frame is older than the limit). A picture frozen after it was drawn (a dead encoder or
-link) cannot be marked by this code; there the sequence number stops counting, which is the sign.
+link) cannot be marked by this code; there the sequence number stops counting, which is the sign. A picture
+delayed after it was drawn (a queue in the link) cannot be marked here either: the header therefore also
+carries the capture time in UTC ("cap 10:22:33.4Z", the Pi's clock), which the viewer compares with the
+ground's own clock. It is the frame's capture time, so a repeated picture keeps its time while its age grows.
 """
 
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -52,6 +56,7 @@ class Header:
     detector: DetectorState = "live"  # "none": no detector ran on this frame (off, closed, or it failed)
     stale_after_ms: float = DEFAULT_STALE_MS
     note: str = ""  # free text at the end (e.g. the detector's frame rate)
+    captured_utc_ns: int | None = None  # the capture time on the Pi's UTC clock; None: not shown
 
     @property
     def stale(self) -> bool:
@@ -77,7 +82,17 @@ def header_text(header: Header, detections: int, ignored: int = 0) -> str:
     parts += [f"#{header.seq}", age]
     if header.note:
         parts.append(header.note)
+    # Last: the header is cut from its end when it does not fit, and the note (the accelerator's state) must
+    # not go first. The realistic longest header fits whole at 640x480 and up (tests/test_overlay.py).
+    if header.captured_utc_ns is not None:
+        parts.append(capture_text(header.captured_utc_ns))
     return ascii_text("  ".join(parts), MAX_HEADER_CHARS)
+
+
+def capture_text(utc_ns: int) -> str:
+    """'cap HH:MM:SS.dZ': the capture time to a tenth of a second, UTC."""
+    tenths = utc_ns // 100_000_000
+    return f"cap {time.strftime('%H:%M:%S', time.gmtime(tenths // 10))}.{tenths % 10}Z"
 
 
 def colour_for(label: str) -> Colour:

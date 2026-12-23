@@ -215,7 +215,10 @@ guidance:
 # The picture with the detections drawn on it, sent as MPEG-TS over UDP to one ground station (README "Video
 # out"). OFF here: only drone 1 carries the SIYI HM30. `deploy/install.sh --video IP[:PORT]` turns it on and
 # sets udp_target (and allows the service that one address); `--no-video` turns it off again.
-# ffmpeg encodes (software x264: the Pi 5 has no hardware H.264 encoder).
+# ffmpeg encodes (software x264: the Pi 5 has no hardware H.264 encoder) to a pipe; the app's sender (udpsend.py)
+# paces the datagrams (1.5 x bitrate, 2 at most back to back: the HM30 loses bursts), keeps at most 250 ms of video,
+# sends nothing but a probe while 192.168.144.30 does not answer ARP, and counts every drop; the encoder never waits
+# for the network (2026-12-22). The udp_* keys keep the code's defaults (README "Video out").
 video_out:
   enabled: false
   sink: udp                            # rtsp | file | udp

@@ -663,16 +663,26 @@ ground laptop, for demonstrations. No other drone sends video.
 **Do.** Install with `--video 192.168.144.30:5600` (5.3). On the ground laptop, on the HM30 ground unit's
 Ethernet with the address `192.168.144.30`: `python3 tools/demo_video.py`.
 
-**Pass.** The picture with boxes on the laptop; status `video_out.written` counting, `restarts` 0. Origin: seen on
-drone 1 on the bench (2026-12-15: 10 minutes, no encoder restart).
+**Pass.** The picture with boxes on the laptop, its header's capture time (`cap HH:MM:SS.dZ`, UTC) ticking with the
+laptop's clock; status `video_out.written` counting, `restarts` 0, `video_out.udp.receiver` `reachable` (or `refused`
+before the viewer starts: the laptop is there, nothing listens yet). Origin: seen on drone 1 on the bench (2026-12-15:
+10 minutes, no encoder restart). With the laptop off, `receiver` is `not_resolved` and `restarts` stays 0 (since
+2026-12-22: before, the encoder was restarted about every 29 s with no ground station).
 
 **Stored in.** `video_out` (`enabled`, `sink: udp`, `udp_target`). Change it only through `install.sh --video` or
 `--no-video`: the installer also opens the unit's network sandbox for that one address.
 
 **If it fails.** Red `NO VIDEO` card: the stream stopped; check the HM30 air unit has power and `install.sh status`
-line `video`.
+line `video`. Then `video_out.udp.receiver` in the status: `not_resolved` = the Pi gets no ARP answer from
+`192.168.144.30` (the HM30 link or the laptop's address); `refused` = the laptop is there but nothing listens on
+the port (start the viewer); `blocked` = the Pi's own firewall refuses the send (the service installed without
+`--video` for that address); `reachable` with no picture = the laptop's firewall or the viewer's port.
+`send_drops` counts what the Pi could not send, per error. A capture time on the picture far behind the laptop's
+clock means a delay in the link (or a Pi clock not yet set from the GPS).
 
-**Honest notes.** Not measured: the delay over the HM30, the link at range or in flight.
+**Honest notes.** Not measured: the delay over the HM30, the link at range or in flight. The sender of 2026-12-22
+was measured on drone 1 against a missing station and against a laptop over Wi-Fi (docs/bench-pi.md "Video out
+over UDP"), not yet through the HM30 ground unit.
 
 ### 5.15 Final check and start
 
